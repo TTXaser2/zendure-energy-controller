@@ -1,131 +1,124 @@
-# Zendure Energy Controller V12.11.2-RC19 – Installation und Verifikation
+# Installation – Zendure Energy Controller V12.11.2-RC20 Fix 6
 
-## 1. Voraussetzungen
+**Ziel-Build-ID:** `rc20-audit-fix6-20260806`
 
-- bestehende produktive RC18-Installation;
-- `zendure_controller_v12_11_2_rc19.zip` unverändert unter `/home/pi/Downloads/`;
-- produktive `config.json` bleibt außerhalb des ZIP und wird vom Update-Skript erhalten.
+## 1. Unterstützte Ausgangsstände
 
-RC19 führt keine neuen Config-Keys und keine Configmigration ein.
+Der Installer akzeptiert ausschließlich:
 
-## 2. Prüfen und installieren
+```text
+V12.11.2-RC19
+oder
+V12.11.2-RC20 mit APP_BUILD_ID=rc20-audit-fix5-20260806
+```
 
-Den in der Releaseübergabe genannten SHA256-Wert direkt mit der lokalen Datei vergleichen:
+Ein unbekannter RC20-Stand wird vor jeder Produktivänderung abgelehnt. Beim Übergang von Fix 5 ist die bereits migrierte Config zulässig; die RC19→RC20-Migration läuft idempotent und darf `no_op` ergeben.
+
+## 2. Paket prüfen
 
 ```bash
 cd /home/pi/Downloads
-sha256sum zendure_controller_v12_11_2_rc19.zip
+sha256sum zendure_controller_v12_11_2_rc20.zip
+unzip -t zendure_controller_v12_11_2_rc20.zip
 ```
 
-Erst bei exakt passendem Hash:
+Der SHA256 muss exakt dem Wert der aktuellen Releaseübergabe entsprechen.
+
+## 3. Installieren
 
 ```bash
-/opt/zendure-controller/tools/update_zendure_controller.sh v12_11_2_rc19
+cd /home/pi/Downloads
+rm -rf zendure_controller_v12_11_2_rc20
+unzip -q zendure_controller_v12_11_2_rc20.zip
+chmod +x zendure_controller_v12_11_2_rc20/tools/update_zendure_controller.sh
+bash zendure_controller_v12_11_2_rc20/tools/update_zendure_controller.sh v12_11_2_rc20
 ```
 
-Das Update-Skript erstellt ein Backup, erhält `config.json`, führt Syntax- und Unit-Tests aus, startet die zuvor aktiven ZEC-Dienste wieder und wartet maximal 90 Sekunden auf `/ready` mit `ready=true`.
+Node.js ist keine Produktivvoraussetzung. Ohne Node.js werden die buildseitig geprüften JavaScript-Dateien über das SHA256-Source-Manifest verifiziert.
 
-## 3. Unmittelbare Verifikation
+## 4. Erwarteter Ablauf
+
+```text
+Ausgangsstand erkannt: RC20_FIX5 ...
+RC20-Paket vor dem Stoppen des Produktivdienstes entpacken und prüfen...
+Runtime-Readiness-Smoke-Test bestanden.
+Paketpreflight und Config-Migrationspreflight bestanden.
+Stoppe Dienste...
+Erstelle vollständiges Rollback-Backup...
+Kopiere RC20-Dateien...
+Führe exakte RC19->RC20-Configmigration aus...
+Finale lokale Prüfung im Installationsverzeichnis...
+Runtime-Readiness-Smoke-Test bestanden.
+Starte Controller...
+Update abgeschlossen und Ready-Check erfolgreich.
+RC20 erfolgreich installiert und ready.
+```
+
+## 5. Unmittelbar verifizieren
 
 ```bash
-grep -E 'APP_VERSION|APP_VERSION_LABEL' /opt/zendure-controller/version.py
-
+grep -E 'APP_VERSION|APP_VERSION_LABEL|APP_BUILD_ID' /opt/zendure-controller/version.py
 systemctl is-active zendure-controller.service
-
+curl -fsS http://127.0.0.1:8080/health | python3 -m json.tool
 curl -fsS http://127.0.0.1:8080/ready | python3 -m json.tool
-curl -fsS http://127.0.0.1:8080/status > /tmp/zec-rc19-status.json
-
-python3 - <<'PY'
-import json
-
-with open('/tmp/zec-rc19-status.json', encoding='utf-8') as handle:
-    status = json.load(handle)
-
-for key in (
-    'current_mode',
-    'battery_soc',
-    'zendure_flash_protection_active',
-    'zendure_command_smart_mode',
-    'zendure_command_state_complete',
-    'command_state_gate_state',
-    'command_late_effect_guard_active',
-    'target_raw_w',
-    'target_after_power_limit_w',
-    'target_final_w',
-    'target_power_limit_reason',
-    'zendure_remaining_capacity_kwh',
-    'zendure_local_api_worker_state',
-    'zendure_local_api_snapshot_sequence',
-    'zendure_local_api_success_sequence',
-    'zendure_local_api_last_success_age_s',
-    'zendure_local_api_snapshot_valid',
-    'zendure_local_api_snapshot_stale',
-    'zendure_local_api_request_duration_ms',
-    'zendure_local_api_snapshot_apply_ms',
-    'zendure_local_api_consecutive_errors',
-    'zendure_local_api_backoff_remaining_s',
-    'zendure_local_api_latest_error_code',
-):
-    print(f'{key:52} {status.get(key, "<fehlt>")}')
-PY
-
-journalctl -u zendure-controller.service \
-  --since '-20 minutes' \
-  --no-pager \
-  | tail -n 250
+curl -fsS http://127.0.0.1:8080/status-view-data | python3 -m json.tool
+curl -fsS http://127.0.0.1:8080/storage/status | python3 -m json.tool
 ```
 
-Erwartet nach der Startphase:
+Erwartet:
 
 ```text
-APP_VERSION = "12.11.2-rc19"
-APP_VERSION_LABEL = "V12.11.2-RC19"
-ready = true
-zendure_flash_protection_active = true
-zendure_command_smart_mode = 1
-zendure_command_state_complete = true
-Local-API-Snapshot gültig/frisch, sofern Worker aktiviert
+APP_VERSION = "12.11.2-rc20"
+APP_VERSION_LABEL = "V12.11.2-RC20"
+APP_BUILD_ID = "rc20-audit-fix6-20260806"
+Dienst = active
+/health alive = true
+/ready ready = true
 ```
 
-## 4. UI-Verifikation
-
-Auf der modernen Statusseite prüfen:
-
-1. `DISCHARGE` zeigt „Netzbezug wird reduziert“.
-2. `STOP_HOLD` zeigt „Manueller Stopp – Zendure bleibt neutral“.
-3. „Rest bis Max-SOC“ passt zu aktuellem SOC, Max-SOC und Kapazität.
-4. „Controller & Schnittstellen“ zeigt Local API und API-Hintergrundworker.
-5. Das Info-Popover enthält Request-/Apply-Dauer, Snapshot, Fehlerfolge, Backoff und Quelle.
-
-## 5. Feste Modi
-
-Nur im Rahmen eines ohnehin kontrolliert geplanten Tests prüfen:
+Bei 100 % Zendure-SOC beziehungsweise erreichtem `MAX_SOC_PERCENT` ist der korrekte Zustand:
 
 ```text
-Angefordert
-Wirksames Ziel
-Begrenzung
+current_mode = HOLD
+active_limiters enthält MAX_SOC
+control_reason = Ladung beendet: Maximal-SOC erreicht
+ready = true, sofern alle übrigen Gates gesund sind
 ```
 
-Beispiel bei 2.400 W Anforderung und 2.000 W read-only Gerätecap:
+`SAFE_STATE` bleibt für echte Daten-, Command- oder Laufzeitfehler reserviert.
+
+## 6. UI-Abnahme
+
+Browserseiten:
 
 ```text
-Angefordert:     −2,40 kW Entladen
-Wirksames Ziel:  −2,00 kW Entladen
-Begrenzung:      Zendure-Gerätecap inverseMaxPower = 2.000 W
+http://<PI-IP>:8080/
+http://<PI-IP>:8080/graph
+http://<PI-IP>:8080/settings
 ```
 
-Die ETA muss mit 2.000 W rechnen. Nach Ziel-SOC sind 0/0-Readback und physisch beendete Entladung zu bestätigen.
+Prüfen:
 
-## 6. Measurement V4
+- identische globale Navigation auf Status, Graph und Settings;
+- live roter/gelber/grüner Punkt neben „Status“;
+- Settings-Kategorien mit eigenen Icons;
+- breite Hauptfläche ohne unnötigen Außenrand;
+- Label, Erklärung, Eingabe und Metadaten zusammenhängend linksbündig;
+- „Änderungen prüfen“ nach Abbruch erneut möglich;
+- Neustartaktion nur bei `pending_restart` sichtbar.
 
-Keine Headerrotation gegenüber RC18:
+## 7. Alte offene Ereignisse
+
+Alte MQTT-/Zendure-Telemetrieereignisse werden nicht gelöscht. Sobald der aktuelle Livezustand stabil gesund ist, werden sämtliche offenen Zeilen desselben Incident-Schlüssels auf `resolved` gesetzt. Damit bleibt die Historie auditierbar, während die Statusampel nur aktive Probleme signalisiert.
+
+## 8. Backups
+
+Der Installer gibt bei erfolgreichem Beginn der Produktivtransaktion die konkreten Pfade für:
 
 ```text
-Standard: 246 Felder · 7842bfef39d47f93
-Extended: 249 Felder · 8f61d07e66428a6e
+/opt-Gesamtbackup
+Config-Backup
+Root-Artefakt-Backup
 ```
 
-## 7. Rollback
-
-Das Update-Skript nennt den erzeugten Backup-Pfad. Bei einer RC19-Regression kann auf dieses RC18-Backup oder auf das unveränderte RC18-ZIP zurückgegangen werden.
+aus. Diese Pfade bis zum Abschluss der Feldabnahme nicht löschen.
