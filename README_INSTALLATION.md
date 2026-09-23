@@ -1,193 +1,111 @@
-# Installation – Zendure Energy Controller V16.2.3
+# Installation - Zendure Energy Controller V17.0.1
 
-**Release:** `V16.2.3`  
-**Build-ID:** `v16.2.3-20260921`
+**Release:** `V17.0.1`  
+**Build-ID:** `v17.0.1-20260922`
 
-V16.2.3 besitzt einen gemeinsamen Deploymentpfad für ein strikt unterstütztes Update und einen Clean Fresh Install. Unklare oder partielle Installationen werden fail-closed abgewiesen. Der mutationsfreie Preflight verifiziert zusätzlich die kanonische maschinenlesbare Build-Evidenz `validation/V16_2_3_BUILD_EVIDENCE.json`; Freitextmarker sind keine Installer-Autorität.
+V17.0.1 uses the established fail-closed deployment path for a strictly supported update or a clean fresh install. The normal installer performs the complete internal preflight before any productive mutation. The preflight verifies the canonical machine-readable build evidence `validation/V17_0_1_BUILD_EVIDENCE.json`.
 
-## 1. Voraussetzungen
+## 1. Requirements
 
-Der ZEC-Installer ist kein Betriebssystem-Bootstrapper. Vorausgesetzt werden insbesondere:
+The ZEC installer is not an operating-system bootstrapper. It expects Raspberry Pi OS/Linux with `systemd`, user/group `pi`, `/home/pi`, working `sudo`, Python 3 with the ZEC runtime dependencies and the system tools checked by the preflight. Missing dependencies are reported before productive mutation and are not installed automatically. A local `mosquitto.service` is not required; the configured MQTT broker must be reachable for normal controller operation.
 
-- Raspberry Pi OS/Linux mit `systemd`;
-- Benutzer und Gruppe `pi`, `/home/pi` und funktionsfähiges `sudo`;
-- Python 3 einschließlich der ZEC-Runtimeabhängigkeiten;
-- die vom Preflight geprüften lokalen Werkzeuge, u. a. `unzip`, `rsync`, `tar`, `curl`, `sha256sum`, `install`, `find` und `visudo`.
+## 2. Prepare package
 
-Fehlende Runtime-/Installerabhängigkeiten werden **nicht** automatisch per apt/pip installiert. Der Preflight bricht vor Produktivmutation ab und gibt einen konsolidierten Installationshinweis aus.
-
-Ein lokaler `mosquitto.service` ist keine Installationsvoraussetzung. Für den normalen Regelbetrieb muss der konfigurierte MQTT-Broker erreichbar sein.
-
-## 2. Paket vorbereiten
-
-Das finale `zendure_controller_v16_2_3.zip` unter `/home/pi/Downloads` ablegen, den extern veröffentlichten SHA256 prüfen und anschließend:
+Place the final `zendure_controller_v17_0_1.zip` in `/home/pi/Downloads`, verify the externally published SHA256 and then use a fresh extract:
 
 ```bash
 cd /home/pi/Downloads
-unzip -t zendure_controller_v16_2_3.zip
-rm -rf zendure_controller_v16_2_3
-unzip -q zendure_controller_v16_2_3.zip
-chmod +x zendure_controller_v16_2_3/tools/install_zendure_controller.sh
+unzip -t zendure_controller_v17_0_1.zip
+rm -rf zendure_controller_v17_0_1
+unzip -q zendure_controller_v17_0_1.zip
+chmod +x zendure_controller_v17_0_1/tools/install_zendure_controller.sh
 ```
 
-Der kanonische Installer heißt ab V16.0.0:
+## 3. Regular update V16.2.5 -> V17.0.1
 
-```text
-tools/install_zendure_controller.sh
-```
-
-`tools/update_zendure_controller.sh` bleibt nur als Kompatibilitätswrapper erhalten.
-
-## 3. Mutationsfreier Preflight
-
-### Update einer vorhandenen V16.2.0-Installation
+The standard real update is deliberately combined: SHA/ZIP check -> fresh extract -> normal installer. The installer executes its full internal preflight and proceeds only when it reports `PREFLIGHT_RESULT=PASS` and `SAFE_TO_INSTALL=yes`. A separate `--preflight-only` run is reserved for intentional mutation-free diagnosis/contract verification.
 
 ```bash
-bash zendure_controller_v16_2_3/tools/install_zendure_controller.sh \
-  v16_2_3 --preflight-only
+set -euo pipefail
+cd /home/pi/Downloads
+ZIP="zendure_controller_v17_0_1.zip"
+EXPECTED_SHA="<PUBLISHED_SHA256>"
+DIR="zendure_controller_v17_0_1"
+ACTUAL_SHA="$(sha256sum "$ZIP" | awk '{print $1}')"
+[ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || { echo "FEHLER: SHA256 stimmt nicht" >&2; exit 1; }
+unzip -t "$ZIP"
+rm -rf "$DIR"
+unzip -q "$ZIP"
+chmod +x "$DIR/tools/install_zendure_controller.sh"
+bash "$DIR/tools/install_zendure_controller.sh" v17_0_1
 ```
 
-Erwartet wird unter anderem:
+The supported update source is exclusively:
 
-```text
-INSTALL_MODE=SUPPORTED_UPDATE
-PREFLIGHT_RESULT=PASS
-PRODUCTIVE_CHANGES=NONE
-SAFE_TO_INSTALL=yes
-```
+- Version `16.2.5`
+- Build-ID `v16.2.5-20260922`
 
-### Clean Fresh Install
+The successful installer writes a timestamped machine-readable report under `/home/pi/Downloads/zec_v17_0_1_install_report_<STAMP>.json`; `/tmp/zec_v17_0_1_install_report.json` remains the compatibility copy.
 
-Default-Webport 8080:
+## 4. Clean fresh install
+
+Diagnostic preflight only:
 
 ```bash
-bash zendure_controller_v16_2_3/tools/install_zendure_controller.sh \
-  v16_2_3 --fresh-install --preflight-only
+bash zendure_controller_v17_0_1/tools/install_zendure_controller.sh \
+  v17_0_1 --fresh-install --preflight-only
 ```
 
-Alternativer Webport, z. B. 8088:
+Normal fresh install on port 8080:
 
 ```bash
-bash zendure_controller_v16_2_3/tools/install_zendure_controller.sh \
-  v16_2_3 --fresh-install --web-port 8088 --preflight-only
+bash zendure_controller_v17_0_1/tools/install_zendure_controller.sh \
+  v17_0_1 --fresh-install
 ```
 
-Unterstützter Bereich: `1024..65535`. Ein belegter oder nicht bindbarer Port wird vor Produktivmutation abgewiesen. Es erfolgt keine automatische Ersatzportwahl.
-
-Der Preflight ist read-only gegenüber den produktiven ZEC-Dateien, Diensten und der Produktivkonfiguration. Das persistente Installerlog ist ausdrücklich zulässige Diagnoseevidenz.
-
-## 4. Installation
-
-### Unterstütztes Update V16.2.0 -> V16.2.3
-
-Nach erfolgreichem Preflight:
+Alternative web port, for example 8088:
 
 ```bash
-bash zendure_controller_v16_2_3/tools/install_zendure_controller.sh v16_2_3
+bash zendure_controller_v17_0_1/tools/install_zendure_controller.sh \
+  v17_0_1 --fresh-install --web-port 8088
 ```
 
-Der Updatepfad akzeptiert ausschließlich:
+The supported port range is `1024..65535`. A clean fresh install intentionally enters `FIRST_INSTALL_SETUP` until the first valid Settings commit; during that state `/health` is alive, Settings are reachable, control is blocked and `/ready` remains false.
 
-- Version `16.2.0`
-- Build-ID `v16.2.0-20260920`
+## 5. Uninstaller / fresh-install reset
 
-Ein anderer, unvollständiger oder widersprüchlicher aktiver Installationszustand wird nicht automatisch als Fresh Install interpretiert.
+The canonical uninstaller remains `tools/uninstall_zendure_controller.sh`. Its mutation-free preflight and default user-data backup contracts are unchanged. It removes only ZEC-owned active artifacts and never removes the operating system, network configuration, MQTT broker, EVCC or general system/Python packages.
 
-### Clean Fresh Install
+## 6. Immediate post-update field acceptance
 
-Nach erfolgreichem Fresh-Preflight:
-
-```bash
-bash zendure_controller_v16_2_3/tools/install_zendure_controller.sh \
-  v16_2_3 --fresh-install
-```
-
-oder mit abweichendem Port:
-
-```bash
-bash zendure_controller_v16_2_3/tools/install_zendure_controller.sh \
-  v16_2_3 --fresh-install --web-port 8088
-```
-
-Ein erfolgreicher erster Start endet absichtlich in `FIRST_INSTALL_SETUP`:
-
-```text
-service active
-/health alive=true
-/settings erreichbar
-config_health=missing
-control_allowed=false
-ready=false
-```
-
-`ready=false` ist in diesem Zustand korrekt. Der MQTT-Verbindungsaufbau wird bis zum ersten gültigen Settings-Commit ausgesetzt. Der gewählte Bootstrap-Webport ist im Settingsmodell sichtbar. Nach dem ersten gültigen Commit ist ein Neustart erforderlich; erst danach beginnt der normale Betriebsstart mit der kanonischen `config.json`.
-
-## 5. Dynamischer lokaler Webendpoint
-
-Installer, Field-Acceptance und Supportwerkzeuge verwenden den tatsächlich wirksamen `WEB_PORT` und setzen nicht fest `:8080` voraus. Maßgeblich sind Produktivkonfiguration, First-Install-Bootstrap oder der Defaultport 8080.
-
-## 6. Uninstaller / Fresh-Install-Reset
-
-Der kanonische Uninstaller ist:
-
-```text
-tools/uninstall_zendure_controller.sh
-```
-
-### Nur prüfen
+After an update or fully configured normal start:
 
 ```bash
 cd /opt/zendure-controller
-bash tools/uninstall_zendure_controller.sh --fresh-install-reset --preflight-only
-```
-
-### Fresh-Install-Reset mit Standard-Benutzerdatensicherung
-
-```bash
-cd /opt/zendure-controller
-bash tools/uninstall_zendure_controller.sh --fresh-install-reset
-```
-
-Vor der Entfernung wird standardmäßig ein lokales, restore-orientiertes Benutzerdatenbackup erzeugt. Dieses Backup kann echte Secrets enthalten und ist **kein** extern teilbares Supportbundle.
-
-Optional:
-
-```text
---backup-dir DIR
---include-measurement-data
---no-user-data-backup --confirm-no-user-data-backup
---yes
-```
-
-Measurement-/Deep-Trace-Daten werden wegen ihrer möglichen Größe nur mit `--include-measurement-data` in das User-Data-Backup aufgenommen. `--fresh-install-reset` ist erst erfolgreich, wenn der gemeinsame Zustandsdetektor anschließend `CLEAN_FRESH_INSTALL_STATE=yes` bestätigt.
-
-Der Uninstaller entfernt keine Betriebssystempakete, keinen MQTT-Broker, kein EVCC, keine Netzwerk-Konfiguration und keine allgemeinen Python-/Systempakete.
-
-## 7. Support- und Fehlerdiagnose
-
-Jeder Installerlauf besitzt ein persistentes Installerlog. Bei Installerfehlern wird automatisch ein secretsicheres Supportbundle aufgebaut:
-
-1. Fehlerzustand vor Rollback erfassen;
-2. Rollback ausführen, soweit erforderlich;
-3. Rollbackresultat demselben Diagnosevorgang hinzufügen;
-4. genau ein finalisiertes Support-ZIP bereitstellen.
-
-Das standardmäßig extern teilbare Support-ZIP enthält keine rohe `config.json`. Für einen manuellen Supportfall steht zusätzlich der gemeinsame Supportbundle-Einstiegspunkt zur Verfügung.
-
-## 8. Feldabnahme
-
-Nach einem Update bzw. einem vollständig eingerichteten Normalstart:
-
-```bash
-cd /opt/zendure-controller
-python3 tools/v16_field_acceptance.py \
-  --install-report /tmp/zec_v16_2_3_install_report.json \
+python3 tools/v17_field_acceptance.py \
   --expect-primary-profile modbus_template \
-  --output /tmp/ZEC_V16_2_3_FIELD_ACCEPTANCE.json
+  --output /home/pi/Downloads/ZEC_V17_0_1_FIELD_ACCEPTANCE.json
 ```
 
-Das Tool ermittelt den lokalen Webendpoint dynamisch, sofern kein expliziter `--base-url` angegeben wird. Die erwartete Updatequelle wird aus dem Installervertrag abgeleitet. Für den Startzustand gilt dieselbe READY/TRANSITIONAL/REJECT-Klassifikation wie im Installer; ein zulässiger `TRANSITIONAL`-Zustand wird transparent ausgewiesen und setzt Runtime-`/ready` nicht auf `true`.
+This validates release identity, service/readiness, installer/rollback evidence, the Fast-Capture setting/runtime/Measurement contract and compatibility of the read-only Fast analyzer. It does **not** require a naturally occurring Fast episode immediately after installation.
 
-Ein `TECHNICAL BUILD PASS` bestätigt ausschließlich Build, Paketintegrität und Fresh-Extract-Gates; er ist keine reale Feldfreigabe. Für die releasespezifische V16.2.3-Feldfreigabe ist die reale Update-Feldabnahme V16.2.0 -> V16.2.3 einschließlich der SMA-Capability-Evidenz erforderlich.
+## 7. Fast Capture rollout
 
-Der übergreifende vollständige `PRODUCTIVE-PASS` bleibt darüber hinaus solange unzulässig, wie die separat zurückgestellte reale Clean-Fresh-/FIRST_INSTALL_SETUP-/Uninstaller-Gesamtabnahme (`ZEC-EV-DEP-001`) offen ist. Eine erfolgreiche V16.2.3-Update-Feldabnahme schließt diesen separaten Deployment-Evidenzpunkt nicht automatisch. Build-, Harness- und `--preflight-only`-Nachweise ersetzen reale Feldtests nicht.
+The safe release default is:
+
+```text
+HARVEST_FAST_CAPTURE_MODE=off
+```
+
+After the general V17 field acceptance, switch Fast Capture to `shadow` through the normal Settings preview/commit flow. Let natural `FULL_IDLE`/`NEAR_LIMIT` episodes accumulate, then analyze them read-only:
+
+```bash
+cd /opt/zendure-controller
+python3 tools/fast_capture_field_analysis.py --help
+```
+
+The analyzer reports `PASS`, `FAIL`, `WARN` or `NOT_EVALUABLE`. Missing natural episodes are `NOT_EVALUABLE`; they are never manufactured or counted as PASS. A bounded `active` rollout requires an explicit later authorization after satisfactory Shadow evidence.
+
+## 8. Technical build versus productive evidence
+
+TECHNICAL BUILD PASS confirms build/package integrity and the required regressions. It is not the real Fast-Capture field validation. The project-wide PRODUCTIVE-PASS also remains limited while the separately deferred real clean-fresh/FIRST_INSTALL_SETUP/uninstaller evidence item is open.
