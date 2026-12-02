@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Tuple
 
 import requests
+
+from measurement import telemetry_int
 
 
 WORKER_DISABLED = "DISABLED"
@@ -22,13 +28,34 @@ WORKER_STOPPING = "STOPPING"
 WORKER_STOPPED = "STOPPED"
 
 
-def _safe_int(value: Any) -> Optional[int]:
-    if value is None:
+def _safe_int(value: Any, *, minimum=None, maximum=None) -> Optional[int]:
+    return telemetry_int(value, minimum=minimum, maximum=maximum)
+
+
+def _strict_command_int(value: Any, allowed: Optional[Tuple[int, ...]] = None) -> Optional[int]:
+    """Read a nonnegative integral command value without rounding/coercion.
+
+    Keep the existing numeric transport range; this is validity, not a device cap.
+    Unlike general telemetry conversion, bools and fractional values cannot
+    attest to a discrete mode or an exact limit.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
-        return int(float(value))
-    except Exception:
+        number = Decimal(str(value).strip())
+        if (not number.is_finite() or not math.isfinite(float(number))
+                or number < 0 or number != number.to_integral_value()):
+            return None
+        result = int(number)
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
         return None
+    return result if allowed is None or result in allowed else None
+
+
+def _strict_command_ac_mode(value: Any) -> Any:
+    if isinstance(value, str) and value.strip() in ("Input mode", "Output mode"):
+        return value.strip()
+    return _strict_command_int(value, (1, 2))
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -90,6 +117,7 @@ class ZendurePackSnapshot:
     power_w: Optional[int] = None
     soc_percent: Optional[int] = None
     state: Any = None
+    present_metric_properties: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,6 +143,13 @@ class ZendureLocalApiSuccessfulData:
     headunit_temperature_raw: Any
     packs: Tuple[ZendurePackSnapshot, ...]
     parse_warnings: Tuple[str, ...]
+    # Only an explicit, fully parsed inventory can prove absence of a pack.
+    pack_inventory_complete: bool = False
+    # Explicitly present, invalid raw properties are not absent observations.
+    invalid_telemetry_properties: Tuple[str, ...] = ()
+    # First-pack identity is distinct from an omitted SOC field.
+    first_pack_soc_identity: Optional[str] = None
+    pack_data_present: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,9 +228,9 @@ class ZendureLocalApiClient:
         try:
             payload = response.json()
         except Exception as exc:
-            raise RuntimeError(f"Ungültige JSON-Antwort von {url}: {exc}") from exc
+            raise RuntimeError("Ungültige JSON-Antwort der lokalen API") from None
         if not isinstance(payload, dict):
-            raise RuntimeError(f"Ungültige JSON-Struktur von {url}: Objekt erwartet")
+            raise RuntimeError("Ungültige JSON-Struktur der lokalen API: Objekt erwartet")
         return payload
 
     def fetch_report(self, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -259,23 +294,41 @@ class ZendureLocalApiWorker:
         with self._config_lock:
             return self._config
 
+    @contextmanager
+    def admission_context(self):
+        """Fence an in-memory consumer commit against config/stop changes.
+
+        The caller must not perform network or file I/O while holding this
+        guard. No request is ever performed under the config lock.
+        """
+        with self._config_lock:
+            yield self._config, not self._stop.is_set()
+
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._wake.clear()
-        self._thread = threading.Thread(
-            target=self._run,
-            name="zec-zendure-local-api",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._config_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            # Restart after an unexpected termination also revokes the old
+            # report context. Normal stop already advanced the generation.
+            if self._thread is not None and not self._stop.is_set():
+                self._config = replace(self._config, generation=self._config.generation + 1)
+            self._stop.clear()
+            self._wake.clear()
+            self._thread = threading.Thread(
+                target=self._run,
+                name="zec-zendure-local-api",
+                daemon=True,
+            )
+            self._thread.start()
 
     def is_alive(self) -> bool:
         return bool(self._thread is not None and self._thread.is_alive())
 
     def request_stop(self) -> None:
-        self._stop.set()
+        with self._config_lock:
+            if not self._stop.is_set():
+                self._stop.set()
+                self._config = replace(self._config, generation=self._config.generation + 1)
         self._wake.set()
 
     def join(self, timeout: Optional[float] = None) -> None:
@@ -378,83 +431,85 @@ class ZendureLocalApiWorker:
                     finished_wall = time.time()
                     finished_monotonic = time.monotonic()
                     duration_ms = (finished_monotonic - started_monotonic) * 1000.0
-                    current_cfg = self._get_config()
-                    if current_cfg.generation != request_generation:
+                    with self._config_lock:
+                        current_cfg = self._config
+                        if current_cfg.generation != request_generation:
+                            self._publish(
+                                config_generation=current_cfg.generation,
+                                worker_state=WORKER_IDLE if current_cfg.enabled else WORKER_DISABLED,
+                                latest_attempt_ok=False,
+                                last_attempt_wall_epoch=finished_wall,
+                                last_attempt_monotonic=finished_monotonic,
+                                request_duration_ms=duration_ms,
+                                latest_error_code="SUPERSEDED_CONFIG",
+                                latest_error_text="Ergebnis wegen neuer Configgeneration verworfen.",
+                                latest_parse_warning_count=0,
+                                backoff_until_monotonic=None,
+                            )
+                            next_poll_monotonic = finished_monotonic
+                            continue
+                        prior = self.latest_snapshot()
                         self._publish(
-                            config_generation=current_cfg.generation,
-                            worker_state=WORKER_IDLE if current_cfg.enabled else WORKER_DISABLED,
-                            latest_attempt_ok=False,
+                            config_generation=request_generation,
+                            worker_state=WORKER_IDLE,
+                            latest_attempt_ok=True,
                             last_attempt_wall_epoch=finished_wall,
                             last_attempt_monotonic=finished_monotonic,
+                            last_success_wall_epoch=finished_wall,
+                            last_success_monotonic=finished_monotonic,
                             request_duration_ms=duration_ms,
-                            latest_error_code="SUPERSEDED_CONFIG",
-                            latest_error_text="Ergebnis wegen neuer Configgeneration verworfen.",
-                            latest_parse_warning_count=0,
+                            consecutive_error_count=0,
                             backoff_until_monotonic=None,
+                            latest_error_code="NONE",
+                            latest_error_text="",
+                            latest_parse_warning_count=len(parsed.parse_warnings),
+                            successful_data=parsed,
+                            successful_data_config_generation=request_generation,
+                            data_success_sequence=prior.data_success_sequence + 1,
                         )
-                        next_poll_monotonic = finished_monotonic
-                        continue
-                    prior = self.latest_snapshot()
-                    self._publish(
-                        config_generation=request_generation,
-                        worker_state=WORKER_IDLE,
-                        latest_attempt_ok=True,
-                        last_attempt_wall_epoch=finished_wall,
-                        last_attempt_monotonic=finished_monotonic,
-                        last_success_wall_epoch=finished_wall,
-                        last_success_monotonic=finished_monotonic,
-                        request_duration_ms=duration_ms,
-                        consecutive_error_count=0,
-                        backoff_until_monotonic=None,
-                        latest_error_code="NONE",
-                        latest_error_text="",
-                        latest_parse_warning_count=len(parsed.parse_warnings),
-                        successful_data=parsed,
-                        successful_data_config_generation=request_generation,
-                        data_success_sequence=prior.data_success_sequence + 1,
-                    )
-                    next_poll_monotonic = finished_monotonic + request_cfg.poll_interval_s
+                        next_poll_monotonic = finished_monotonic + request_cfg.poll_interval_s
                 except Exception as exc:
                     finished_wall = time.time()
                     finished_monotonic = time.monotonic()
                     duration_ms = (finished_monotonic - started_monotonic) * 1000.0
-                    current_cfg = self._get_config()
-                    if current_cfg.generation != request_generation:
+                    with self._config_lock:
+                        current_cfg = self._config
+                        if current_cfg.generation != request_generation:
+                            self._publish(
+                                config_generation=current_cfg.generation,
+                                worker_state=WORKER_IDLE if current_cfg.enabled else WORKER_DISABLED,
+                                latest_attempt_ok=False,
+                                last_attempt_wall_epoch=finished_wall,
+                                last_attempt_monotonic=finished_monotonic,
+                                request_duration_ms=duration_ms,
+                                latest_error_code="SUPERSEDED_CONFIG",
+                                latest_error_text="Fehler eines veralteten Requests verworfen.",
+                                latest_parse_warning_count=0,
+                                backoff_until_monotonic=None,
+                            )
+                            next_poll_monotonic = finished_monotonic
+                            continue
+                        prior = self.latest_snapshot()
+                        errors = prior.consecutive_error_count + 1
+                        backoff_until = (
+                            finished_monotonic + request_cfg.error_backoff_s
+                            if request_cfg.error_backoff_s > 0
+                            else None
+                        )
                         self._publish(
-                            config_generation=current_cfg.generation,
-                            worker_state=WORKER_IDLE if current_cfg.enabled else WORKER_DISABLED,
+                            config_generation=request_generation,
+                            worker_state=WORKER_BACKOFF if backoff_until is not None else WORKER_IDLE,
                             latest_attempt_ok=False,
                             last_attempt_wall_epoch=finished_wall,
                             last_attempt_monotonic=finished_monotonic,
                             request_duration_ms=duration_ms,
-                            latest_error_code="SUPERSEDED_CONFIG",
-                            latest_error_text="Fehler eines veralteten Requests verworfen.",
+                            consecutive_error_count=errors,
+                            backoff_until_monotonic=backoff_until,
+                            latest_error_code=classify_local_api_error(exc),
+                            latest_error_text=local_api_error_description(classify_local_api_error(exc)),
                             latest_parse_warning_count=0,
-                            backoff_until_monotonic=None,
                         )
-                        next_poll_monotonic = finished_monotonic
-                        continue
-                    prior = self.latest_snapshot()
-                    errors = prior.consecutive_error_count + 1
-                    backoff_until = (
-                        finished_monotonic + request_cfg.error_backoff_s
-                        if request_cfg.error_backoff_s > 0
-                        else None
-                    )
-                    self._publish(
-                        config_generation=request_generation,
-                        worker_state=WORKER_BACKOFF if backoff_until is not None else WORKER_IDLE,
-                        latest_attempt_ok=False,
-                        last_attempt_wall_epoch=finished_wall,
-                        last_attempt_monotonic=finished_monotonic,
-                        request_duration_ms=duration_ms,
-                        consecutive_error_count=errors,
-                        backoff_until_monotonic=backoff_until,
-                        latest_error_code=classify_local_api_error(exc),
-                        latest_error_text=str(exc)[:500],
-                        latest_parse_warning_count=0,
-                    )
-                    next_poll_monotonic = finished_monotonic + request_cfg.poll_interval_s
+                        next_poll_monotonic = finished_monotonic + request_cfg.poll_interval_s
         finally:
             self._publish(worker_state=WORKER_STOPPING)
             self._client.close_session()
@@ -474,6 +529,53 @@ def classify_local_api_error(exc: Exception) -> str:
     return "REQUEST_ERROR"
 
 
+def local_api_error_description(code: str) -> str:
+    """Public diagnostics never carry arbitrary exception or response text."""
+    return {
+        "TIMEOUT": "Zeitüberschreitung der lokalen API.",
+        "CONNECTION_ERROR": "Verbindung zur lokalen API fehlgeschlagen.",
+        "HTTP_ERROR": "Lokale API meldet einen HTTP-Fehler.",
+        "JSON_ERROR": "Ungültige JSON-Antwort der lokalen API.",
+        "REQUEST_ERROR": "Abruf der lokalen API fehlgeschlagen.",
+    }.get(code, "Abruf der lokalen API fehlgeschlagen.")
+
+
+def redact_local_api_diagnostic_report(value: Any) -> Any:
+    """Manual local report: keep measurements/identities, suppress credential fields.
+
+    Not a general-purpose free-text secret scanner or public export contract.
+    """
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            normalized = str(key).lower().replace("_", "").replace("-", "")
+            if normalized in {"username", "mqttuser", "user", "pwd", "auth", "authorization"} or any(
+                token in normalized for token in ("password", "passwd", "secret", "token", "apikey", "privatekey", "credential")
+            ):
+                result[key] = None
+            else:
+                result[key] = redact_local_api_diagnostic_report(item)
+        return result
+    if isinstance(value, list):
+        return [redact_local_api_diagnostic_report(item) for item in value]
+    return value
+
+
+def local_api_identity_status(received_sn: Any, expected_device_id: Any) -> str:
+    """Validate the self-reported SN against the explicit configured identity.
+
+    A configured address or expected identifier is not an identity observation.
+    Status codes deliberately contain no serial numbers or payload contents.
+    """
+    if not isinstance(expected_device_id, str) or not expected_device_id.strip():
+        return "EXPECTED_ID_MISSING"
+    if not isinstance(received_sn, str) or not received_sn.strip():
+        return "REPORTED_ID_MISSING_OR_INVALID"
+    if received_sn != expected_device_id:
+        return "DEVICE_ID_MISMATCH"
+    return "MATCHED"
+
+
 def parse_local_api_report(
     report: Dict[str, Any],
     config: ZendureLocalApiConfigSnapshot,
@@ -483,14 +585,23 @@ def parse_local_api_report(
     if not isinstance(props, dict):
         warnings.append("properties_not_object")
         props = {}
+    inventory_present = isinstance(report, dict) and isinstance(report.get("packData"), list)
     pack_data = report.get("packData", []) if isinstance(report, dict) else []
     if not isinstance(pack_data, list):
         warnings.append("packData_not_list")
         pack_data = []
+    raw_headunit_sn = report.get("sn") if isinstance(report, dict) else None
+    def pack_identity(pack):
+        sn = pack.get("sn") if isinstance(pack, dict) else None
+        return sn if (isinstance(sn, str) and sn.strip() and sn == sn.strip()
+                      and sn != raw_headunit_sn and not any(c in sn for c in "/+#\x00")) else None
+    # Check the full received inventory for ambiguity, not only the first 8 rows.
+    identity_counts = Counter(sn for pack in pack_data if (sn := pack_identity(pack)) is not None)
     first_pack = pack_data[0] if pack_data and isinstance(pack_data[0], dict) else {}
+    first_sn = pack_identity(first_pack)
 
-    electric_level = _safe_int(props.get("electricLevel"))
-    pack_soc = _safe_int(first_pack.get("socLevel"))
+    electric_level = _safe_int(props.get("electricLevel"), minimum=0, maximum=100)
+    pack_soc = _safe_int(first_pack.get("socLevel"), minimum=0, maximum=100) if first_sn and identity_counts[first_sn] == 1 else None
     if config.soc_priority == "pack_first":
         api_soc = pack_soc if pack_soc is not None else electric_level
     else:
@@ -501,46 +612,82 @@ def parse_local_api_report(
         if not isinstance(pack, dict):
             warnings.append(f"pack_{idx+1}_not_object")
             continue
+        sn = pack_identity(pack)
+        if sn is None or identity_counts[sn] != 1:
+            warnings.append(f"pack_{idx+1}_identity_missing_invalid_or_duplicate")
+            continue
         parsed_packs.append(ZendurePackSnapshot(
-            pack_sn=str(pack.get("sn", f"pack-{idx+1}")),
+            pack_sn=sn,
             temperature_c=zendure_temp_to_celsius(pack.get("maxTemp")),
             temperature_raw=pack.get("maxTemp"),
             power_w=_safe_int(pack.get("power")),
-            soc_percent=_safe_int(pack.get("socLevel")),
+            soc_percent=_safe_int(pack.get("socLevel"), minimum=0, maximum=100),
             state=pack.get("state"),
+            present_metric_properties=tuple(key for key in ("power", "socLevel", "state", "maxTemp") if key in pack),
         ))
     if len(pack_data) > 8:
         warnings.append("pack_limit_8_applied")
 
+    raw_sn = report.get("sn") if isinstance(report, dict) else None
+    device_sn = raw_sn if isinstance(raw_sn, str) else ""
+    identity = local_api_identity_status(device_sn, config.device_id)
+    if identity != "MATCHED":
+        warnings.insert(0, "identity_" + identity.lower())
+    power = {key: _safe_int(props.get(key), minimum=0) for key in (
+        "packInputPower", "outputHomePower", "gridInputPower", "outputPackPower", "gridOffPower", "solarInputPower")}
+    invalid_telemetry = [key for key, value in power.items() if key in props and value is None]
+    if "hyperTmp" in props and zendure_temp_to_celsius(props["hyperTmp"]) is None:
+        invalid_telemetry.append("hyperTmp")
+    if "electricLevel" in props and electric_level is None:
+        invalid_telemetry.append("electricLevel")
+    if "socLevel" in first_pack and pack_soc is None:
+        invalid_telemetry.append("packSoc")
+    warnings.extend("invalid_telemetry_property_" + key for key in invalid_telemetry)
+    command = {
+        "smartMode": _strict_command_int(props.get("smartMode"), (0, 1)),
+        "acMode": _strict_command_ac_mode(props.get("acMode")),
+        "inputLimit": _strict_command_int(props.get("inputLimit")),
+        "outputLimit": _strict_command_int(props.get("outputLimit")),
+        "inverseMaxPower": _strict_command_int(props.get("inverseMaxPower")),
+        "chargeMaxLimit": _strict_command_int(props.get("chargeMaxLimit")),
+        "gridOffMode": _strict_command_int(props.get("gridOffMode")),
+    }
+    for key, value in command.items():
+        if key in props and props[key] is not None and value is None:
+            warnings.append("invalid_command_property_" + key)
     warnings = tuple(str(item)[:160] for item in warnings[:16])
     return ZendureLocalApiSuccessfulData(
-        device_sn=str(report.get("sn", config.device_id) or config.device_id or "headunit"),
+        device_sn=device_sn,
         electric_level=electric_level,
         pack_soc_level=pack_soc,
         selected_api_soc=api_soc,
-        pack_input_power_w=_safe_int(props.get("packInputPower")),
-        output_home_power_w=_safe_int(props.get("outputHomePower")),
-        grid_input_power_w=_safe_int(props.get("gridInputPower")),
-        output_pack_power_w=_safe_int(props.get("outputPackPower")),
-        grid_off_power_w=_safe_int(props.get("gridOffPower")),
-        solar_input_power_w=_safe_int(props.get("solarInputPower")),
-        smart_mode=_safe_int(props.get("smartMode")),
-        ac_mode=props.get("acMode"),
-        input_limit_w=_safe_int(props.get("inputLimit")),
-        output_limit_w=_safe_int(props.get("outputLimit")),
-        inverse_max_power_w=_safe_int(props.get("inverseMaxPower")),
-        charge_max_limit_w=_safe_int(props.get("chargeMaxLimit")),
-        grid_off_mode=props.get("gridOffMode"),
+        pack_input_power_w=power["packInputPower"],
+        output_home_power_w=power["outputHomePower"],
+        grid_input_power_w=power["gridInputPower"],
+        output_pack_power_w=power["outputPackPower"],
+        grid_off_power_w=power["gridOffPower"],
+        solar_input_power_w=power["solarInputPower"],
+        smart_mode=command["smartMode"],
+        ac_mode=command["acMode"],
+        input_limit_w=command["inputLimit"],
+        output_limit_w=command["outputLimit"],
+        inverse_max_power_w=command["inverseMaxPower"],
+        charge_max_limit_w=command["chargeMaxLimit"],
+        grid_off_mode=command["gridOffMode"],
         headunit_temperature_c=zendure_temp_to_celsius(props.get("hyperTmp")),
         headunit_temperature_raw=props.get("hyperTmp"),
         packs=tuple(parsed_packs),
         parse_warnings=warnings,
+        pack_inventory_complete=inventory_present and len(parsed_packs) == len(pack_data),
+        invalid_telemetry_properties=tuple(invalid_telemetry),
+        first_pack_soc_identity=first_sn if first_sn and identity_counts[first_sn] == 1 else None,
+        pack_data_present=isinstance(report, dict) and "packData" in report,
     )
 
 
 def zendure_temp_to_celsius(value: Any) -> Optional[float]:
     """Normalize Zendure temperature values to Celsius."""
-    if value is None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
         raw = float(value)

@@ -4,10 +4,7 @@ import types
 import unittest
 from pathlib import Path
 
-if "paho" not in sys.modules:
-    paho=types.ModuleType("paho"); pm=types.ModuleType("paho.mqtt"); pc=types.ModuleType("paho.mqtt.client")
-    pc.CallbackAPIVersion=types.SimpleNamespace(VERSION2=object()); pc.Client=lambda *a,**k: types.SimpleNamespace()
-    sys.modules["paho"]=paho; sys.modules["paho.mqtt"]=pm; sys.modules["paho.mqtt.client"]=pc
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from config_manager import DEFAULT_CONFIG
 from config_validator import validate_config_semantics

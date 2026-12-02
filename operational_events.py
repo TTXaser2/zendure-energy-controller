@@ -15,10 +15,14 @@ import sqlite3
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from measurement_db import resolve_measurement_db_path
+from freshness import mqtt_current_diagnostic_evidence
+from manufacturer_soc_status import diagnostic_view as manufacturer_soc_diagnostic_view
 from battery_care_stage_events import observed_care_stage, stage_label
+from battery_care_fullsoc_observation import FullSocObservationStore
 
 
 _SENTINEL = object()
@@ -36,11 +40,15 @@ class OperationalEventJournal:
         self._thread: Optional[threading.Thread] = None
         self._previous: Dict[str, Any] = {}
         self._stable_candidates: Dict[str, Dict[str, Any]] = {}
+        self._last_mqtt_recovery_window = None
         # Deliberately process-local: restart must re-confirm fresh distinct SOC
         # samples, while the incident itself remains persistent in SQLite.
         self._care_recovery_candidates: Dict[int, Dict[str, Any]] = {}
         self._care_stage_candidate: Optional[Dict[str, Any]] = None
         self._care_stage_schema_ready = False
+        # B01: read-only observation, using the journal's existing 2-s worker
+        # and existing SQLite file. No new device polls or controller calls.
+        self._full_soc_store = FullSocObservationStore()
 
     def path(self) -> str:
         cfg = self.config_getter()
@@ -238,7 +246,7 @@ class OperationalEventJournal:
         )
         conn.commit()
 
-    def _resolve(self, conn: sqlite3.Connection, dedupe_key: str, title: str, detail: str) -> None:
+    def _resolve(self, conn: sqlite3.Connection, dedupe_key: str, title: str, detail: str, *, values=None) -> None:
         """Resolve every stale open row for one live incident key.
 
         Older releases could leave more than one row open across restarts and
@@ -247,6 +255,23 @@ class OperationalEventJournal:
         the current key, so history cannot masquerade as an active fault.
         """
         now = time.time()
+        if values is not None:
+            # Preserve the entry evidence when resolving a current incident.
+            with conn:
+                rows = conn.execute(
+                    "SELECT id,detail_json FROM operational_events WHERE status='open' AND (dedupe_key=? OR event_type=?)",
+                    (dedupe_key, dedupe_key),
+                ).fetchall()
+                for event_id, raw in rows:
+                    try:
+                        opened = json.loads(raw or "{}")
+                    except (ValueError, TypeError):
+                        opened = None  # legacy malformed evidence is not reconstructed
+                    conn.execute(
+                        "UPDATE operational_events SET ended_at=?,status='resolved',title=?,detail=?,detail_json=? WHERE id=?",
+                        (now, title, detail, json.dumps({"opened": opened, "resolution": values}, ensure_ascii=False), event_id),
+                    )
+            return
         cursor = conn.execute(
             """
             UPDATE operational_events
@@ -326,6 +351,7 @@ class OperationalEventJournal:
         severity: str = "warning",
         bad_stable_s: float = 6.0,
         ok_stable_s: float = 6.0,
+        values=None,
     ) -> None:
         """Journal only a diagnosis state that remains stable for a short window.
 
@@ -348,6 +374,7 @@ class OperationalEventJournal:
                     "value": True,
                     "since": now,
                     "detail": detail_bad,
+                    "before": values.get("before") if values is not None else None,
                 }
             else:
                 # Start from an assumed prior incident so a continuously healthy
@@ -358,6 +385,7 @@ class OperationalEventJournal:
                     "value": False,
                     "since": now,
                     "detail": detail_bad,
+                    "before": values.get("before") if values is not None else None,
                 }
             return
         if bool(old) == bool(is_bad):
@@ -365,7 +393,8 @@ class OperationalEventJournal:
             return
         candidate = self._stable_candidates.get(key)
         if not candidate or bool(candidate.get("value")) != bool(is_bad):
-            self._stable_candidates[key] = {"value": bool(is_bad), "since": now, "detail": detail_bad}
+            self._stable_candidates[key] = {"value": bool(is_bad), "since": now, "detail": detail_bad,
+                                            "before": values.get("before") if values is not None else None}
             return
         candidate["detail"] = detail_bad
         threshold = bad_stable_s if is_bad else ok_stable_s
@@ -373,13 +402,88 @@ class OperationalEventJournal:
             return
         self._previous[stable_key] = bool(is_bad)
         self._stable_candidates.pop(key, None)
+        evidence = ({"before": candidate.get("before"), "current": values.get("current")}
+                    if values is not None else None)
         if is_bad:
             self._add(
                 conn, key, severity, title_bad, str(candidate.get("detail") or detail_bad),
                 dedupe_key=key, open_event=True, dedupe_window_s=_FLAP_COMPACT_WINDOW_S,
+                values=evidence,
             )
         else:
-            self._resolve(conn, key, title_ok, detail_ok)
+            self._resolve(conn, key, title_ok, detail_ok, values=evidence)
+
+    @staticmethod
+    def _mqtt_recovery_context(s):
+        """Bounded, sanitized diagnostic evidence; no raw IDs, topics or payloads."""
+        r = s.get("zendure_mqtt_recovery")
+        r = r if isinstance(r, dict) else {}
+        def age(v):
+            return v if type(v) in (int, float) and math.isfinite(v) and v >= 0 else None
+        def source(v):
+            return v if v in ("MQTT", "Lokale API", "MQTT + Lokale API") else "UNKNOWN"
+        def groups(v):
+            return [g for g in ("soc", "headunit_power") if g in str(v or "").split(",")]
+        quality = s.get("zendure_command_readback_evidence")
+        quality = quality.get("quality") if isinstance(quality, dict) else None
+        if quality not in ("INCOMPLETE", "MIXED", "CONFLICT", "MQTT_COMPLETE", "HTTP_COMPLETE", "BOTH_COMPLETE_AGREE"):
+            quality = "UNKNOWN"
+        phase = r.get("phase")
+        phase = phase if phase in ("NOT_CURRENT", "RECEIVING", "STABLE") else "UNKNOWN"
+        counts = r.get("distinct_group_observations_min2")
+        counts = counts if isinstance(counts, dict) else {}
+        return {"phase": phase, "critical_age_s": age(r.get("critical_age_s")),
+                "required_s": age(r.get("required_s")), "continuous_s": age(r.get("continuous_s")),
+                "distinct_group_observations_min2": {g: counts.get(g) if type(counts.get(g)) is int and 0 <= counts[g] <= 2 else None
+                                                    for g in ("soc", "headunit_power")},
+                "missing_groups": groups(s.get("zendure_mqtt_missing_critical_groups")),
+                "stale_groups": groups(s.get("zendure_mqtt_stale_critical_groups")),
+                "soc": {"source": source(s.get("zendure_soc_source")), "age_s": age(s.get("last_soc_update_age_seconds")),
+                        "valid": s.get("soc_valid") is True},
+                "ac": {"source": source(s.get("zendure_ac_source")), "age_s": age(s.get("last_zendure_power_update_age_seconds")),
+                       "valid": s.get("actual_zendure_power_valid") is True},
+                "fallback_active": s.get("zendure_local_api_fallback_active") is True,
+                "broker_connected": s.get("mqtt_connected") is True,
+                "command_transport_valid": s.get("mqtt_command_path_valid") is True,
+                "readback_quality": quality,
+                "command_state_complete": s.get("zendure_command_state_complete") is True,
+                "physical_effect_confirmed": s.get("command_effect_confirmed") is True}
+
+    def _observe_mqtt_stable_recovery(self, conn, s, context):
+        """One historic proof per continuous window, independent of incident resolution.
+
+        Startup requires new live evidence too. The exact opaque token, not an
+        epoch or a snapshot count, deduplicates even across journal-worker restart.
+        """
+        r = s.get("zendure_mqtt_recovery")
+        if not isinstance(r, dict) or r.get("stable") is not True or r.get("diagnostic_only") is not True:
+            return
+        if context["phase"] != "STABLE" or mqtt_current_diagnostic_evidence(s) is not True:
+            return
+        token = r.get("window_id")
+        if not isinstance(token, str) or len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+            return
+        if token == self._last_mqtt_recovery_window:
+            return
+        duration, required, critical_age = (context[k] for k in ("continuous_s", "required_s", "critical_age_s"))
+        if (duration is None or required is None or required <= 0 or duration < required
+                or critical_age is None or critical_age > required
+                or any(v != 2 for v in context["distinct_group_observations_min2"].values())):
+            return
+        now = time.time()
+        key = "zendure_mqtt_stable:" + token
+        values = {"evidence_stage": "STABLE_RECOVERY", "diagnostic_only": True, "current": context}
+        # A single SQL insertion with exact-key predicate, not time-based merging.
+        # Existing incident rows and their 6-second debounce are untouched.
+        with conn:
+            conn.execute("""INSERT INTO operational_events(event_type,severity,title,detail,started_at,ended_at,status,dedupe_key,detail_json)
+                SELECT 'zendure_mqtt_recovery','info','Zendure-MQTT: stabile Live-Datenversorgung bestätigt',?,?,?,?,?,?
+                WHERE NOT EXISTS (SELECT 1 FROM operational_events WHERE dedupe_key=?)""",
+                (f"Kritische MQTT-Gruppen mindestens {required:g} s durchgehend aktuell; mindestens zwei unabhängige Live-Beobachtungen je Gruppe. Kein Nachweis einer Command-Freigabe oder Gerätewirkung.",
+                 now, now, "resolved", key, json.dumps(values, ensure_ascii=False), key))
+            conn.execute("""DELETE FROM operational_events WHERE id IN (SELECT id FROM operational_events
+                WHERE status='resolved' ORDER BY started_at DESC LIMIT -1 OFFSET 10000)""")
+        self._last_mqtt_recovery_window = token
 
     @staticmethod
     def _public_resync_reason(reason: str) -> str:
@@ -695,13 +799,16 @@ class OperationalEventJournal:
                                      ("Reserve-Policy beendet; neutrale Gerätewirkung im Beobachtungsfenster nicht bestätigt.",time.time(),event_id))
                     conn.execute("UPDATE battery_care_reserve_cursor SET active=0,confirmed=0,last_cycle=? WHERE id=1",(cycle,))
             return
-        actual_w = s.get("actual_zendure_system_signed_power")
+        # Consume the public ControllerState.snapshot() contract.  The former
+        # internal attribute name is not exported and permanently prevented
+        # journal confirmation despite valid independent 0-W observations.
+        actual_w = s.get("zendure_system_signed_power")
         physically_neutral = (
             s.get("command_readback_matches_desired") is True
             and s.get("actual_zendure_power_valid") is True
             and type(actual_w) in (int, float) and math.isfinite(actual_w)
             and abs(float(actual_w)) <= 30
-            and (str(s.get("command_effect_category") or "") == "COMMAND_NEUTRALIZATION_CONFIRMED"
+            and (str(s.get("command_effect_state_category") or "") == "COMMAND_NEUTRALIZATION_CONFIRMED"
                  or s.get("command_effect_confirmed") is True)
         )
         now = time.time()
@@ -729,6 +836,29 @@ class OperationalEventJournal:
                                           "physical_effect_confirmed":True,"measured_power_w":actual_w,
                                           "cycle_id":cycle}), now,event_id))
                 conn.execute("UPDATE battery_care_reserve_cursor SET confirmed=1,last_cycle=? WHERE id=1",(cycle,))
+
+    def _observe_manufacturer_soc_status(self, conn, snapshot):
+        """Sample the existing snapshot; never manufacture a calibration episode.
+
+        Process-local dedupe deliberately does not join different runs or infer
+        an earlier state on restart. A first actual live observation is an
+        anchor, not a transition from an invented historical state.
+        """
+        view = manufacturer_soc_diagnostic_view(snapshot.get("manufacturer_soc_status"))
+        key = (view["status"], view["validity"], view["source"], view["raw"], view["raw_redacted"])
+        previous = self._previous.get("manufacturer_soc_status")
+        if key == previous or (previous is None and not view["fresh"]):
+            return
+        evidence_kind = "FIRST_OBSERVATION_IN_RUN" if previous is None else "OBSERVATION_CHANGE"
+        detail = view["label"] + " · Quelle: " + (view["source"] or "unbekannt")
+        if view["raw"] is not None:
+            detail += " · Rohwert: " + view["raw"]
+        elif view["raw_redacted"]:
+            detail += " · Rohwert redigiert"
+        detail += " · Kein Nachweis einer Kalibrierung oder Gerätewirkung."
+        self._add(conn, "manufacturer_soc_observation", "info", "Hersteller-SOC-Status: Beobachtung",
+                  detail, values=dict(view, evidence_kind=evidence_kind), dedupe_window_s=0.0)
+        self._previous["manufacturer_soc_status"] = key
 
     def _observe(self, conn: sqlite3.Connection, s: Dict[str, Any]) -> None:
         self._observe_care_reserve_reached(conn, s)
@@ -831,24 +961,31 @@ class OperationalEventJournal:
             )
 
         tele = str(s.get("zendure_mqtt_overall_status") or "")
-        bad = {
-            "ZENDURE_MQTT_STALE",
-            "ZENDURE_MQTT_PARTIAL_STALE",
-            "ZENDURE_MQTT_RETAINED_ONLY",
-            "ZENDURE_MQTT_AFTER_BROKER_RESTART_NO_LIVE_UPDATES",
-        }
-        self._stable_incident(
-            conn,
-            "zendure_telemetry",
-            tele in bad,
-            title_bad="Zendure-Telemetrie nicht aktuell",
-            title_ok="Zendure-Telemetrie wieder aktuell",
-            detail_bad=str(s.get("zendure_mqtt_status_reason") or tele),
-            detail_ok="Datenversorgung vollständig wiederhergestellt.",
-            severity="warning",
-            bad_stable_s=6.0,
-            ok_stable_s=6.0,
-        )
+        context = self._mqtt_recovery_context(s)
+        previous_context = self._previous.get("zendure_telemetry_context")
+        current = mqtt_current_diagnostic_evidence(s)
+        if current is None:
+            # Missing or contradictory evidence cannot complete either debounce.
+            self._stable_candidates.pop("zendure_telemetry", None)
+        else:
+            detail = ("Kein aktueller Live-Nachweis aus kritischen Zendure-MQTT-Gruppen."
+                      if not current and tele == "ZENDURE_MQTT_OK"
+                      else str(s.get("zendure_mqtt_status_reason") or tele))
+            self._stable_incident(
+                conn,
+                "zendure_telemetry",
+                not current,
+                title_bad="Zendure-Telemetrie nicht aktuell",
+                title_ok="Zendure-Telemetrie wieder aktuell",
+                detail_bad=detail,
+                detail_ok="Datenversorgung wieder aktuell (Incident-Auflösung nach 6 s); stabile MQTT-Recovery wird separat nachgewiesen.",
+                severity="warning",
+                bad_stable_s=6.0,
+                ok_stable_s=6.0,
+                values={"before": previous_context, "current": context},
+            )
+        self._previous["zendure_telemetry_context"] = context
+        self._observe_mqtt_stable_recovery(conn, s, context)
 
         effect = str(s.get("command_effect_state_category") or s.get("command_effect_category") or "")
         # Telemetry can become uncertain after a mismatch was already confirmed.
@@ -918,10 +1055,13 @@ class OperationalEventJournal:
                 item["title"] = "Zendure-Telemetrie nicht aktuell"
             else:
                 item["title"] = "Zendure-Telemetrie wieder aktuell"
-                if not detail.lower().startswith(("datenversorgung", "zustand wieder")):
-                    item["detail"] = f"Datenversorgung vollständig wiederhergestellt · zuvor: {detail}"
-                elif detail == "Zustand wieder normal.":
-                    item["detail"] = "Datenversorgung vollständig wiederhergestellt."
+                # Older rows can attest only that the incident was closed.
+                # Preserve original details as historical text, not a current
+                # or continuous-live assertion. New qualified text is unchanged.
+                if detail != "Datenversorgung wieder aktuell (Incident-Auflösung nach 6 s); stabile MQTT-Recovery wird separat nachgewiesen.":
+                    item["detail"] = "Incident historisch als aufgelöst protokolliert; stabile MQTT-Recovery nicht daraus ableitbar."
+                    if detail:
+                        item["detail"] += f" · Original: {detail}"
         elif event_type == "mqtt":
             item["title"] = "MQTT-Verbindung getrennt" if status == "open" else "MQTT-Verbindung wiederhergestellt"
         elif event_type == "command_effect":
@@ -958,10 +1098,22 @@ class OperationalEventJournal:
             compacted.append(row)
         return compacted
 
+    def full_soc_last_epoch(self, cfg: Dict[str, Any]) -> Optional[float]:
+        """Cached, device-bound historical observation; no HTTP-path DB I/O."""
+        return self._full_soc_store.last_full_epoch(FullSocObservationStore.device_key(cfg))
+
     def _run(self) -> None:
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = self._connect()
+            try:
+                self._full_soc_store.prepare(conn)
+            except (sqlite3.Error, OSError):
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                # Optional B01 evidence must not prevent existing journaling.
             self._add(
                 conn,
                 "controller_start",
@@ -972,11 +1124,30 @@ class OperationalEventJournal:
             )
             while not self._stop.wait(2.0):
                 try:
-                    self._observe(conn, self.state.snapshot())
+                    snapshot = self.state.snapshot()
+                except Exception:
+                    continue
+                try:
+                    # Samples are already received; freshness and distinct
+                    # source timestamps are checked before any SQLite write.
+                    self._full_soc_store.observe(conn, self.config_getter(), snapshot)
+                except Exception:
+                    # B01 is optional evidence, never a command/health gate.
+                    pass
+                try:
+                    self._observe(conn, snapshot)
                 except Exception:
                     # The journal is deliberately best-effort and must never affect
                     # the controller or the web status route.
                     pass
+                try:
+                    self._observe_manufacturer_soc_status(conn, snapshot)
+                except Exception:
+                    # B1 is optional, never suppress other journal observations.
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
         except Exception:
             return
         finally:
@@ -986,10 +1157,105 @@ class OperationalEventJournal:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _historical_recovery_context(value):
+        """Allowlisted stored evidence, never re-evaluate against today's state.
+
+        Missing/invalid historical fields remain unknown, not false or current.
+        No arbitrary strings, serials, topics, or dedupe tokens are exported.
+        """
+        if not isinstance(value, dict) or not any(k in value for k in ("phase", "soc", "ac")):
+            return None
+        def choice(v, allowed):
+            return v if isinstance(v, str) and v in allowed else None
+        def number(v):
+            return v if type(v) in (float, int) and 0 <= v <= 1e15 else None
+        def flag(v):
+            return v if type(v) is bool else None
+        def observation(v):
+            if not isinstance(v, dict):
+                return None
+            return {"source": choice(v.get("source"), ("MQTT", "Lokale API", "MQTT + Lokale API", "UNKNOWN")),
+                    "age_s": number(v.get("age_s")), "valid": flag(v.get("valid"))}
+        def groups(v):
+            return [g for g in ("soc", "headunit_power") if g in v] if isinstance(v, list) else None
+        counts = value.get("distinct_group_observations_min2")
+        return {
+            "phase": choice(value.get("phase"), ("NOT_CURRENT", "RECEIVING", "STABLE", "UNKNOWN")),
+            **{k: number(value.get(k)) for k in ("critical_age_s", "required_s", "continuous_s")},
+            "distinct_group_observations_min2": {g: counts.get(g) if type(counts.get(g)) is int and 0 <= counts[g] <= 2 else None
+                                                  for g in ("soc", "headunit_power")} if isinstance(counts, dict) else None,
+            "missing_groups": groups(value.get("missing_groups")), "stale_groups": groups(value.get("stale_groups")),
+            "soc": observation(value.get("soc")), "ac": observation(value.get("ac")),
+            **{k: flag(value.get(k)) for k in ("fallback_active", "broker_connected", "command_transport_valid",
+                                              "command_state_complete", "physical_effect_confirmed")},
+            "readback_quality": choice(value.get("readback_quality"), ("UNKNOWN", "INCOMPLETE", "MIXED", "CONFLICT",
+                                                                          "MQTT_COMPLETE", "HTTP_COMPLETE", "BOTH_COMPLETE_AGREE")),
+        }
+
+    @classmethod
+    def _project_recovery_evidence(cls, event_type, raw):
+        def pair(v):
+            if not isinstance(v, dict):
+                return None
+            before = cls._historical_recovery_context(v.get("before"))
+            current = cls._historical_recovery_context(v.get("current"))
+            return {"before": before, "current": current} if before is not None or current is not None else None
+        try:
+            values = json.loads(raw) if raw is not None else None
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if not isinstance(values, dict):
+            return None
+        if event_type == "zendure_mqtt_recovery":
+            current = cls._historical_recovery_context(values.get("current"))
+            if values.get("evidence_stage") == "STABLE_RECOVERY" and values.get("diagnostic_only") is True and current is not None:
+                return {"evidence_stage": "STABLE_RECOVERY", "diagnostic_only": True, "current": current}
+            return None
+        if "opened" in values or "resolution" in values:
+            opened, resolution = pair(values.get("opened")), pair(values.get("resolution"))
+            return {"opened": opened, "resolution": resolution} if opened is not None or resolution is not None else None
+        return pair(values)
+
+    def list_recovery_evidence(self, days: int = 2, limit: int = 250) -> Dict[str, Any]:
+        """Optional read-only projection of persisted F06 rows, without display compaction.
+
+        Not an event reconstruction: the existing incident lifecycle and retention
+        can already have merged or removed older evidence. Never create a new DB
+        or migrate a legacy DB just for this optional export.
+        """
+        days, limit = max(1, min(days, 90)), max(1, min(limit, 250))
+        conn = None
+        try:
+            conn = sqlite3.connect(Path(self.path()).as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            rows = conn.execute("""
+                SELECT id,event_type,started_at,ended_at,status,occurrence_count,
+                       CASE WHEN length(detail_json)<=16384 THEN detail_json ELSE NULL END
+                FROM operational_events
+                WHERE event_type IN ('zendure_telemetry','zendure_mqtt_recovery')
+                  AND (started_at>=? OR status='open')
+                ORDER BY started_at DESC,id DESC LIMIT ?
+            """, (time.time() - days * 86400, limit + 1)).fetchall()
+            items = []
+            for event_id, event_type, start, end, status, count, raw in rows[:limit]:
+                evidence = self._project_recovery_evidence(event_type, raw)
+                items.append({"id": event_id, "event_type": event_type, "started_at": start,
+                              "ended_at": end, "status": status if status in ("open", "resolved") else None,
+                              "occurrence_count": count, "evidence": evidence,
+                              "evidence_status": "STORED" if evidence is not None else "UNAVAILABLE"})
+            return {"status": "OK", "limit": limit, "truncated": len(rows) > limit, "items": items}
+        except (sqlite3.Error, OSError, ValueError):
+            return {"status": "UNAVAILABLE", "limit": limit, "truncated": None, "items": []}
+        finally:
+            if conn is not None:
+                conn.close()
+
     def list_recent(self, days: int = 2, limit: int = 250) -> List[Dict[str, Any]]:
+        # Status/diagnostic GETs must not initialize or migrate the journal.
+        # The existing journal writer owns database initialization.
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = self._connect()
+            conn = sqlite3.connect(Path(self.path()).as_uri() + "?mode=ro", uri=True, timeout=1.0)
             since = time.time() - max(1, days) * 86400
             rows = conn.execute(
                 """

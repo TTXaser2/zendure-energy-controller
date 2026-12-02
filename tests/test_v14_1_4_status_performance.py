@@ -59,6 +59,8 @@ def test_status_day_interval_mapping_preserves_latest_active_overlap_semantics(t
 
     assert [p["mode"] for p in payload["points"]] == ["AUTO", "AUTO", "HOLD", "AUTO"]
     assert [p["control_reason"] for p in payload["points"]] == ["R1", "R1", "R1", "R1"]
+    # No actual sample timestamps: no fabricated primary limit history.
+    assert all(p["primary_limits"] is None for p in payload["points"])
 
 
 def test_status_day_outer_cache_keeps_multiple_recent_days():

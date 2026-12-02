@@ -18,11 +18,11 @@ Das gelbe Banner `UI-VORSCHAU · Simulierte Speicher- und Statusdaten · keine S
 ## Szenarien
 
 - `zendure_only`: eine Zendure-Unit ohne Primärspeicher
-- `dual_zendure_primary`: zwei Zendure-Units mit Primärspeicher
+- `dual_zendure_primary`: synthetische Darstellung zweier Zendure-Units mit Primärspeicher (keine Produktsteuerungsfreigabe)
 
 ## Start per systemd
 
-Die Unit wird vom RC10-Update installiert, aber nicht automatisch aktiviert:
+Die Unit ist Bestandteil des V18.3.0-Kandidaten. Der Installer ist derzeit gesperrt. Bei einem später freigegebenen Fresh Install bleibt der Vorschau-Dienst deaktiviert; beim Update wird ein zuvor aktiver Dienst wieder gestartet. Auf einer bereits unterstützten Installation kann der Vorschau-Dienst separat gestartet werden:
 
 ```bash
 sudo systemctl start zendure-status-preview.service

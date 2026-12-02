@@ -17,19 +17,19 @@ Die RC11-Produktivprüfung zeigte:
 
 ## 2. Produktiv verifizierter Vertrag
 
-Gerät:
+Gerät (Kennung für die Publikationsfassung synthetisch ersetzt):
 
 ```text
-DEMOZEC00000001
+ZECDEMO00000001
 ```
 
 Command-Topics:
 
 ```text
-Zendure/switch/DEMOZEC00000001/smartMode/set
-Zendure/select/DEMOZEC00000001/acMode/set
-Zendure/number/DEMOZEC00000001/inputLimit/set
-Zendure/number/DEMOZEC00000001/outputLimit/set
+Zendure/switch/ZECDEMO00000001/smartMode/set
+Zendure/select/ZECDEMO00000001/acMode/set
+Zendure/number/ZECDEMO00000001/inputLimit/set
+Zendure/number/ZECDEMO00000001/outputLimit/set
 ```
 
 Zulässige Payloads beziehungsweise Bereiche:

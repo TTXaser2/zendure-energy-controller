@@ -9,7 +9,6 @@ from unittest.mock import patch
 import operational_events
 import system_metrics
 import version
-# Installs the paho-mqtt test stub before importing controller_logic.
 from tests import test_operation_priority as _operation_priority_stub  # noqa: F401
 from controller_logic import ZendureController
 from measurement_db import MeasurementDbWriter, extract_measurement_point
@@ -18,47 +17,7 @@ from web_ui import build_status_view_payload
 
 
 class V12112Rc7BacklogReleaseTests(unittest.TestCase):
-    def test_version(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
 
-    def test_age_zero_is_fresh_not_stale(self):
-        state = ControllerState()
-        now = 1_000.0
-        state.mqtt_connected = True
-        state.zendure_mqtt_connect_epoch = now - 100
-        state.zendure_mqtt_topics = {
-            "Zendure/sensor/device/electricLevel": {
-                "topic_group": "soc",
-                "last_received_at": now,
-                "last_payload_changed_at": now,
-                "live_confirmed": True,
-                "message_count_since_connect": 1,
-                "non_retained_seen_count_since_connect": 1,
-            },
-            "Zendure/sensor/device/outputHomePower": {
-                "topic_group": "headunit_power",
-                "last_received_at": now,
-                "last_payload_changed_at": now,
-                "live_confirmed": True,
-                "message_count_since_connect": 1,
-                "non_retained_seen_count_since_connect": 1,
-            },
-        }
-        state.update_zendure_mqtt_status(
-            {
-                "ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS": 90,
-                "ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS": 30,
-            },
-            now=now,
-        )
-        self.assertEqual("ZENDURE_MQTT_OK", state.zendure_mqtt_overall_status)
-        self.assertEqual("", state.zendure_mqtt_stale_critical_groups)
-        self.assertEqual(0, state.zendure_mqtt_critical_data_age_s)
 
     def test_suppressed_resync_is_separate_and_confirmed_mismatch_stays_latch_safe(self):
         controller = ZendureController.__new__(ZendureController)

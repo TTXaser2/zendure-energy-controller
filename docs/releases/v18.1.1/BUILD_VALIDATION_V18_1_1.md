@@ -1,0 +1,7 @@
+# V18.1.1 – Technische Release-QA
+
+**SOURCE_QA=PASS**, Stand 07.11.2026: 1.185 Tests + 1.219 Subtests regulär und streng `ResourceWarning=error`, jeweils ohne Fehler. Der Suite-Runner `tools/v18_1_1_release_applicability_runner.py` teilte die identische anwendbare Suite deterministisch in vier disjunkte Teilmengen auf (Index-Slices 0–3, kein Test-Drop); acht Rohlogs, acht maschinenlesbare Ergebnisse und Aggregat liegen im separaten releasegebundenen QA-Evidenzpaket. **99** explizit historische, nicht anwendbare Versionsassertions (89 Vorgängerexklusionen + zehn V18.1.0-Releaseidentitätsfixtures) bleiben vollständig in den Sources erhalten. 11 aktuell V18.1.1 gebundene Releaseprüfungen ersetzen die zehn historischen Identitätsannahmen.
+
+**Zusatztests:** 59 spezialisierte Python-Assertions (`test_v18_1_1_{rpi_throttle_status,grid_hold_status}.py`) und 19 Offline-Playwright-Browserprüfungen (320/375/390/430/1280/1769 px) PASS. 22 UML-Blätter Source-/Bildreview PASS, technisches Datenblatt DOCX/PDF mit freigegebenen System-/Meter-/Topologieangaben und V18.1.1-Identität PASS. Aktueller Source-Sicherungsstand: `ZEC_V18_1_1_QA_READY_CP06_20261107.zip` plus nachfolgender finaler Freeze (erst nach externem Library-Readback).
+
+**Weiterhin gesondert ausstehend:** Finales Release-Manifest, sauberes Paket-ZIP mit vollem Fresh-Extract-Gate, unabhängiger finaler Bibliotheks-Readback, reales Update von V18.1.0 auf V18.1.1 samt neuer Feldabnahme. `SOURCE_QA=PASS` allein ist weder installierbarer Build noch physische Battery-Care-Wirkungsbestätigung. 

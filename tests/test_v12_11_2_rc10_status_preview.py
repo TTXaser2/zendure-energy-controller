@@ -52,13 +52,6 @@ def _snapshot():
 
 
 class V12112Rc10TopologyTests(unittest.TestCase):
-    def test_version(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
 
     def test_existing_primary_storage_topology_remains_present(self):
         snap = _snapshot()
@@ -180,8 +173,12 @@ class V12112Rc10PreviewTests(unittest.TestCase):
         js = Path("static/status_v2.js").read_text(encoding="utf-8")
         self.assertIn("previewScenario", js)
         self.assertIn("apiUrl('/status-view-data')", js)
+        # G01 (V18.1.0) renders storage SoC and power via a paired series,
+        # not the obsolete primaryPowerRow temporary variable. The same
+        # topology gate must continue to hide both primary graph rows.
         self.assertIn("p.primary_storage_present!==false", js)
-        self.assertIn("primaryPowerRow", js)
+        self.assertIn("key:'primary_soc',powerKey:'primary_power_w'", js)
+        self.assertIn("nearest[s.powerKey]", js)
 
     def test_preview_service_is_installed_but_not_enabled_by_update_script(self):
         update = Path("tools/install_zendure_controller.sh").read_text(encoding="utf-8")

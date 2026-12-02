@@ -16,8 +16,6 @@ from tests.test_operation_priority import (
     base_cfg,
     fresh_state,
 )
-# Importing test_operation_priority installs the paho-mqtt test stub before
-# controller_logic is imported.
 from controller_logic import ZendureController
 from state import ControllerState
 from tests.test_v12_11_2_rc12_command_contract import SmartRecordingMqtt
@@ -72,13 +70,6 @@ def payload(cfg, snap):
 
 
 class Rc19StatusTextTests(unittest.TestCase):
-    def test_version(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
 
     def test_discharge_path_is_not_misclassified_as_charge(self):
         snap = {
@@ -155,6 +146,11 @@ class Rc19CapacityAndFixedModeTests(unittest.TestCase):
         snap = ControllerState().snapshot()
         snap.update({
             "battery_soc": 80,
+            # K01: the compatibility test measures recomputation from a valid,
+            # CURRENT SoC. A stale/unverified SoC must yield unknown capacity.
+            "soc_valid": True,
+            "soc_fresh": True,
+            "last_soc_update_age_seconds": 1,
             "zendure_remaining_capacity_kwh": 0.05,
             "grid_power_valid": True,
             "raw_grid_power": 0,
@@ -259,6 +255,14 @@ class Rc19LocalApiUiTests(unittest.TestCase):
             "zendure_local_api_latest_error_code": "NONE",
             "zendure_telemetry_source": "MQTT",
             "zendure_local_api_fallback_active": False,
+            # The configured preference and generic transport label alone do
+            # not establish selected, current per-property observations.
+            "zendure_soc_source": "MQTT", "zendure_ac_source": "MQTT",
+            "battery_soc": 50, "last_soc_update_age_seconds": 1,
+            "soc_valid": True, "soc_fresh": True,
+            "zendure_ac_live_admission_seen": True,
+            "actual_zendure_power_valid": True, "actual_zendure_power_age_s": 1,
+            "zendure_system_signed_power": 0,
         })
         snap.update(updates)
         return cfg, payload(cfg, snap)
@@ -275,7 +279,8 @@ class Rc19LocalApiUiTests(unittest.TestCase):
         self.assertIn("API-Snapshotübernahme, synchron", rendered)
 
     def test_api_fallback_active_is_named(self):
-        _, result = self._api_payload(zendure_telemetry_source="LOCAL_API", zendure_local_api_fallback_active=True)
+        _, result = self._api_payload(zendure_telemetry_source="LOCAL_API", zendure_local_api_fallback_active=True,
+                                      zendure_soc_source="Lokale API", zendure_ac_source="Lokale API")
         self.assertEqual("Snapshot aktuell · API liefert aktive Telemetrie", result["diag"]["api"])
         self.assertTrue(result["diag"]["api_fallback_active"])
 

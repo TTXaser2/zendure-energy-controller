@@ -279,7 +279,7 @@ class Rc12CommandContractTests(unittest.TestCase):
         self.assertEqual("LATE_EFFECT_GUARD_NEUTRALIZATION_SENT", state.command_publish_event)
 
     def test_verified_local_mqtt_command_topics_are_exact(self):
-        device_id = "DEMOZEC00000001"
+        device_id = "ZECDEMO00000001"
         cfg = {"DEVICE_ID": device_id}
         bridge = MqttBridge(ControllerState(), lambda: cfg)
         topics = bridge.topics()
@@ -298,7 +298,7 @@ class Rc12CommandContractTests(unittest.TestCase):
         )
 
     def test_runtime_cannot_disable_smart_mode(self):
-        cfg = {"DEVICE_ID": "DEMOZEC00000001", "MIN_COMMAND_CHANGE_W": 50}
+        cfg = {"DEVICE_ID": "ZECDEMO00000001", "MIN_COMMAND_CHANGE_W": 50}
         bridge = MqttBridge(ControllerState(), lambda: cfg)
         with self.assertRaisesRegex(ValueError, "nicht deaktivieren"):
             bridge.set_smart_mode(False)

@@ -65,7 +65,10 @@ def test_all_operational_setting_purposes_are_individually_authored():
         assert len(purpose) >= 110, row.key
         assert 'Wirksamkeit nach Speichern:' not in purpose, row.key
         assert 'Konfiguration für' not in purpose, row.key
-    assert len(rows) == 190
+    from settings_registry import SETTINGS, is_operational_surface
+    keys = [row.key for row in rows]
+    assert keys and len(keys) == len(set(keys))
+    assert set(keys) == {spec.key for spec in SETTINGS if is_operational_surface(spec)}
 
 def test_no_placeholder_applicability_in_help_dialog():
     from pathlib import Path

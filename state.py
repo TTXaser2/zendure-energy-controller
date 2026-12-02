@@ -6,6 +6,7 @@
 
 import hashlib
 import json
+import math
 import threading
 import time
 from collections import deque
@@ -13,11 +14,30 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Deque, Dict, List, Optional
 
-from measurement import derive_zendure_actual_power, signed_zendure_target_w
+from command_readback_evidence import CORE, PROPERTIES, CommandReadbackEvidence, evidence_value
+from cross_charge import primary_mqtt_context
+from measurement import derive_zendure_actual_power, signed_zendure_target_w, telemetry_int
 from zendure_power_observation import derive_zendure_power_observation
-from freshness import boolean_status, timestamp_status
+from freshness import DataStatus, MqttRecoveryEvidence, boolean_status, timestamp_status
+from manufacturer_soc_status import ManufacturerSocStatus
 from translations import limiter_text, mode_label, path_label, technical_limiter_text
 from version import APP_VERSION
+
+# Resource bounds, not telemetry validity or command thresholds. The HTTP
+# parser already limits an admitted pack inventory to eight entries. Reserve
+# another eight slots for the existing unbound MQTT-only compatibility path.
+MAX_HTTP_PACKS = 8
+MAX_LEGACY_MQTT_PACKS = 8
+MAX_ZENDURE_TOPIC_RECORDS = 200
+_PACK_TOPIC_FIELDS = frozenset(("maxTemp", "power", "socLevel", "state"))
+_HEADUNIT_TOPIC_FIELDS = {
+    "sensor": frozenset(("electricLevel", "gridInputPower", "outputHomePower", "packInputPower",
+                         "outputPackPower", "gridOffPower", "solarInputPower", "hyperTmp",
+                         "chargeMaxLimit", "gridOffMode", "socStatus")),
+    "number": frozenset(("inputLimit", "outputLimit", "inverseMaxPower", "chargeMaxLimit", "gridOffMode")),
+    "select": frozenset(("acMode", "gridOffMode")),
+    "switch": frozenset(("smartMode",)),
+}
 
 
 def power_flow_meaning(value: float, positive_label: str = "Netzbezug", negative_label: str = "Einspeisung", deadband: float = 1.0) -> str:
@@ -331,6 +351,40 @@ class ControllerState:
     zendure_device_charge_max_limit_updated_epoch: Optional[float] = None
     zendure_grid_off_mode_updated_epoch: Optional[float] = None
     zendure_command_state_source: str = ""
+    _command_readback_evidence: CommandReadbackEvidence = field(default_factory=CommandReadbackEvidence, repr=False)
+    _command_readback_max_age_s: float = 30.0
+    _command_readback_live_admission_seen: bool = field(default=False, repr=False)
+    _command_core_qualification: Dict[str, str] = field(default_factory=dict, repr=False)
+    _command_core_source: str = field(default="UNKNOWN", repr=False)
+    _command_property_owners: Dict[str, str] = field(default_factory=dict, repr=False)
+    _command_bound_device: Optional[str] = field(default=None, repr=False)
+    _command_http_generation: Optional[int] = field(default=None, repr=False)
+    _command_http_admitted: bool = field(default=False, repr=False)
+    # Selected headunit values have independent owners; the historical UI
+    # telemetry_source label is not a reliable per-property ownership record.
+    _selected_soc_owner: str = field(default="", repr=False)
+    _soc_received_monotonic: Optional[float] = field(default=None, repr=False)
+    _mqtt_soc_received_monotonic: Optional[float] = field(default=None, repr=False)
+    # Bounded raw live observation, including the last invalid receipt.
+    _mqtt_soc_observation: Optional[tuple] = field(default=None, repr=False)
+    _api_soc_received_monotonic: Optional[float] = field(default=None, repr=False)
+    _api_soc_context: Optional[tuple] = field(default=None, repr=False)
+    # Two independent HTTP SOC properties, not the latest report timestamp.
+    _http_soc_observations: Dict[str, tuple] = field(default_factory=dict, repr=False)
+    _http_soc_eligible: bool = field(default=False, repr=False)
+    _selected_http_soc_property: str = field(default="", repr=False)
+    _soc_timeout_seconds: float = field(default=90, repr=False)
+    _selected_power_owners: Dict[str, str] = field(default_factory=dict, repr=False)
+    # Bounded independent AC observations, including invalid watermarks.
+    # (source, property) -> (normalized value or None, receipt, wall, context).
+    _ac_raw_observations: Dict[tuple, tuple] = field(default_factory=dict, repr=False)
+    _aux_power_raw_observations: Dict[tuple, tuple] = field(default_factory=dict, repr=False)
+    _aux_power_http_eligible: bool = field(default=False, repr=False)
+    _power_received_monotonic: Dict[str, float] = field(default_factory=dict, repr=False)
+    _power_live_admission_seen: bool = field(default=False, repr=False)
+    _power_observation_received_monotonic: Optional[float] = field(default=None, repr=False)
+    _power_timeout_seconds: float = field(default=90, repr=False)
+    _headunit_context_requires_ac_pair: bool = field(default=False, repr=False)
     zendure_flash_protection_active: bool = False
     zendure_flash_protection_reason: str = "smartMode noch nicht bestätigt."
     zendure_command_state_complete: bool = False
@@ -369,6 +423,10 @@ class ControllerState:
     # Zeitstempel / Staleness
     last_shelly_update_epoch: Optional[float] = None
     grid_power_sample_epoch: Optional[float] = None
+    grid_power_sample_monotonic: Optional[float] = None
+    _grid_live_admission_seen: bool = False
+    _grid_config_context: Optional[tuple] = field(default=None, repr=False)
+    _grid_listener_generation: Optional[int] = field(default=None, repr=False)
     last_shelly_update_time: str = "-"
     last_soc_update_epoch: Optional[float] = None
     last_soc_update_time: str = "-"
@@ -385,6 +443,9 @@ class ControllerState:
     # freshness authority while preserving wall-clock time for UI/history.
     last_sma_battery_update_monotonic: Optional[float] = None
     last_sma_battery_update_time: str = "-"
+    _primary_modbus_generation: int = field(default=0, repr=False)
+    _primary_mqtt_context: Optional[tuple] = field(default=None, repr=False)
+    _primary_mqtt_receipts: Dict[str, tuple] = field(default_factory=dict, repr=False)
     primary_storage_data_available: bool = False
     primary_storage_source_profile: str = ""
     primary_storage_source_type: str = ""
@@ -449,6 +510,7 @@ class ControllerState:
     zendure_local_api_last_success_epoch: Optional[float] = None
     zendure_local_api_last_success_monotonic: Optional[float] = None
     zendure_local_api_snapshot_valid: bool = False
+    zendure_local_api_identity_status: str = "NO_REPORT"
     zendure_local_api_snapshot_stale: bool = True
     zendure_local_api_snapshot_stale_after_s: float = 30.0
     zendure_local_api_request_duration_ms: Optional[float] = None
@@ -547,9 +609,29 @@ class ControllerState:
     lowest_battery_temperature_time: str = "-"
     zendure_pack_temperatures: List[Dict[str, Any]] = field(default_factory=list)
     zendure_battery_details: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    _pack_temperature_received_monotonic: Dict[str, Dict[str, float]] = field(default_factory=dict, repr=False)
+    _pack_temperature_context: Dict[str, Dict[str, tuple]] = field(default_factory=dict, repr=False)
+    # Bound to the same admitted pack rows as the existing inventory.
+    # Per row: (source, property) -> (value or invalid, monotonic, epoch, context).
+    _pack_metric_raw: Dict[str, Dict[tuple, tuple]] = field(default_factory=dict, repr=False)
+    _pack_metric_fallback_only: bool = True
+    _pack_metric_soc_timeout: float = 90
+    _pack_metric_power_timeout: float = 90
+    _pack_metric_http_enabled: bool = False
+    _pack_metric_http_context: Optional[tuple] = None
+    _pack_metric_mqtt_context: Optional[tuple] = None
+    _http_pack_ids: frozenset = field(default_factory=frozenset, repr=False)
+    _http_pack_inventory_complete: bool = False
+    _http_pack_inventory_receipt: Optional[float] = None
+    _http_pack_inventory_timeout: float = 0.0
+    zendure_pack_inventory_rejected_count: int = 0
+    zendure_mqtt_topic_inventory_evictions: int = 0
 
     # Historien
     power_history: Deque[float] = field(default_factory=lambda: deque(maxlen=5))
+    _grid_filter_context: Optional[tuple] = field(default=None, repr=False)
+    _grid_filter_last_receipt: Optional[float] = field(default=None, repr=False)
+    _grid_filter_last_value: Optional[float] = field(default=None, repr=False)
     graph_history: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
     event_history: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=50))
     mqtt_topic_diagnostics: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=200))
@@ -558,6 +640,12 @@ class ControllerState:
     zendure_mqtt_connect_epoch: Optional[float] = None
     zendure_mqtt_disconnect_epoch: Optional[float] = None
     zendure_mqtt_topics: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    _zendure_mqtt_topic_receipts: Dict[str, Dict[str, float]] = field(default_factory=dict, repr=False)
+    _zendure_mqtt_connect_monotonic: Optional[float] = None
+    _zendure_mqtt_diagnostic_device_id: str = ""
+    _zendure_mqtt_diagnostic_timeout_s: int = 90
+    _zendure_mqtt_recovery_evidence: MqttRecoveryEvidence = field(default_factory=MqttRecoveryEvidence, repr=False)
+    _manufacturer_soc_status: ManufacturerSocStatus = field(default_factory=ManufacturerSocStatus, repr=False)
     zendure_mqtt_overall_status: str = "ZENDURE_MQTT_STALE"
     zendure_mqtt_status_reason: str = "Noch keine Zendure-MQTT-Daten empfangen."
     zendure_mqtt_live_confirmed: bool = False
@@ -665,38 +753,106 @@ class ControllerState:
             self.mqtt_topic_diagnostics.clear()
             return removed
 
-    def mark_zendure_mqtt_connect(self, now: Optional[float] = None) -> None:
+    @staticmethod
+    def _mqtt_observation_age(now_monotonic: float, receipt: Optional[float]) -> Optional[float]:
+        if receipt is None or not math.isfinite(receipt) or not math.isfinite(now_monotonic):
+            return None
+        age = now_monotonic - receipt
+        return age if age >= 0 else None
+
+    def _reset_mqtt_live_receipts_locked(self) -> None:
+        self._zendure_mqtt_recovery_evidence.reset()
+        self._manufacturer_soc_status.reset()
+        for info in self.zendure_mqtt_topics.values():
+            info["live_confirmed"] = False
+            info["last_live_received_at"] = None
+            info["last_live_payload_valid"] = False
+        for receipts in self._zendure_mqtt_topic_receipts.values():
+            receipts.pop("live", None)
+        self.zendure_mqtt_live_confirmed = False
+
+    def mark_zendure_mqtt_connect(self, now: Optional[float] = None, *, now_monotonic: Optional[float] = None) -> None:
         """Mark MQTT reconnect and reset per-connection live confirmation."""
         with self.lock:
             ts = now if now is not None else time.time()
             self.mqtt_connected = True
             self.zendure_mqtt_connect_epoch = ts
+            self._zendure_mqtt_connect_monotonic = time.monotonic() if now_monotonic is None else now_monotonic
             self.zendure_mqtt_disconnect_epoch = None
             for info in self.zendure_mqtt_topics.values():
                 info["message_count_since_connect"] = 0
                 info["non_retained_seen_count_since_connect"] = 0
                 info["retain_seen_count_since_connect"] = 0
-                info["live_confirmed"] = False
-            self.zendure_mqtt_live_confirmed = False
+            self._reset_mqtt_live_receipts_locked()
             self.zendure_mqtt_retained_only = False
             self.zendure_mqtt_partial_stale = False
             self.zendure_mqtt_after_broker_restart_no_live_updates = False
+            self._invalidate_selected_headunit_telemetry_locked("MQTT")
+            self._invalidate_pack_metrics_locked("MQTT", now_epoch=now)
             self.invalidate_zendure_command_state("MQTT-Verbindung neu aufgebaut")
 
     def mark_zendure_mqtt_disconnect(self, now: Optional[float] = None) -> None:
         with self.lock:
             self.mqtt_connected = False
             self.zendure_mqtt_disconnect_epoch = now if now is not None else time.time()
-            self.zendure_mqtt_live_confirmed = False
+            self._reset_mqtt_live_receipts_locked()
+            self._zendure_mqtt_connect_monotonic = None
+            self._invalidate_selected_headunit_telemetry_locked("MQTT")
+            self._invalidate_pack_metrics_locked("MQTT", now_epoch=now)
             self.invalidate_zendure_command_state("MQTT-Verbindung getrennt")
 
-    def track_zendure_mqtt_topic(self, topic: str, payload: str, retain: bool, group: str, now: Optional[float] = None) -> None:
-        """Track topic freshness and retained/live evidence for controller diagnostics."""
+    def _mqtt_topic_reserved_locked(self, topic: str) -> bool:
+        parts = topic.split("/")
+        if len(parts) != 4 or parts[0] != "Zendure":
+            return False
+        _, kind, identity, prop = parts
+        device = self._command_bound_device or self._zendure_mqtt_diagnostic_device_id
+        return bool((identity == device and prop in _HEADUNIT_TOPIC_FIELDS.get(kind, ()))
+                    or (kind == "sensor" and identity in self.zendure_battery_details
+                        and prop in _PACK_TOPIC_FIELDS))
+
+    def _reserve_mqtt_topic_record_locked(self, topic: str) -> bool:
+        if topic in self.zendure_mqtt_topics or len(self.zendure_mqtt_topics) < MAX_ZENDURE_TOPIC_RECORDS:
+            return True
+        # Evict only optional diagnostic records, never a required headunit
+        # or active pack receipt/watermark. Both dictionaries share one budget.
+        optional = (k for k in self.zendure_mqtt_topics if not self._mqtt_topic_reserved_locked(k))
+        victim = min(optional, key=lambda k: self._zendure_mqtt_topic_receipts.get(k, {}).get("received", -math.inf), default=None)
+        if victim is None:
+            return False
+        self.zendure_mqtt_topics.pop(victim, None)
+        self._zendure_mqtt_topic_receipts.pop(victim, None)
+        self.zendure_mqtt_topic_inventory_evictions += 1
+        return True
+
+    @staticmethod
+    def mqtt_recovery_context(cfg):
+        return (str(cfg.get("DEVICE_ID") or "").strip(),
+                int(cfg.get("ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS", cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90))))
+
+    def track_zendure_mqtt_topic(self, topic: str, payload: str, retain: bool, group: str, now: Optional[float] = None, *, received_monotonic: Optional[float] = None, recovery_context=None) -> bool:
+        """Track delivery/live change; return whether receipt may reach active consumers."""
         if not topic.startswith("Zendure/"):
-            return
+            return False
         now_epoch = now if now is not None else time.time()
+        receipt = time.monotonic() if received_monotonic is None else received_monotonic
+        if not math.isfinite(receipt) or receipt < 0:
+            return False
         digest = hashlib.sha256(str(payload).encode("utf-8", errors="replace")).hexdigest()[:16]
         with self.lock:
+            # Reject delayed pre-connect observations and older per-topic receipts.
+            if self._zendure_mqtt_connect_monotonic is not None and receipt < self._zendure_mqtt_connect_monotonic:
+                return False
+            if not self._reserve_mqtt_topic_record_locked(topic):
+                return False
+            receipts = self._zendure_mqtt_topic_receipts.setdefault(topic, {})
+            if "received" in receipts and receipt < receipts["received"]:
+                return False
+            # A same-receipt SOC delivery is not a distinct live observation.
+            # Keep diagnostic validity consistent with the active SOC watermark.
+            if group == "soc" and not retain and "live" in receipts and receipt <= receipts["live"]:
+                return False
+            receipts["received"] = receipt
             info = self.zendure_mqtt_topics.get(topic, {
                 "topic": topic,
                 "topic_group": group,
@@ -718,6 +874,10 @@ class ControllerState:
             if info.get("first_received_at") is None:
                 info["first_received_at"] = round(now_epoch, 3)
             info["topic_group"] = group
+            # Receipt and validity are separate; malformed critical samples are
+            # not evidence that an AC or SOC property is usable.
+            if group in {"soc", "headunit_power"}:
+                info["payload_valid"] = telemetry_int(payload, minimum=0, maximum=100 if group == "soc" else None) is not None
             info["last_received_at"] = round(now_epoch, 3)
             info["message_count"] = int(info.get("message_count") or 0) + 1
             info["message_count_since_connect"] = int(info.get("message_count_since_connect") or 0) + 1
@@ -729,29 +889,85 @@ class ControllerState:
                 info["non_retained_seen_count"] = int(info.get("non_retained_seen_count") or 0) + 1
                 info["non_retained_seen_count_since_connect"] = int(info.get("non_retained_seen_count_since_connect") or 0) + 1
                 info["live_confirmed"] = True
+                info["last_live_received_at"] = now_epoch
+                receipts["live"] = receipt
+                info["last_live_payload_valid"] = info.get("payload_valid", True)
                 self.zendure_mqtt_last_live_epoch_s = round(now_epoch, 3)
             if info.get("last_payload_hash") != digest:
                 info["last_payload_hash"] = digest
                 info["last_payload_changed_at"] = round(now_epoch, 3)
+                receipts["changed"] = receipt
             self.zendure_mqtt_topics[topic] = info
             self.zendure_mqtt_last_received_epoch_s = round(now_epoch, 3)
+            if recovery_context is not None:
+                self._zendure_mqtt_recovery_evidence.configure(*recovery_context)
+            else:
+                self._zendure_mqtt_recovery_evidence.configure(
+                    self._command_bound_device or self._zendure_mqtt_diagnostic_device_id,
+                    self._zendure_mqtt_diagnostic_timeout_s)
+            self._zendure_mqtt_recovery_evidence.observe(topic, group,
+                info.get("last_live_payload_valid", False), receipt, retain, self.mqtt_connected)
+            return True
 
-    def _zendure_mqtt_group_summary_locked(self, now_epoch: float, timeout_s: int) -> Dict[str, Dict[str, Any]]:
+    def configure_manufacturer_soc_status(self, cfg):
+        with self.lock:
+            self._manufacturer_soc_status.configure(cfg)
+
+    def observe_manufacturer_soc_status(self, payload, cfg, *, retained, epoch_s, receipt):
+        with self.lock:
+            self._manufacturer_soc_status.configure(cfg)
+            if self._command_bound_device != cfg.get("DEVICE_ID"):
+                return False
+            return self._manufacturer_soc_status.observe(payload, retained=retained,
+                epoch_s=epoch_s, receipt=receipt, now=time.monotonic(), connected=self.mqtt_connected,
+                connect_receipt=self._zendure_mqtt_connect_monotonic)
+
+    def manufacturer_soc_status_snapshot(self, now_monotonic=None):
+        with self.lock:
+            return self._manufacturer_soc_status.snapshot(
+                time.monotonic() if now_monotonic is None else now_monotonic,
+                self.mqtt_connected, self._command_bound_device)
+
+    def zendure_mqtt_recovery_snapshot(self, now_monotonic=None):
+        with self.lock:
+            return self._zendure_mqtt_recovery_evidence.snapshot(
+                time.monotonic() if now_monotonic is None else now_monotonic, self.mqtt_connected)
+
+    def _zendure_mqtt_group_summary_locked(self, now_monotonic: float, timeout_s: int) -> Dict[str, Dict[str, Any]]:
         groups: Dict[str, Dict[str, Any]] = {}
+        newest_delivery: Dict[str, float] = {}
+        device = self._zendure_mqtt_diagnostic_device_id
+        prefix = f"Zendure/sensor/{device}/"
+        required = {
+            "soc": (prefix + "electricLevel",),
+            "headunit_power": (prefix + "gridInputPower", prefix + "outputHomePower"),
+        } if device else {"soc": (), "headunit_power": ()}
+        headunit_topics = {prefix + name for name in (
+            "gridInputPower", "outputHomePower", "packInputPower", "outputPackPower",
+            "gridOffPower", "solarInputPower",
+        )} if device else set()
         for topic, raw_info in self.zendure_mqtt_topics.items():
             info = dict(raw_info)
             group = str(info.get("topic_group") or "other")
+            parts = topic.split("/")
+            if len(parts) == 4 and parts[:2] == ["Zendure", "sensor"] and parts[3] in _PACK_TOPIC_FIELDS:
+                membership = self._pack_membership_locked(parts[2], now_monotonic)
+                info["pack_membership"] = membership
+                if parts[3] == "power":
+                    group = "pack_power" if membership == "HTTP_BOUND" else "pack_power_unbound"
+            # Do not trust an old classification after a configuration change,
+            # nor a caller-supplied group label for another device.
+            if group == "soc" and topic not in required["soc"]:
+                group = "optional_diagnostics"
+            elif group == "headunit_power" and topic not in headunit_topics:
+                group = "optional_diagnostics"
             last_received = info.get("last_received_at")
-            try:
-                age_s = max(0, int(now_epoch - float(last_received))) if last_received is not None else None
-            except Exception:
-                age_s = None
+            receipts = self._zendure_mqtt_topic_receipts.get(topic, {})
+            delivery_age = self._mqtt_observation_age(now_monotonic, receipts.get("received"))
+            change_age = self._mqtt_observation_age(now_monotonic, receipts.get("changed"))
+            age_s = int(delivery_age) if delivery_age is not None else None
             info["age_s"] = age_s
-            last_changed = info.get("last_payload_changed_at")
-            try:
-                info["payload_changed_age_s"] = max(0, int(now_epoch - float(last_changed))) if last_changed is not None else None
-            except Exception:
-                info["payload_changed_age_s"] = None
+            info["payload_changed_age_s"] = int(change_age) if change_age is not None else None
             self.zendure_mqtt_topics[topic] = info
             g = groups.setdefault(group, {
                 "topic_group": group,
@@ -764,31 +980,77 @@ class ControllerState:
                 "topics": [],
             })
             g["topic_count"] += 1
-            if age_s is not None and age_s <= timeout_s:
+            if (delivery_age is not None and delivery_age <= timeout_s and info.get("payload_valid", True)):
                 g["fresh_topic_count"] += 1
             if bool(info.get("live_confirmed")):
                 g["live_confirmed"] = True
             if int(info.get("message_count_since_connect") or 0) > 0 and int(info.get("non_retained_seen_count_since_connect") or 0) == 0:
                 g["retained_only"] = True
-            if last_received is not None and (g["last_received_at"] is None or float(last_received) > float(g["last_received_at"])):
+            if delivery_age is not None and receipts["received"] >= newest_delivery.get(group, -math.inf):
+                newest_delivery[group] = receipts["received"]
                 g["last_received_at"] = last_received
                 g["age_s"] = age_s
             g["topics"].append(topic)
+        # The AC boundary needs both directions; a recent auxiliary headunit
+        # property or a single direction cannot certify the whole group.
+        for group, expected in required.items():
+            if group not in groups:
+                continue
+            g = groups[group]
+            records = [self.zendure_mqtt_topics.get(topic) for topic in expected]
+            records = [r if r and r.get("topic_group") == group else None for r in records]
+            # Pair wall-clock display timestamps with their actual monotonic
+            # receipts. A wall-clock adjustment cannot reorder observations.
+            deliveries = []
+            received = []
+            valid_count = 0
+            for topic, record in zip(expected, records):
+                if record is None:
+                    continue
+                receipts = self._zendure_mqtt_topic_receipts.get(topic, {})
+                delivery_age = self._mqtt_observation_age(now_monotonic, receipts.get("received"))
+                live_age = self._mqtt_observation_age(now_monotonic, receipts.get("live"))
+                if delivery_age is not None and record.get("last_received_at") is not None:
+                    deliveries.append((delivery_age, record["last_received_at"]))
+                if live_age is not None and record.get("last_live_received_at") is not None:
+                    received.append((live_age, record["last_live_received_at"]))
+                    valid_count += bool(record.get("last_live_payload_valid") and live_age <= timeout_s)
+            g["last_delivery_at"] = max(deliveries, key=lambda pair: pair[0])[1] if expected and len(deliveries) == len(expected) else None
+            complete = bool(expected) and len(received) == len(expected)
+            g["required_topic_count"] = len(expected)
+            g["required_received_count"] = len(deliveries)
+            g["required_live_received_count"] = len(received)
+            g["required_fresh_count"] = valid_count
+            g["required_complete"] = complete
+            g["required_fresh"] = complete and valid_count == len(expected) and self.mqtt_connected
+            oldest_live = max(received, key=lambda pair: pair[0]) if complete else None
+            g["last_received_at"] = oldest_live[1] if oldest_live else None
+            g["age_s"] = int(oldest_live[0]) if oldest_live else None
+            g["live_seen_since_connect"] = complete and all(bool(r and r.get("live_confirmed")) for r in records)
+            g["live_confirmed"] = g["required_fresh"]
+            g["retained_only"] = any(bool(r and r.get("message_count_since_connect")
+                and not r.get("non_retained_seen_count_since_connect")) for r in records)
         return groups
 
-    def update_zendure_mqtt_status(self, cfg: Dict[str, Any], now: Optional[float] = None) -> None:
-        now_epoch = now if now is not None else time.time()
-        timeout_s = int(cfg.get("ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS", cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)))
+    def update_zendure_mqtt_status(self, cfg: Dict[str, Any], now: Optional[float] = None, *, now_monotonic: Optional[float] = None) -> None:
+        # `now` is retained for callers; wall time is not an age authority.
+        mono = time.monotonic() if now_monotonic is None else now_monotonic
+        device, timeout_s = self.mqtt_recovery_context(cfg)
         grace_s = int(cfg.get("ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS", min(timeout_s, 90)))
         required_groups = {"soc", "headunit_power"}
         with self.lock:
-            groups = self._zendure_mqtt_group_summary_locked(now_epoch, timeout_s)
+            self._zendure_mqtt_diagnostic_device_id = device
+            self._zendure_mqtt_diagnostic_timeout_s = timeout_s
+            self._manufacturer_soc_status.configure(cfg)
+            self._zendure_mqtt_recovery_evidence.configure(device, timeout_s)
+            groups = self._zendure_mqtt_group_summary_locked(mono, timeout_s)
             missing = sorted(g for g in required_groups if g not in groups)
             stale = sorted(
                 group for group, info in groups.items()
-                if group in required_groups and (info.get("age_s") is None or int(info.get("age_s")) > timeout_s)
+                if group in required_groups and not info.get("required_fresh", False)
             )
             live_groups = {group for group, info in groups.items() if group in required_groups and bool(info.get("live_confirmed"))}
+            seen_live_groups = {group for group, info in groups.items() if group in required_groups and info.get("live_seen_since_connect")}
             retained_only_groups = {group for group, info in groups.items() if group in required_groups and bool(info.get("retained_only"))}
             last_critical_ages = [int(info.get("age_s")) for group, info in groups.items() if group in required_groups and info.get("age_s") is not None]
             self.zendure_mqtt_critical_data_age_s = max(last_critical_ages) if last_critical_ages else None
@@ -798,14 +1060,14 @@ class ControllerState:
             self.zendure_mqtt_retained_only = bool(retained_only_groups) and not self.zendure_mqtt_live_confirmed
             self.zendure_mqtt_partial_stale = bool(stale) and bool(groups) and not set(stale).issuperset(required_groups)
 
-            connect_age = None
-            if self.zendure_mqtt_connect_epoch is not None:
-                connect_age = max(0, int(now_epoch - float(self.zendure_mqtt_connect_epoch)))
+            connect_age = self._mqtt_observation_age(mono, self._zendure_mqtt_connect_monotonic)
+            if connect_age is not None:
+                connect_age = int(connect_age)  # preserve existing integer grace boundary
             self.zendure_mqtt_after_broker_restart_no_live_updates = (
                 bool(self.mqtt_connected)
                 and connect_age is not None
                 and connect_age > grace_s
-                and not self.zendure_mqtt_live_confirmed
+                and not required_groups.issubset(seen_live_groups)
             )
 
             if not self.mqtt_connected:
@@ -822,19 +1084,29 @@ class ControllerState:
                 reason = "Fehlende/stale kritische Gruppen: " + ",".join(sorted(set(missing + stale)))
             else:
                 status = "ZENDURE_MQTT_OK"
-                reason = "Kritische Zendure-MQTT-Gruppen frisch und Live-Empfang bestätigt."
+                reason = "Kritische Zendure-MQTT-Gruppen aktuell und Live-Empfang bestätigt."
             self.zendure_mqtt_overall_status = status
             self.zendure_mqtt_status_reason = reason
+            if status != "ZENDURE_MQTT_OK":
+                self._zendure_mqtt_recovery_evidence.break_window("CRITICAL_GROUP_NOT_CURRENT")
+            self.zendure_mqtt_recovery_snapshot(mono)
 
-    def zendure_mqtt_topic_groups_json(self) -> str:
+    def zendure_mqtt_topic_groups_json(self, now_monotonic=None) -> str:
         with self.lock:
-            groups = self._zendure_mqtt_group_summary_locked(time.time(), 90)
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            groups = self._zendure_mqtt_group_summary_locked(mono, self._zendure_mqtt_diagnostic_timeout_s)
             compact = {k: {kk: vv for kk, vv in v.items() if kk != "topics"} for k, v in groups.items()}
             return json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     def zendure_mqtt_topics_json(self) -> str:
         with self.lock:
-            return json.dumps(self.zendure_mqtt_topics, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            mono = time.monotonic()
+            topics = {key: dict(info) for key, info in self.zendure_mqtt_topics.items()}
+            for topic, info in topics.items():
+                parts = topic.split("/")
+                if len(parts) == 4 and parts[:2] == ["Zendure", "sensor"] and parts[3] in _PACK_TOPIC_FIELDS:
+                    info["pack_membership"] = self._pack_membership_locked(parts[2], mono)
+            return json.dumps(topics, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     def set_cycle_timing(self, timing_parts: Dict[str, Any], slowest_step: str, slowest_step_ms: float, total_ms: float) -> None:
         with self.lock:
@@ -937,159 +1209,419 @@ class ControllerState:
             self.last_mqtt_zendure_sensor_update_epoch = now
             self.last_mqtt_zendure_sensor_update_time = now_text
 
-    def update_zendure_battery_metrics(self, source: str, battery_metrics: List[Dict[str, Any]], update_epoch: Optional[float] = None) -> None:
-        """Merge Zendure battery/headunit metrics by serial number.
+    def _http_pack_inventory_current_locked(self, now_monotonic: float) -> bool:
+        age = self._mqtt_observation_age(now_monotonic, self._http_pack_inventory_receipt)
+        return bool(self._command_http_admitted and age is not None and age <= self._http_pack_inventory_timeout)
 
-        MQTT and the local API are stored separately for temperature values. This
-        avoids source ping-pong: a fresh MQTT temperature is not overwritten by a
-        local-API diagnostic poll. The local API remains visible as diagnostic
-        source, but the displayed temperature prefers MQTT while MQTT is fresh.
-        """
+    def _pack_membership_locked(self, pack_sn: str, now_monotonic: float) -> str:
+        if pack_sn == self._command_bound_device:
+            return "HEADUNIT"
+        if self._http_pack_inventory_current_locked(now_monotonic):
+            if pack_sn in self._http_pack_ids:
+                return "HTTP_BOUND"
+            if self._http_pack_inventory_complete:
+                return "NOT_IN_HTTP_INVENTORY"
+        return "UNBOUND"
+
+    def _remove_pack_record_locked(self, pack_sn: str) -> None:
+        self.zendure_battery_details.pop(pack_sn, None)
+        self._pack_temperature_received_monotonic.pop(pack_sn, None)
+        self._pack_temperature_context.pop(pack_sn, None)
+        self._pack_metric_raw.pop(pack_sn, None)
+
+    def update_http_pack_inventory(self, device_id: str, generation: int, pack_ids, *,
+                                   complete: bool, received_monotonic: float, timeout_s: float) -> None:
+        """Accept membership only from an admitted identity-bound HTTP report."""
+        with self.lock:
+            now = time.monotonic()
+            age = self._mqtt_observation_age(now, received_monotonic)
+            if (not self._command_http_admitted or device_id != self._command_bound_device
+                    or generation != self._command_http_generation or age is None
+                    or age > timeout_s or (self._http_pack_inventory_receipt is not None
+                                           and received_monotonic < self._http_pack_inventory_receipt)):
+                return
+            ids = tuple(pack_ids)
+            if len(ids) > MAX_HTTP_PACKS or len(set(ids)) != len(ids) or device_id in ids:
+                return
+            self._http_pack_ids = frozenset(ids)
+            self._http_pack_inventory_complete = bool(complete)
+            self._http_pack_inventory_receipt = received_monotonic
+            self._http_pack_inventory_timeout = timeout_s
+            if complete:
+                for sn in list(self.zendure_battery_details):
+                    if sn != device_id and sn not in self._http_pack_ids:
+                        self._remove_pack_record_locked(sn)
+            self._refresh_pack_temperatures_locked(time.time(), now_monotonic=now)
+
+    def _clear_http_pack_inventory_locked(self) -> None:
+        self._http_pack_ids = frozenset()
+        self._http_pack_inventory_complete = False
+        self._http_pack_inventory_receipt = None
+        self._http_pack_inventory_timeout = 0.0
+
+    def _admit_pack_record_locked(self, pack_sn: str, source: str, now_monotonic: float) -> bool:
+        membership = self._pack_membership_locked(pack_sn, now_monotonic)
+        if membership == "NOT_IN_HTTP_INVENTORY":
+            return False
+        if pack_sn in self.zendure_battery_details or membership == "HEADUNIT":
+            return True
+        # The headunit has a reserved slot. An unbound wildcard must never
+        # evict an already observed pack or exhaust slots for a verified report.
+        others = [sn for sn in self.zendure_battery_details if sn != self._command_bound_device]
+        if source == "MQTT" and membership != "HTTP_BOUND":
+            return sum(self._pack_membership_locked(sn, now_monotonic) != "HTTP_BOUND" for sn in others) < MAX_LEGACY_MQTT_PACKS
+        if len(others) < MAX_HTTP_PACKS + MAX_LEGACY_MQTT_PACKS:
+            return True
+        if membership == "HTTP_BOUND":
+            for sn in others:
+                if self._pack_membership_locked(sn, now_monotonic) != "HTTP_BOUND":
+                    self._remove_pack_record_locked(sn)
+                    return True
+        return False
+
+    @staticmethod
+    def _pack_metric_fields():
+        return {"power_w": "power_source", "soc_percent": "soc_source", "state": "state_source"}
+
+    def _configure_pack_metric_selection_locked(self, cfg):
+        self._pack_metric_fallback_only = bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True))
+        self._pack_metric_soc_timeout = float(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90))
+        self._pack_metric_power_timeout = float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90))
+        self._pack_metric_http_enabled = bool(cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False))
+        self._pack_metric_http_context = self.http_soc_context(cfg, self._command_http_generation)
+        self._pack_metric_mqtt_context = self._ac_mqtt_context(cfg)
+        for sn, contexts in self._pack_temperature_context.items():
+            entry = self.zendure_battery_details[sn]
+            for source, context in tuple(contexts.items()):
+                matches = (context == self._pack_metric_http_context if source == "Lokale API"
+                           else context[:3] == self._pack_metric_mqtt_context)
+                if not matches:
+                    del contexts[source]
+                    self._pack_temperature_received_monotonic.get(sn, {}).pop(source, None)
+                    entry["temperature_sources"].pop(source, None)
+        for sn, records in self._pack_metric_raw.items():
+            entry = self.zendure_battery_details[sn]
+            for key, record in tuple(records.items()):
+                source, prop = key
+                matches = (record[3] == self._pack_metric_http_context if source == "Lokale API"
+                           else record[3][:3] == self._pack_metric_mqtt_context)
+                if not matches:
+                    del records[key]
+                    owner = self._pack_metric_fields()[prop]
+                    if entry.get(owner) == source:
+                        entry[prop] = None
+                        entry[owner] = "-"
+
+    def _pack_metric_candidate_locked(self, records, source, prop, mono):
+        record = records.get((source, prop))
+        if record is None or record[0] is None:
+            return None
+        age = self._mqtt_observation_age(mono, record[1])
+        # Pack state is diagnostic only; use the existing general power
+        # observation limit for its display, not a new control/safety gate.
+        limit = self._pack_metric_soc_timeout if prop == "soc_percent" else self._pack_metric_power_timeout
+        if source == "Lokale API":
+            if not (self._pack_metric_http_enabled and self._command_http_admitted
+                    and self.zendure_local_api_snapshot_valid and record[3] == self._pack_metric_http_context):
+                return None
+            limit = min(limit, self.zendure_local_api_snapshot_stale_after_s)
+        elif record[3][:3] != self._pack_metric_mqtt_context:
+            return None
+        return record if age is not None and age <= limit else None
+
+    def _select_pack_metrics_locked(self, entry, mono):
+        records = self._pack_metric_raw.get(entry["pack_sn"], {})
+        changed = False
+        for prop, owner in self._pack_metric_fields().items():
+            if not any((src, prop) in records for src in ("MQTT", "Lokale API")):
+                continue  # legacy direct callers have no admitted producer record
+            mqtt = self._pack_metric_candidate_locked(records, "MQTT", prop, mono)
+            api = self._pack_metric_candidate_locked(records, "Lokale API", prop, mono)
+            if api is not None and (not self._pack_metric_fallback_only or mqtt is None):
+                source, record = "Lokale API", api
+            elif mqtt is not None:
+                source, record = "MQTT", mqtt
+            else:
+                source, record = "-", None
+            value = record[0] if record is not None else None
+            if entry.get(prop) != value or entry.get(owner) != source:
+                entry[prop] = value
+                entry[owner] = source
+                changed = True
+        return changed
+
+    def reselect_zendure_pack_properties(self, cfg, *, now_monotonic=None):
+        """Re-evaluate pack observations without report replay or age renewal."""
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            fields = dict(self._pack_metric_fields(), temperature_c="temperature_source")
+            before = [(sn, tuple((entry.get(prop), entry.get(owner)) for prop, owner in fields.items()))
+                      for sn, entry in self.zendure_battery_details.items()]
+            self._configure_pack_metric_selection_locked(cfg)
+            self._refresh_pack_temperatures_locked(time.time(), now_monotonic=mono)
+            after = [(sn, tuple((entry.get(prop), entry.get(owner)) for prop, owner in fields.items()))
+                     for sn, entry in self.zendure_battery_details.items()]
+            return before != after
+
+    def zendure_pack_property_observations(self, now_monotonic=None):
+        """Independent source values/ages; keep process-local receipts out of history rows."""
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            result = {}
+            for sn in sorted(self._pack_metric_raw.keys() | self._pack_temperature_received_monotonic.keys()):
+                records = self._pack_metric_raw.get(sn, {})
+                entry = self.zendure_battery_details[sn]
+                metrics = {}
+                for prop, owner in self._pack_metric_fields().items():
+                    observations = {}
+                    for source in ("MQTT", "Lokale API"):
+                        record = records.get((source, prop))
+                        if record is None:
+                            observations[source] = None
+                            continue
+                        value, receipt, epoch, context = record
+                        observations[source] = {"value": value, "valid_value": value is not None,
+                            "received_monotonic": receipt, "received_epoch": epoch,
+                            "generation": context[-1], "age_s": self._mqtt_observation_age(mono, receipt),
+                            "current": self._pack_metric_candidate_locked(records, source, prop, mono) is not None}
+                    source = entry.get(owner, "-")
+                    selected = observations.get(source)
+                    metrics[prop] = {"observations": observations, "selected": {
+                        "source": source, "value": entry.get(prop),
+                        "received_monotonic": selected["received_monotonic"] if selected else None,
+                        "received_epoch": selected["received_epoch"] if selected else None,
+                        "age_s": selected["age_s"] if selected else None,
+                        "current": bool(selected and selected["current"])}}
+                observations = {}
+                for source in ("MQTT", "Lokale API"):
+                    info = entry.get("temperature_sources", {}).get(source)
+                    receipt = self._pack_temperature_received_monotonic.get(sn, {}).get(source)
+                    if info is None or receipt is None:
+                        observations[source] = None
+                        continue
+                    context = self._pack_temperature_context.get(sn, {}).get(source)
+                    age = self._mqtt_observation_age(mono, receipt)
+                    value = info.get("temperature_c")
+                    observations[source] = {"value": value, "valid_value": value is not None,
+                        "received_monotonic": receipt, "received_epoch": info.get("update_epoch"),
+                        "generation": context[-1] if context is not None else None, "age_s": age,
+                        "current": value is not None and age is not None and age <= 120}
+                source = entry.get("temperature_source", "-")
+                selected = observations.get(source)
+                metrics["temperature_c"] = {"observations": observations, "selected": {
+                    "source": source, "value": entry.get("temperature_c"),
+                    "received_monotonic": selected["received_monotonic"] if selected else None,
+                    "received_epoch": selected["received_epoch"] if selected else None,
+                    "age_s": selected["age_s"] if selected else None,
+                    "current": bool(selected and selected["current"])}}
+                result[sn] = {"membership": self._pack_membership_locked(sn, mono), "properties": metrics}
+            return result
+
+    def _select_pack_temperature_locked(self, entry: Dict[str, Any], now_monotonic: float) -> None:
+        sources = entry.get("temperature_sources") or {}
+        receipts = self._pack_temperature_received_monotonic.get(entry.get("pack_sn"), {})
+        fresh = {name: info for name, info in sources.items()
+                 if info.get("temperature_c") is not None and name in receipts
+                 and 0 <= now_monotonic - receipts[name] <= 120}
+        selected = "MQTT" if "MQTT" in fresh else max(
+            fresh, key=lambda name: receipts[name], default=None)
+        info = fresh.get(selected, {})
+        entry["temperature_c"] = info.get("temperature_c")
+        entry["temperature_source"] = selected or "-"
+        entry["temperature_raw"] = info.get("raw_value")
+        entry["temperature_update_time"] = info.get("update_time", "-")
+
+    def _refresh_pack_temperatures_locked(self, now_epoch: float, *, now_monotonic: Optional[float] = None, record_extrema: bool = False) -> None:
+        now_text = datetime.fromtimestamp(now_epoch).strftime("%Y-%m-%d %H:%M:%S")
+        mono = time.monotonic() if now_monotonic is None else now_monotonic
+        for entry in self.zendure_battery_details.values():
+            entry["pack_membership"] = self._pack_membership_locked(entry["pack_sn"], mono)
+            self._select_pack_temperature_locked(entry, mono)
+            self._select_pack_metrics_locked(entry, mono)
+        def sort_key(e):
+            sn = str(e.get("pack_sn", ""))
+            return ("0" if sn == "headunit" or sn == self._command_bound_device or sn.startswith("HEC") else "1") + sn
+        details = sorted(self.zendure_battery_details.values(), key=sort_key)
+        self.zendure_pack_temperatures = [
+            {"pack_sn": e.get("pack_sn"), "temperature_c": e.get("temperature_c"),
+             "pack_membership": e.get("pack_membership", "UNBOUND"),
+             "source": e.get("temperature_source"), "temperature_raw": e.get("temperature_raw"),
+             "temperature_sources": e.get("temperature_sources", {}),
+             "highest_temperature_c": e.get("highest_temperature_c"),
+             "highest_temperature_time": e.get("highest_temperature_time"),
+             "lowest_temperature_c": e.get("lowest_temperature_c"),
+             "lowest_temperature_time": e.get("lowest_temperature_time")}
+            for e in details if e.get("temperature_c") is not None]
+        values = [e["temperature_c"] for e in details if e.get("temperature_c") is not None]
+        self.current_battery_temperature_c = max(values, default=None)
+        if values and record_extrema:
+            if self.highest_battery_temperature_c is None or max(values) > self.highest_battery_temperature_c:
+                self.highest_battery_temperature_c = max(values)
+                self.highest_battery_temperature_time = now_text
+            if self.lowest_battery_temperature_c is None or min(values) < self.lowest_battery_temperature_c:
+                self.lowest_battery_temperature_c = min(values)
+                self.lowest_battery_temperature_time = now_text
+
+    def _invalidate_pack_metrics_locked(self, source: Optional[str] = None, *, now_epoch: Optional[float] = None) -> None:
+        """Remove active observations of an obsolete context, not persisted history."""
+        now = time.time() if now_epoch is None else now_epoch
+        mono = time.monotonic()
+        if source is None or source == "Lokale API":
+            self._clear_http_pack_inventory_locked()
+        if source is None:
+            self.zendure_battery_details.clear()
+            self._pack_temperature_received_monotonic.clear()
+            self._pack_temperature_context.clear()
+            self._pack_metric_raw.clear()
+        else:
+            for sn, entry in list(self.zendure_battery_details.items()):
+                sources = entry.get("temperature_sources") or {}
+                sources.pop(source, None)
+                receipts = self._pack_temperature_received_monotonic.get(sn, {})
+                receipts.pop(source, None)
+                contexts = self._pack_temperature_context.get(sn, {})
+                contexts.pop(source, None)
+                if not contexts:
+                    self._pack_temperature_context.pop(sn, None)
+                if not receipts:
+                    self._pack_temperature_received_monotonic.pop(sn, None)
+                entry["temperature_sources"] = sources
+                for prop, owner in (("power_w", "power_source"), ("soc_percent", "soc_source"), ("state", "state_source")):
+                    if entry.get(owner) == source:
+                        entry[prop] = None
+                        entry[owner] = "-"
+                records = self._pack_metric_raw.get(sn, {})
+                for key in tuple(records):
+                    if key[0] == source:
+                        del records[key]
+                # Only independently current surviving observations can be selected.
+                self._select_pack_metrics_locked(entry, mono)
+                self._select_pack_temperature_locked(entry, mono)
+                remaining = [entry.get(k) for k in ("temperature_c", "power_w", "soc_percent", "state")]
+                if not any(v is not None for v in remaining) and not sources and not records:
+                    self._remove_pack_record_locked(sn)
+                elif entry.get("data_source") == source:
+                    # Legacy aggregate label cannot attest to a surviving value.
+                    entry["data_source"] = "-"
+                    entry["last_update_time"] = "-"
+        self._refresh_pack_temperatures_locked(now, now_monotonic=mono)
+
+    def update_zendure_battery_metrics(self, source: str, battery_metrics: List[Dict[str, Any]], update_epoch: Optional[float] = None, *, received_monotonic: Optional[float] = None, cfg=None, generation=None) -> None:
+        """Merge pack observations; an unbound MQTT-only row remains explicitly unbound."""
         with self.lock:
             now_epoch = time.time() if update_epoch is None else float(update_epoch)
             now_text = datetime.fromtimestamp(now_epoch).strftime("%Y-%m-%d %H:%M:%S")
+            now_monotonic = time.monotonic()
+            # Historical wall timestamps are not evidence of elapsed time.
+            # An explicitly dated producer must also supply its receipt clock.
+            receipt = now_monotonic if update_epoch is None and received_monotonic is None else received_monotonic
+            producer = cfg is not None
+            context = None
+            if producer:
+                if self._command_bound_device != cfg.get("DEVICE_ID") or self._mqtt_observation_age(now_monotonic, receipt) is None:
+                    return
+                if source == "Lokale API":
+                    if not self._command_http_admitted or generation != self._command_http_generation:
+                        return
+                    context = self.http_soc_context(cfg, generation)
+                elif source == "MQTT":
+                    context = self._ac_mqtt_context(cfg) + (generation,)
+                else:
+                    return
+                self._configure_pack_metric_selection_locked(cfg)
             updated = False
-
-            def source_is_fresh(src_info: Dict[str, Any], timeout_seconds: int = 120) -> bool:
-                epoch = src_info.get("update_epoch")
-                if epoch is None:
-                    return False
-                try:
-                    return (now_epoch - float(epoch)) <= timeout_seconds
-                except Exception:
-                    return False
-
-            def select_temperature_source(entry: Dict[str, Any]) -> None:
-                sources = entry.get("temperature_sources") or {}
-                selected_name = None
-                selected_info = None
-
-                mqtt_info = sources.get("MQTT")
-                if mqtt_info and source_is_fresh(mqtt_info):
-                    selected_name = "MQTT"
-                    selected_info = mqtt_info
-                elif sources:
-                    # Fallback: choose the newest source available.
-                    selected_name, selected_info = max(
-                        sources.items(),
-                        key=lambda kv: float(kv[1].get("update_epoch") or 0.0),
-                    )
-
-                if selected_info:
-                    entry["temperature_c"] = selected_info.get("temperature_c")
-                    entry["temperature_source"] = selected_name
-                    entry["temperature_raw"] = selected_info.get("raw_value")
-                    entry["temperature_update_time"] = selected_info.get("update_time")
-
             for item in battery_metrics:
-                pack_sn = str(item.get("pack_sn") or item.get("sn") or "unknown")
-                if not pack_sn:
+                pack_sn = item.get("pack_sn") or item.get("sn")
+                if (not isinstance(pack_sn, str) or not pack_sn.strip() or pack_sn != pack_sn.strip()
+                        or any(c in pack_sn for c in "/+#\x00")):
+                    continue
+                if not self._admit_pack_record_locked(pack_sn, source, now_monotonic):
+                    self.zendure_pack_inventory_rejected_count += 1
                     continue
                 entry = self.zendure_battery_details.get(pack_sn, {
-                    "pack_sn": pack_sn,
-                    "temperature_c": None,
-                    "temperature_source": "-",
-                    "temperature_raw": None,
-                    "temperature_update_time": "-",
-                    "temperature_sources": {},
-                    "power_w": None,
-                    "power_source": "-",
-                    "soc_percent": None,
-                    "state": None,
-                    "data_source": source,
-                    "last_update_time": "-",
-                    "highest_temperature_c": None,
-                    "highest_temperature_time": "-",
-                    "lowest_temperature_c": None,
-                    "lowest_temperature_time": "-",
+                    "pack_sn": pack_sn, "temperature_c": None, "temperature_source": "-",
+                    "temperature_raw": None, "temperature_update_time": "-", "temperature_sources": {},
+                    "power_w": None, "power_source": "-", "soc_percent": None, "soc_source": "-",
+                    "state": None, "state_source": "-", "data_source": source, "last_update_time": "-",
+                    "highest_temperature_c": None, "highest_temperature_time": "-",
+                    "lowest_temperature_c": None, "lowest_temperature_time": "-",
                 })
-
-                if "temperature_c" in item and item.get("temperature_c") is not None:
-                    try:
-                        temp_f = round(float(item.get("temperature_c")), 1)
-                        raw_value = item.get("temperature_raw", item.get("raw_value", item.get("temperature_c")))
-                        sources = entry.get("temperature_sources") or {}
-                        sources[source] = {
-                            "temperature_c": temp_f,
-                            "raw_value": raw_value,
-                            "update_time": now_text,
-                            "update_epoch": now_epoch,
-                        }
-                        entry["temperature_sources"] = sources
-                        select_temperature_source(entry)
-                        selected_temp = entry.get("temperature_c")
-                        if selected_temp is not None:
-                            selected_temp = float(selected_temp)
-                            if entry.get("highest_temperature_c") is None or selected_temp > float(entry.get("highest_temperature_c")):
-                                entry["highest_temperature_c"] = selected_temp
-                                entry["highest_temperature_time"] = now_text
-                            if entry.get("lowest_temperature_c") is None or selected_temp < float(entry.get("lowest_temperature_c")):
-                                entry["lowest_temperature_c"] = selected_temp
-                                entry["lowest_temperature_time"] = now_text
-                    except Exception:
-                        pass
-
-                if "power_w" in item and item.get("power_w") is not None:
-                    try:
-                        entry["power_w"] = int(float(item.get("power_w")))
-                        entry["power_source"] = source
-                    except Exception:
-                        pass
-
-                if "soc_percent" in item and item.get("soc_percent") is not None:
-                    try:
-                        entry["soc_percent"] = int(float(item.get("soc_percent")))
-                    except Exception:
-                        pass
-
-                if "state" in item and item.get("state") is not None:
-                    entry["state"] = str(item.get("state"))
-
-                entry["data_source"] = source
-                entry["last_update_time"] = now_text
-                self.zendure_battery_details[pack_sn] = entry
-                updated = True
-
+                admitted = False
+                if "temperature_c" in item:
+                    previous = self._pack_temperature_received_monotonic.get(pack_sn, {}).get(source)
+                    if (self._mqtt_observation_age(now_monotonic, receipt) is not None
+                            and (previous is None or receipt > previous)):
+                        # An explicitly invalid observation revokes only its own source.
+                        # Keep its receipt as a watermark so older data cannot resurrect it.
+                        value = item["temperature_c"]
+                        try:
+                            temp = round(float(value), 1) if not isinstance(value, bool) else None
+                            if temp is not None and not math.isfinite(temp):
+                                temp = None
+                        except (ValueError, TypeError, OverflowError):
+                            temp = None
+                        raw = item.get("temperature_raw", item.get("raw_value", value))
+                        if (not isinstance(raw, (str, int, float, bool))
+                                or (isinstance(raw, str) and len(raw) > 128)
+                                or (isinstance(raw, float) and not math.isfinite(raw))):
+                            raw = None
+                        self._pack_temperature_received_monotonic.setdefault(pack_sn, {})[source] = receipt
+                        if producer:
+                            self._pack_temperature_context.setdefault(pack_sn, {})[source] = context
+                        entry["temperature_sources"][source] = {
+                            "temperature_c": temp, "raw_value": raw,
+                            "update_time": now_text, "update_epoch": now_epoch}
+                        self._select_pack_temperature_locked(entry, now_monotonic)
+                        selected = entry["temperature_c"]
+                        if selected is not None:
+                            for name, comparison in (("highest", lambda a,b: a>b), ("lowest", lambda a,b: a<b)):
+                                key = name + "_temperature_c"
+                                if entry.get(key) is None or comparison(selected, entry[key]):
+                                    entry[key] = selected
+                                    entry[name + "_temperature_time"] = now_text
+                        admitted = True
+                if producer:
+                    for prop in self._pack_metric_fields():
+                        if prop not in item:
+                            continue
+                        records = self._pack_metric_raw.setdefault(pack_sn, {})
+                        key = (source, prop)
+                        previous = records.get(key)
+                        if previous is not None and receipt <= previous[1]:
+                            continue
+                        raw = item[prop]
+                        if prop == "state":
+                            value = str(raw) if isinstance(raw, (str, int, float, bool)) and str(raw).strip() and len(str(raw)) <= 128 else None
+                            if isinstance(raw, float) and not math.isfinite(raw):
+                                value = None
+                        else:
+                            value = telemetry_int(raw, minimum=0 if prop == "soc_percent" else None,
+                                                  maximum=100 if prop == "soc_percent" else None)
+                        records[key] = (value, receipt, now_epoch, context)
+                        admitted = True  # invalid observations also have a watermark
+                    self._select_pack_metrics_locked(entry, now_monotonic)
+                else:
+                    for prop, owner in (("power_w", "power_source"), ("soc_percent", "soc_source")):
+                        value = telemetry_int(item.get(prop), minimum=0 if prop == "soc_percent" else None,
+                                              maximum=100 if prop == "soc_percent" else None)
+                        if value is not None:
+                            entry[prop] = value
+                            entry[owner] = source
+                            admitted = True
+                    if item.get("state") is not None:
+                        entry["state"] = str(item["state"])
+                        entry["state_source"] = source
+                        admitted = True
+                if admitted:
+                    entry["data_source"] = source
+                    entry["last_update_time"] = now_text
+                    self.zendure_battery_details[pack_sn] = entry
+                    updated = True
             if updated:
-                # Re-select displayed temperature for all batteries on every update,
-                # so MQTT can expire and local API can take over without restart.
-                for entry in self.zendure_battery_details.values():
-                    select_temperature_source(entry)
+                self._refresh_pack_temperatures_locked(now_epoch, now_monotonic=now_monotonic, record_extrema=True)
 
-                def sort_key(e: Dict[str, Any]) -> str:
-                    sn = str(e.get("pack_sn", ""))
-                    if sn == "headunit" or sn == str(getattr(self, "device_id", "")) or sn.startswith("HEC"):
-                        return "0" + sn
-                    return "1" + sn
-
-                details = sorted(self.zendure_battery_details.values(), key=sort_key)
-                self.zendure_pack_temperatures = [
-                    {
-                        "pack_sn": e.get("pack_sn"),
-                        "temperature_c": e.get("temperature_c"),
-                        "source": e.get("temperature_source") or e.get("data_source") or "-",
-                        "temperature_raw": e.get("temperature_raw"),
-                        "temperature_sources": e.get("temperature_sources", {}),
-                        "highest_temperature_c": e.get("highest_temperature_c"),
-                        "highest_temperature_time": e.get("highest_temperature_time"),
-                        "lowest_temperature_c": e.get("lowest_temperature_c"),
-                        "lowest_temperature_time": e.get("lowest_temperature_time"),
-                    }
-                    for e in details
-                    if e.get("temperature_c") is not None
-                ]
-                current_values = [float(e["temperature_c"]) for e in details if e.get("temperature_c") is not None]
-                if current_values:
-                    self.current_battery_temperature_c = max(current_values)
-                    if self.highest_battery_temperature_c is None or max(current_values) > self.highest_battery_temperature_c:
-                        self.highest_battery_temperature_c = max(current_values)
-                        self.highest_battery_temperature_time = now_text
-                    if self.lowest_battery_temperature_c is None or min(current_values) < self.lowest_battery_temperature_c:
-                        self.lowest_battery_temperature_c = min(current_values)
-                        self.lowest_battery_temperature_time = now_text
-
-    def update_zendure_temperature(self, source: str, pack_temperatures: List[Dict[str, Any]]) -> None:
-        self.update_zendure_battery_metrics(source, pack_temperatures)
+    def update_zendure_temperature(self, source: str, pack_temperatures: List[Dict[str, Any]], *, received_monotonic: Optional[float] = None) -> None:
+        self.update_zendure_battery_metrics(source, pack_temperatures, received_monotonic=received_monotonic)
 
     @staticmethod
     def _normalize_zendure_command_property(name: str, value: Any) -> Any:
@@ -1126,14 +1658,9 @@ class ControllerState:
                 return None
         return value
 
-    def update_zendure_command_property(self, name: str, value: Any, source: str, now: Optional[float] = None) -> None:
-        """Update read-back state for a Zendure command/configuration property."""
-        key = str(name or "")
-        normalized = self._normalize_zendure_command_property(key, value)
-        if normalized is None or (key == "acMode" and not normalized):
-            return
-        epoch = time.time() if now is None else float(now)
-        mapping = {
+    @staticmethod
+    def _command_property_mapping() -> Dict[str, tuple]:
+        return {
             "smartMode": ("zendure_command_smart_mode", "zendure_command_smart_mode_updated_epoch"),
             "acMode": ("zendure_command_ac_mode", "zendure_command_ac_mode_updated_epoch"),
             "inputLimit": ("zendure_command_input_limit_w", "zendure_command_input_limit_updated_epoch"),
@@ -1142,19 +1669,227 @@ class ControllerState:
             "chargeMaxLimit": ("zendure_device_charge_max_limit_w", "zendure_device_charge_max_limit_updated_epoch"),
             "gridOffMode": ("zendure_grid_off_mode", "zendure_grid_off_mode_updated_epoch"),
         }
-        target = mapping.get(key)
-        if target is None:
-            return
+
+    def _invalidate_selected_command_properties_locked(self, source: Optional[str] = None, key: Optional[str] = None) -> None:
+        """Forget selected values, never promote an unverified fallback source."""
+        changed = False
+        for name, (value_attr, epoch_attr) in self._command_property_mapping().items():
+            if key is not None and name != key:
+                continue
+            if source is not None and self._command_property_owners.get(name) != source:
+                continue
+            setattr(self, value_attr, "" if name == "acMode" else None)
+            setattr(self, epoch_attr, None)
+            self._command_property_owners.pop(name, None)
+            if name == "inverseMaxPower":
+                self.zendure_device_inverse_max_power_source = ""
+            changed = True
+        if changed:
+            remaining = [(getattr(self, epoch_attr), self._command_property_owners[name])
+                         for name, (_, epoch_attr) in self._command_property_mapping().items()
+                         if name in self._command_property_owners and getattr(self, epoch_attr) is not None]
+            latest = max(remaining, default=(None, ""))
+            self.zendure_command_state_updated_epoch, self.zendure_command_state_source = latest
+            self._refresh_zendure_command_state_locked(max_age_s=self._command_readback_max_age_s)
+
+    @staticmethod
+    def _headunit_power_fields():
+        return (
+            ("actual_zendure_charge_power", "actual_zendure_pack_input_update_epoch"),
+            ("actual_zendure_discharge_power", "actual_zendure_output_home_update_epoch"),
+            ("actual_zendure_grid_input_power", "actual_zendure_grid_input_update_epoch"),
+            ("actual_zendure_output_pack_power", "actual_zendure_output_pack_update_epoch"),
+            ("actual_zendure_grid_off_power", "actual_zendure_grid_off_update_epoch"),
+            ("actual_zendure_solar_input_power", "actual_zendure_solar_input_update_epoch"),
+        )
+
+    def _invalidate_selected_headunit_telemetry_locked(self, source=None):
+        """Discard obsolete selected headunit observations, not historical records.
+
+        Called under state.lock. Do not resurrect a previous cache on source
+        loss. Independent observations from the other source are retained.
+        """
+        if source in (None, "MQTT"):
+            self._mqtt_soc_observation = None
+            self.mqtt_battery_soc = None
+            self._mqtt_soc_received_monotonic = None
+            self.last_mqtt_soc_update_epoch = None
+            self.last_mqtt_soc_update_time = "-"
+            self.last_mqtt_zendure_sensor_update_epoch = None
+            self.last_mqtt_zendure_sensor_update_time = "-"
+        if source in (None, "Lokale API"):
+            self.local_api_soc = None
+            self.local_api_electric_level = None
+            self.local_api_pack_soc_level = None
+            self._api_soc_received_monotonic = None
+            self._api_soc_context = None
+            self._http_soc_observations.clear()
+            self._http_soc_eligible = False
+            self.last_local_api_update_epoch = None
+            self.last_local_api_update_time = "-"
+        for records in (self._ac_raw_observations, self._aux_power_raw_observations):
+            for key in tuple(records):
+                if source is None or key[0] == source:
+                    del records[key]
+        self._invalidate_selected_soc_locked(source)
+        self._invalidate_selected_power_fields_locked(source)
+
+    def _invalidate_selected_soc_locked(self, source=None):
+        if source is None or self._selected_soc_owner == source:
+            self.battery_soc = None
+            self._soc_received_monotonic = None
+            self.last_soc_update_epoch = None
+            self.last_soc_update_time = "-"
+            self._selected_soc_owner = ""
+            self._selected_http_soc_property = ""
+            self.zendure_telemetry_source = "none"
+            self.zendure_local_api_fallback_active = False
+            self.soc_available = self.soc_fresh = self.soc_valid = self.soc_used_for_control = False
+            self.soc_age_seconds = None
+            self.soc_validity_reason = "SOC_MISSING"
+
+    def invalidate_mqtt_soc_observation(self):
+        """Invalid explicit live SOC revokes only the MQTT SOC observation."""
         with self.lock:
+            self.mqtt_battery_soc = None
+            self._mqtt_soc_received_monotonic = None
+            self.last_mqtt_soc_update_epoch = None
+            self.last_mqtt_soc_update_time = "-"
+            self._invalidate_selected_soc_locked("MQTT")
+
+    def observe_mqtt_soc(self, raw, cfg, *, update_epoch, received_monotonic, generation):
+        """Record admitted non-retained MQTT SOC, including invalid watermarks.
+
+        The bridge holds its connection/headunit generation fence. Missing or
+        retained deliveries never enter this path. The legacy raw fields keep
+        their valid-value semantics; the record keeps the actual receipt even
+        when the payload is invalid.
+        """
+        with self.lock:
+            mono = time.monotonic()
+            if (self._command_bound_device != cfg.get("DEVICE_ID")
+                    or not self._command_bound_device
+                    or self._mqtt_observation_age(mono, received_monotonic) is None):
+                return False
+            context = self._ac_mqtt_context(cfg) + (generation,)
+            previous = self._mqtt_soc_observation
+            if previous is not None and received_monotonic <= previous[1]:
+                return False
+            value = telemetry_int(raw, minimum=0, maximum=100)
+            self._mqtt_soc_observation = (value, received_monotonic, update_epoch, context)
+            if value is None:
+                self.invalidate_mqtt_soc_observation()
+            else:
+                self.mqtt_battery_soc = value
+                self._mqtt_soc_received_monotonic = received_monotonic
+                self.last_mqtt_soc_update_epoch = update_epoch
+                self.last_mqtt_soc_update_time = datetime.fromtimestamp(update_epoch).strftime("%H:%M:%S")
+            self.reselect_zendure_soc(cfg, now_epoch=update_epoch, now_monotonic=mono)
+            return True
+
+    def _invalidate_selected_power_fields_locked(self, source=None, fields=None):
+        changed = False
+        for value_attr, epoch_attr in self._headunit_power_fields():
+            if fields is not None and value_attr not in fields:
+                continue
+            if source is not None and self._selected_power_owners.get(value_attr) != source:
+                continue
+            setattr(self, value_attr, 0)
+            setattr(self, epoch_attr, None)
+            self._selected_power_owners.pop(value_attr, None)
+            self._power_received_monotonic.pop(value_attr, None)
+            changed = True
+            if value_attr in ("actual_zendure_grid_input_power", "actual_zendure_discharge_power"):
+                self._headunit_context_requires_ac_pair = True
+        if changed:
+            epochs = [getattr(self, e) for _, e in self._headunit_power_fields() if getattr(self, e) is not None]
+            self.last_zendure_power_update_epoch = max(epochs, default=None)
+            self.last_zendure_power_update_time = (datetime.fromtimestamp(self.last_zendure_power_update_epoch).strftime("%H:%M:%S")
+                if self.last_zendure_power_update_epoch is not None else "-")
+            self._refresh_zendure_headunit_power_locked()
+
+    def bind_command_readback_context(self, device_id: Any, http_generation: Optional[int] = None, *, reject_http: bool = False) -> None:
+        with self.lock:
+            device = device_id if isinstance(device_id, str) and device_id.strip() else None
+            if self._command_bound_device is not None and device != self._command_bound_device:
+                self._invalidate_selected_command_properties_locked()
+                self._invalidate_selected_headunit_telemetry_locked()
+                self._invalidate_pack_metrics_locked()
+                self._command_http_admitted = False
+                # Prevent A -> B -> A from reusing A's pre-switch live evidence.
+                self._reset_mqtt_live_receipts_locked()
+            self._command_bound_device = device
+            generation_changed = (http_generation is not None and self._command_http_generation is not None
+                                  and http_generation != self._command_http_generation)
+            if http_generation is not None:
+                self._command_http_generation = http_generation
+                self._command_http_admitted = bool(device and not reject_http)
+            if reject_http:
+                self._command_http_admitted = False
+            self._command_readback_evidence.bind(device, http_generation)
+            if reject_http or generation_changed:
+                self._invalidate_selected_command_properties_locked("Lokale API")
+                self._invalidate_selected_headunit_telemetry_locked("Lokale API")
+                self._invalidate_pack_metrics_locked("Lokale API")
+            if reject_http:
+                self._command_readback_evidence.invalidate("HTTP")
+            if self._command_readback_live_admission_seen:
+                self._refresh_zendure_command_state_locked(max_age_s=self._command_readback_max_age_s)
+
+    def update_zendure_command_property(self, name: str, value: Any, source: str, now: Optional[float] = None, *, device_id: Optional[str] = None, retained: bool = False, received_monotonic: Optional[float] = None, generation: Optional[int] = None) -> bool:
+        """Admit readback once; return whether a live observation reached consumers.
+
+        Invalid live observations are admitted (and invalidate their own value);
+        rejected or retained observations must not update the bridge cache.
+        """
+        key = str(name or "")
+        normalized = self._normalize_zendure_command_property(key, value)
+        epoch = time.time() if now is None else float(now)
+        target = self._command_property_mapping().get(key)
+        if target is None:
+            return False
+        with self.lock:
+            if source == "Lokale API" and device_id is not None:
+                # CP69 report admission is supplemented by a state-local fence;
+                # never accept an observation for a context that has been replaced.
+                if (not self._command_http_admitted or device_id != self._command_bound_device
+                        or generation is None or generation != self._command_http_generation):
+                    return False
+            if device_id is not None or received_monotonic is not None:
+                self._command_readback_live_admission_seen = True
+                if device_id is None or received_monotonic is None:
+                    return False
+                admitted = self._command_readback_evidence.observe(
+                    key, {"MQTT": "MQTT", "Lokale API": "HTTP"}.get(source, ""),
+                    value, normalized, device_id, epoch, received_monotonic, retained, generation)
+                if not admitted:
+                    return False
+            if source == "MQTT" and retained:
+                return False  # diagnostic delivery only; never refresh selected state
+            if source == "MQTT" and device_id is not None:
+                normalized = evidence_value(key, value, normalized)
+                if normalized is None:
+                    self._invalidate_selected_command_properties_locked(source, key)
+                    self._refresh_zendure_command_state_locked(max_age_s=self._command_readback_max_age_s)
+                    return True
+            if normalized is None or (key == "acMode" and not normalized):
+                if source == "Lokale API" and device_id is not None:
+                    # A missing/invalid new HTTP property cannot keep the old
+                    # HTTP-owned value looking current; independent MQTT is kept.
+                    self._invalidate_selected_command_properties_locked(source, key)
+                    self._refresh_zendure_command_state_locked(max_age_s=self._command_readback_max_age_s)
+                return True
             setattr(self, target[0], normalized)
             setattr(self, target[1], epoch)
+            self._command_property_owners[key] = source
             if key == "inverseMaxPower":
                 self.zendure_device_inverse_max_power_source = str(source or "UNKNOWN")
             self.zendure_command_state_updated_epoch = epoch
             self.zendure_command_state_source = str(source or "UNKNOWN")
-            self._refresh_zendure_command_state_locked(epoch)
+            self._refresh_zendure_command_state_locked(epoch, max_age_s=self._command_readback_max_age_s)
+            return True
 
-    def _refresh_zendure_command_state_locked(self, now: Optional[float] = None, max_age_s: float = 30.0) -> None:
+    def _refresh_zendure_command_state_locked(self, now: Optional[float] = None, max_age_s: float = 30.0, *, now_monotonic: Optional[float] = None) -> None:
         epoch = time.time() if now is None else float(now)
         max_age = max(1.0, float(max_age_s))
 
@@ -1165,9 +1900,28 @@ class ControllerState:
         ac_fresh = bool(self.zendure_command_ac_mode) and fresh(self.zendure_command_ac_mode, self.zendure_command_ac_mode_updated_epoch)
         input_fresh = fresh(self.zendure_command_input_limit_w, self.zendure_command_input_limit_updated_epoch)
         output_fresh = fresh(self.zendure_command_output_limit_w, self.zendure_command_output_limit_updated_epoch)
+        if self._command_readback_live_admission_seen:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            sources = set()
+            qualification = {}
+            for key in CORE:
+                value_attr, epoch_attr = self._command_property_mapping()[key]
+                owner = self._command_property_owners.get(key, "")
+                source = {"MQTT": "MQTT", "Lokale API": "HTTP"}.get(owner)
+                qualification[key] = self._command_readback_evidence.qualify_selected(
+                    key, source, getattr(self, value_attr), getattr(self, epoch_attr), mono, max_age)
+                if qualification[key] == "CURRENT":
+                    sources.add(owner)
+            self._command_core_qualification = qualification
+            self._command_core_source = (next(iter(sources)) if len(sources) == 1
+                                         else "MIXED" if sources else "UNKNOWN")
+            smart_fresh, ac_fresh, input_fresh, output_fresh = (
+                qualification[key] == "CURRENT" for key in CORE)
         self.zendure_flash_protection_active = bool(smart_fresh and self.zendure_command_smart_mode == 1)
         if self.zendure_flash_protection_active:
             self.zendure_flash_protection_reason = "smartMode=1 frisch rückgelesen; dynamische Änderungen werden nicht in Flash geschrieben."
+        elif self._command_readback_live_admission_seen and self._command_core_qualification.get("smartMode") == "CONFLICT":
+            self.zendure_flash_protection_reason = "Widersprüchliche aktuelle smartMode-Rücklesungen; dynamische Leistungsbefehle gesperrt."
         elif smart_fresh:
             self.zendure_flash_protection_reason = "smartMode=0 rückgelesen; dynamische Leistungsbefehle sind bis zur Aktivierung gesperrt."
         else:
@@ -1185,17 +1939,82 @@ class ControllerState:
                 missing.append("inputLimit")
             if not output_fresh:
                 missing.append("outputLimit")
-            self.zendure_command_state_reason = "Nicht frisch bestätigt: " + ", ".join(missing)
+            conflicts = [k for k in missing if self._command_core_qualification.get(k) == "CONFLICT"]
+            self.zendure_command_state_reason = "Nicht aktuell bestätigt: " + ", ".join(missing)
+            if conflicts:
+                self.zendure_command_state_reason += "; widersprüchlich: " + ", ".join(conflicts)
+        if self._command_readback_live_admission_seen:
+            self._refresh_bound_command_match_locked()
 
-    def zendure_command_state_snapshot(self, max_age_s: float = 30.0, now: Optional[float] = None) -> Dict[str, Any]:
+    def _refresh_bound_command_match_locked(self) -> None:
+        # Match the recorded desired batch and qualified readback atomically.
+        # A matching register set is not a publish acknowledgement or effect.
+        if (not self.zendure_command_state_complete
+                or self.command_desired_sequence_id <= 0
+                or self.command_desired_intent == "IDLE"):
+            self.command_readback_matches_desired = False
+            self.command_readback_mismatch_fields = "NOT_EVALUABLE"
+            return
+        fields = (("SMART_MODE", self.zendure_command_smart_mode, self.command_desired_smart_mode),
+                  ("AC_MODE", self.zendure_command_ac_mode, self.command_desired_ac_mode),
+                  ("INPUT_LIMIT", self.zendure_command_input_limit_w, self.command_desired_input_limit_w),
+                  ("OUTPUT_LIMIT", self.zendure_command_output_limit_w, self.command_desired_output_limit_w))
+        mismatches = [name for name, actual, desired in fields if actual != desired]
+        self.command_readback_matches_desired = not mismatches
+        self.command_readback_mismatch_fields = ("NONE" if not mismatches else
+                                                mismatches[0] if len(mismatches) == 1 else "MULTIPLE")
+
+    def refresh_bound_command_match(self, max_age_s: float) -> bool:
+        """Refresh the live comparison; legacy unbound diagnostic callers stay separate."""
+        with self.lock:
+            if not self._command_readback_live_admission_seen:
+                return False
+            self._command_readback_max_age_s = max(1.0, float(max_age_s))
+            self._refresh_zendure_command_state_locked(max_age_s=self._command_readback_max_age_s)
+            return True
+
+    def _selected_command_observation_age_locked(self, key, now_epoch, now_monotonic):
+        value_attr, epoch_attr = self._command_property_mapping()[key]
+        value, epoch = getattr(self, value_attr), getattr(self, epoch_attr)
+        if self._command_readback_live_admission_seen:
+            source = {"MQTT": "MQTT", "Lokale API": "HTTP"}.get(self._command_property_owners.get(key))
+            return self._command_readback_evidence.selected_age(key, source, value, epoch, now_monotonic)
+        # Keep historical direct-state diagnostic callers compatible.
+        return max(0.0, now_epoch - float(epoch)) if value is not None and epoch is not None else None
+
+    def _selected_command_observations_locked(self, now_epoch, now_monotonic, max_age_s):
+        result = {}
+        for key in PROPERTIES:
+            value_attr, epoch_attr = self._command_property_mapping()[key]
+            value, epoch = getattr(self, value_attr), getattr(self, epoch_attr)
+            source = {"MQTT": "MQTT", "Lokale API": "HTTP"}.get(self._command_property_owners.get(key))
+            age = self._selected_command_observation_age_locked(key, now_epoch, now_monotonic)
+            qualification = (self._command_readback_evidence.qualify_selected(
+                key, source, value, epoch, now_monotonic, max_age_s)
+                if self._command_readback_live_admission_seen else "NOT_CURRENT_OR_UNBOUND")
+            result[key] = {"source": source or "UNKNOWN", "age_s": age,
+                           "qualification": qualification}
+        return result
+
+    def _qualified_command_core_value_locked(self, key):
+        value_attr, _ = self._command_property_mapping()[key]
+        if self._command_readback_live_admission_seen and self._command_core_qualification.get(key) != "CURRENT":
+            return "" if key == "acMode" else None
+        return getattr(self, value_attr)
+
+    def _qualified_command_source_locked(self):
+        return self._command_core_source if self._command_readback_live_admission_seen else self.zendure_command_state_source
+
+    def zendure_command_state_snapshot(self, max_age_s: float = 30.0, now: Optional[float] = None, *, now_monotonic: Optional[float] = None) -> Dict[str, Any]:
         with self.lock:
             epoch = time.time() if now is None else float(now)
-            self._refresh_zendure_command_state_locked(epoch, max_age_s=max_age_s)
+            self._command_readback_max_age_s = max(1.0, float(max_age_s))
+            self._refresh_zendure_command_state_locked(epoch, max_age_s=max_age_s, now_monotonic=now_monotonic)
             return {
-                "smart_mode": self.zendure_command_smart_mode,
-                "ac_mode": self.zendure_command_ac_mode,
-                "input_limit_w": self.zendure_command_input_limit_w,
-                "output_limit_w": self.zendure_command_output_limit_w,
+                "smart_mode": self._qualified_command_core_value_locked("smartMode"),
+                "ac_mode": self._qualified_command_core_value_locked("acMode"),
+                "input_limit_w": self._qualified_command_core_value_locked("inputLimit"),
+                "output_limit_w": self._qualified_command_core_value_locked("outputLimit"),
                 "inverse_max_power_w": self.zendure_device_inverse_max_power_w,
                 "inverse_max_power_source": self.zendure_device_inverse_max_power_source,
                 "inverse_max_power_updated_epoch": self.zendure_device_inverse_max_power_updated_epoch,
@@ -1204,12 +2023,16 @@ class ControllerState:
                 "flash_protection_active": self.zendure_flash_protection_active,
                 "complete": self.zendure_command_state_complete,
                 "reason": self.zendure_command_state_reason,
-                "source": self.zendure_command_state_source,
+                "source": self._qualified_command_source_locked(),
+                "selected_core_qualification": dict(self._command_core_qualification),
+                "selected_observations": self._selected_command_observations_locked(
+                    epoch, time.monotonic() if now_monotonic is None else now_monotonic, max_age_s),
             }
 
     def invalidate_zendure_command_state(self, reason: str = "MQTT reconnect") -> None:
         """Require fresh read-back before incremental dynamic control resumes."""
         with self.lock:
+            self._command_readback_evidence.invalidate()
             self.zendure_command_smart_mode_updated_epoch = None
             self.zendure_command_ac_mode_updated_epoch = None
             self.zendure_command_input_limit_updated_epoch = None
@@ -1218,9 +2041,237 @@ class ControllerState:
             self.zendure_flash_protection_active = False
             self.zendure_flash_protection_reason = f"{reason}: smartMode muss neu bestätigt werden."
             self.zendure_command_state_complete = False
+            if self._command_readback_live_admission_seen:
+                self._command_core_qualification = {}
+                self._command_core_source = "UNKNOWN"
+                self.command_readback_matches_desired = False
+                self.command_readback_mismatch_fields = "NOT_EVALUABLE"
             self.zendure_command_state_reason = f"{reason}: vollständiger Command-State muss neu rückgelesen werden."
 
-    def update_zendure_headunit_power(self, source: str, pack_input: Any = None, output_home: Any = None, grid_input: Any = None, output_pack: Any = None, grid_off: Any = None, solar_input: Any = None, update_epoch: Optional[float] = None) -> None:
+    @staticmethod
+    def _ac_property_fields():
+        return {
+            "gridInputPower": ("actual_zendure_grid_input_power", "actual_zendure_grid_input_update_epoch"),
+            "outputHomePower": ("actual_zendure_discharge_power", "actual_zendure_output_home_update_epoch"),
+        }
+
+    @staticmethod
+    def _aux_power_property_fields():
+        return {
+            "packInputPower": ("actual_zendure_charge_power", "actual_zendure_pack_input_update_epoch"),
+            "outputPackPower": ("actual_zendure_output_pack_power", "actual_zendure_output_pack_update_epoch"),
+            "gridOffPower": ("actual_zendure_grid_off_power", "actual_zendure_grid_off_update_epoch"),
+            "solarInputPower": ("actual_zendure_solar_input_power", "actual_zendure_solar_input_update_epoch"),
+        }
+
+    @staticmethod
+    def _ac_mqtt_context(cfg):
+        return (cfg.get("DEVICE_ID"), str(cfg.get("MQTT_BROKER", "")), str(cfg.get("MQTT_PORT", "")))
+
+    def observe_zendure_ac(self, source, observations, cfg, *, update_epoch, received_monotonic, generation):
+        return self._observe_zendure_power_properties(source, observations, cfg, update_epoch=update_epoch,
+            received_monotonic=received_monotonic, generation=generation, auxiliary=False)
+
+    def observe_zendure_aux_power(self, source, observations, cfg, *, update_epoch, received_monotonic, generation):
+        return self._observe_zendure_power_properties(source, observations, cfg, update_epoch=update_epoch,
+            received_monotonic=received_monotonic, generation=generation, auxiliary=True)
+
+    def _observe_zendure_power_properties(self, source, observations, cfg, *, update_epoch,
+                                           received_monotonic, generation, auxiliary):
+        """Admit an actual producer observation; omitted properties are untouched.
+
+        Invalid observations advance only their own raw watermark. Selection is
+        separate from admission, and never synthesizes a new receipt. The bridge
+        and HTTP worker hold their existing generation fences while calling us.
+        """
+        with self.lock:
+            mono = time.monotonic()
+            if self._mqtt_observation_age(mono, received_monotonic) is None:
+                return False
+            if self._command_bound_device != cfg.get("DEVICE_ID"):
+                return False
+            if source == "Lokale API":
+                if not self._command_http_admitted or generation != self._command_http_generation:
+                    return False
+                context = self.http_soc_context(cfg, generation)
+            elif source == "MQTT":
+                context = self._ac_mqtt_context(cfg) + (generation,)
+                self._power_live_admission_seen = True
+            else:
+                return False
+            fields = self._aux_power_property_fields() if auxiliary else self._ac_property_fields()
+            records = self._aux_power_raw_observations if auxiliary else self._ac_raw_observations
+            for prop, raw in observations.items():
+                if prop not in fields:
+                    continue
+                key = (source, prop)
+                previous = records.get(key)
+                if previous is not None and received_monotonic <= previous[1]:
+                    continue
+                value = telemetry_int(raw, minimum=0)
+                records[key] = (value, received_monotonic, update_epoch, context)
+                if value is None:
+                    self._invalidate_selected_power_fields_locked(source, {fields[prop][0]})
+            return self._reselect_zendure_power_properties(cfg, now_monotonic=mono, auxiliary=auxiliary)
+
+    def reselect_zendure_ac(self, cfg, *, http_eligible=True, now_monotonic=None):
+        return self._reselect_zendure_power_properties(cfg, http_eligible=http_eligible,
+            now_monotonic=now_monotonic, auxiliary=False)
+
+    def reselect_zendure_aux_power(self, cfg, *, http_eligible=True, now_monotonic=None):
+        return self._reselect_zendure_power_properties(cfg, http_eligible=http_eligible,
+            now_monotonic=now_monotonic, auxiliary=True)
+
+    def _reselect_zendure_power_properties(self, cfg, *, http_eligible=True, now_monotonic=None, auxiliary):
+        """Choose current independent power properties using existing source policy.
+
+        HTTP recovery still requires a complete current pair before promoting an
+        unselected HTTP direction; an already selected direction can be updated
+        independently. Both directions are separately required for effect proof.
+        Auxiliary battery/off-grid/solar properties have no AC-pair authority.
+        """
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            wall = time.time()
+            timeout = float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90))
+            self._power_timeout_seconds = timeout
+            fallback = bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True))
+            fields = self._aux_power_property_fields() if auxiliary else self._ac_property_fields()
+            records = self._aux_power_raw_observations if auxiliary else self._ac_raw_observations
+            http_context = self.http_soc_context(cfg, self._command_http_generation)
+            mqtt_context = self._ac_mqtt_context(cfg)
+            http_allowed = bool(http_eligible and cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False)
+                and self._command_http_admitted and self.zendure_local_api_snapshot_valid
+                and self._command_bound_device == cfg.get("DEVICE_ID"))
+            if auxiliary:
+                self._aux_power_http_eligible = http_allowed
+            # An observed endpoint/device change may not leave an old cache
+            # eligible on a later A -> B -> A callback before the worker runs.
+            for key, record in tuple(records.items()):
+                source, prop = key
+                matches = (record[3] == http_context if source == "Lokale API"
+                           else record[3][:3] == mqtt_context)
+                if not matches:
+                    del records[key]
+                    self._invalidate_selected_power_fields_locked(source, {fields[prop][0]})
+
+            def candidate(source, prop):
+                record = records.get((source, prop))
+                if record is None or record[0] is None:
+                    return None
+                age = self._mqtt_observation_age(mono, record[1])
+                limit = timeout
+                if source == "Lokale API":
+                    if not http_allowed:
+                        return None
+                    limit = min(timeout, self.zendure_local_api_snapshot_stale_after_s)
+                return record if age is not None and age <= limit else None
+
+            # Preserve legacy ownerless fixture compatibility without promoting
+            # epoch-only data to a producer observation.
+            legacy_age = self.selected_ac_power_age(now_epoch=wall, now_monotonic=mono)
+            if fallback and not self._power_live_admission_seen and legacy_age is not None and legacy_age <= timeout:
+                return False
+            http_pair = not auxiliary and all(candidate("Lokale API", prop) is not None for prop in fields)
+            changed = False
+            for prop, (attr, epoch_attr) in fields.items():
+                mqtt = candidate("MQTT", prop)
+                api = candidate("Lokale API", prop)
+                if not auxiliary and api is not None and not http_pair and self._selected_power_owners.get(attr) != "Lokale API":
+                    api = None
+                if api is not None and (not fallback or mqtt is None):
+                    source, record = "Lokale API", api
+                elif mqtt is not None:
+                    source, record = "MQTT", mqtt
+                else:
+                    continue
+                value, receipt, epoch, _ = record
+                if (self._selected_power_owners.get(attr) == source
+                        and self._power_received_monotonic.get(attr) == receipt
+                        and getattr(self, attr) == value and getattr(self, epoch_attr) == epoch):
+                    continue
+                setattr(self, attr, value)
+                setattr(self, epoch_attr, epoch)
+                self._selected_power_owners[attr] = source
+                self._power_received_monotonic[attr] = receipt
+                self._power_live_admission_seen = True
+                changed = True
+            if changed:
+                if not auxiliary and self._headunit_context_requires_ac_pair and all(
+                        self._power_field_current_locked(attr, getattr(self, epoch_attr), 15.0, wall, mono)
+                        for attr, epoch_attr in fields.values()):
+                    self._headunit_context_requires_ac_pair = False
+                # Pick the latest original selected receipt, not the reselection
+                # time or max wall clock (wall may have jumped).
+                observed = [(self._power_received_monotonic[attr], getattr(self, epoch_attr))
+                            for attr, epoch_attr in self._headunit_power_fields()
+                            if attr in self._power_received_monotonic and getattr(self, epoch_attr) is not None]
+                self.last_zendure_power_update_epoch = max(observed)[1] if observed else None
+                self.last_zendure_power_update_time = (datetime.fromtimestamp(self.last_zendure_power_update_epoch).strftime("%H:%M:%S")
+                    if self.last_zendure_power_update_epoch is not None else "-")
+                self._refresh_zendure_headunit_power_locked(now=wall, now_monotonic=mono)
+            return changed
+
+    def zendure_ac_property_observations(self, now_monotonic=None):
+        """Additive diagnostic view; no source replay or authority from this read."""
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            result = {}
+            for prop, (attr, epoch_attr) in self._ac_property_fields().items():
+                sources = {}
+                for source in ("MQTT", "Lokale API"):
+                    record = self._ac_raw_observations.get((source, prop))
+                    if record is None:
+                        sources[source] = None
+                        continue
+                    value, receipt, epoch, context = record
+                    age = self._mqtt_observation_age(mono, receipt)
+                    sources[source] = {"value_w": value, "valid_value": value is not None,
+                        "received_monotonic": receipt, "received_epoch": epoch, "age_s": age,
+                        "generation": context[-1]}
+                receipt = self._power_received_monotonic.get(attr)
+                age = self._mqtt_observation_age(mono, receipt)
+                result[prop] = {"observations": sources, "selected": {
+                    "source": self._selected_power_owners.get(attr),
+                    "value_w": getattr(self, attr) if getattr(self, epoch_attr) is not None else None,
+                    "received_monotonic": receipt, "received_epoch": getattr(self, epoch_attr),
+                    "age_s": age, "current": age is not None and age <= self._power_timeout_seconds}}
+            return result
+
+    def zendure_aux_power_property_observations(self, now_monotonic=None):
+        """Bounded raw and selected auxiliary evidence, never AC-effect proof."""
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            result = {}
+            for prop, (attr, epoch_attr) in self._aux_power_property_fields().items():
+                sources = {}
+                for source in ("MQTT", "Lokale API"):
+                    record = self._aux_power_raw_observations.get((source, prop))
+                    if record is None:
+                        sources[source] = None
+                        continue
+                    value, receipt, epoch, context = record
+                    age = self._mqtt_observation_age(mono, receipt)
+                    limit = self._power_timeout_seconds
+                    allowed = True
+                    if source == "Lokale API":
+                        limit = min(limit, self.zendure_local_api_snapshot_stale_after_s)
+                        allowed = self._aux_power_http_eligible and self._command_http_admitted and self.zendure_local_api_snapshot_valid
+                    sources[source] = {"value_w": value, "valid_value": value is not None,
+                        "received_monotonic": receipt, "received_epoch": epoch, "age_s": age,
+                        "generation": context[-1], "current": bool(allowed and value is not None
+                            and age is not None and age <= limit)}
+                source = self._selected_power_owners.get(attr)
+                receipt = self._power_received_monotonic.get(attr)
+                selected = sources.get(source)
+                result[prop] = {"observations": sources, "selected": {
+                    "source": source, "value_w": getattr(self, attr) if getattr(self, epoch_attr) is not None else None,
+                    "received_monotonic": receipt, "received_epoch": getattr(self, epoch_attr),
+                    "age_s": self._mqtt_observation_age(mono, receipt),
+                    "current": bool(selected and selected["current"] and selected["received_monotonic"] == receipt)}}
+            return result
+
+    def update_zendure_headunit_power(self, source: str, pack_input: Any = None, output_home: Any = None, grid_input: Any = None, output_pack: Any = None, grid_off: Any = None, solar_input: Any = None, update_epoch: Optional[float] = None, *, received_monotonic: Optional[float] = None) -> None:
         """Update and separate Zendure grid, battery and off-grid power flows.
 
         The compatibility field ``actual_zendure_system_signed_power`` now
@@ -1239,13 +2290,31 @@ class ControllerState:
                 except Exception:
                     return None
 
-            pi = to_int(pack_input)
-            oh = to_int(output_home)
-            gi = to_int(grid_input)
-            op = to_int(output_pack)
-            go = to_int(grid_off)
-            si = to_int(solar_input)
+            raw_values = (pack_input, output_home, grid_input, output_pack, grid_off, solar_input)
             now = time.time() if update_epoch is None else float(update_epoch)
+            now_mono = time.monotonic()
+            if received_monotonic is not None:
+                self._power_live_admission_seen = True
+                if self._mqtt_observation_age(now_mono, received_monotonic) is None:
+                    return
+                values = [telemetry_int(value, minimum=0) for value in raw_values]
+                invalid_fields = set()
+                # Never let an older or unrelated invalid sample revoke a newer
+                # independent observation. None is omitted; invalid raw MQTT
+                # payload is explicit. HTTP handles explicit invalid separately.
+                for i, (attr, _) in enumerate(self._headunit_power_fields()):
+                    previous = self._power_received_monotonic.get(attr)
+                    if previous is not None and self._selected_power_owners.get(attr) == source and received_monotonic < previous:
+                        values[i] = None
+                        continue
+                    if raw_values[i] is not None and values[i] is None:
+                        invalid_fields.add(attr)
+                if invalid_fields:
+                    self._invalidate_selected_power_fields_locked(source, invalid_fields)
+            else:
+                # Legacy direct callers have no live admission authority.
+                values = [to_int(value) for value in raw_values]
+            pi, oh, gi, op, go, si = values
             if pi is not None:
                 self.actual_zendure_charge_power = pi
                 self.actual_zendure_pack_input_update_epoch = now
@@ -1265,13 +2334,78 @@ class ControllerState:
                 self.actual_zendure_solar_input_power = si
                 self.actual_zendure_solar_input_update_epoch = now
 
-            self._refresh_zendure_headunit_power_locked(now=now)
+            for (value_attr, _), value in zip(self._headunit_power_fields(), (pi, oh, gi, op, go, si)):
+                if value is not None:
+                    self._selected_power_owners[value_attr] = source
+                    if received_monotonic is not None:
+                        self._power_received_monotonic[value_attr] = received_monotonic
+                    else:
+                        self._power_received_monotonic.pop(value_attr, None)
+            if self._headunit_context_requires_ac_pair and (
+                self.actual_zendure_grid_input_update_epoch is not None
+                and self.actual_zendure_output_home_update_epoch is not None
+                and self._power_field_current_locked("actual_zendure_grid_input_power", self.actual_zendure_grid_input_update_epoch, 15.0, now, now_mono)
+                and self._power_field_current_locked("actual_zendure_discharge_power", self.actual_zendure_output_home_update_epoch, 15.0, now, now_mono)
+            ):
+                self._headunit_context_requires_ac_pair = False
+            if any(v is not None for v in (pi, oh, gi, op, go, si)):
+                self.last_zendure_power_update_epoch = now
+                self.last_zendure_power_update_time = datetime.fromtimestamp(now).strftime("%H:%M:%S")
+            self._refresh_zendure_headunit_power_locked(now=now, now_monotonic=now_mono)
 
-            self.last_zendure_power_update_epoch = now
-            self.last_zendure_power_update_time = datetime.fromtimestamp(now).strftime("%H:%M:%S")
+    def _power_field_current_locked(self, attr, epoch, timeout, now_epoch, now_monotonic):
+        receipt = self._power_received_monotonic.get(attr)
+        if epoch is None:
+            return False
+        if receipt is not None:
+            age = self._mqtt_observation_age(now_monotonic, receipt)
+        elif self._power_live_admission_seen:
+            # Epoch-only compatibility must not become live evidence.
+            return False
+        else:
+            age = self._mqtt_observation_age(now_epoch, epoch)
+        return age is not None and age <= timeout
 
-    def _refresh_zendure_headunit_power_locked(self, now: Optional[float] = None) -> None:
+    def power_observation_age(self, *, now_epoch=None, now_monotonic=None):
+        """Independent AC evidence age; no wall-clock fallback after live admission."""
+        with self.lock:
+            if self._power_live_admission_seen:
+                return self._mqtt_observation_age(time.monotonic() if now_monotonic is None else now_monotonic,
+                                                  self._power_observation_received_monotonic)
+            return self._mqtt_observation_age(time.time() if now_epoch is None else now_epoch,
+                                              self.zendure_power_observation_updated_epoch)
+
+    def _selected_ac_source_locked(self) -> str:
+        """Provenance of the selected AC pair, independent of its current validity."""
+        owners = set()
+        for attr, epoch_attr in self._ac_property_fields().values():
+            owner = self._selected_power_owners.get(attr)
+            if (owner not in ("MQTT", "Lokale API")
+                    or self._power_received_monotonic.get(attr) is None
+                    or getattr(self, epoch_attr) is None):
+                return "UNKNOWN"
+            owners.add(owner)
+        return "MQTT + Lokale API" if len(owners) == 2 else next(iter(owners), "UNKNOWN")
+
+    def _selected_soc_source_locked(self) -> str:
+        if (self.battery_soc is not None and self._soc_received_monotonic is not None
+                and self._selected_soc_owner in ("MQTT", "Lokale API")):
+            return self._selected_soc_owner
+        return "UNKNOWN"
+
+    def selected_ac_power_age(self, *, now_epoch=None, now_monotonic=None):
+        with self.lock:
+            if self._power_live_admission_seen:
+                receipts = [self._power_received_monotonic.get(attr) for attr in
+                            ("actual_zendure_grid_input_power", "actual_zendure_discharge_power")]
+                ages = [self._mqtt_observation_age(time.monotonic() if now_monotonic is None else now_monotonic, r) for r in receipts]
+                return max(ages) if all(a is not None for a in ages) else None
+            return self._mqtt_observation_age(time.time() if now_epoch is None else now_epoch,
+                                              self.last_zendure_power_update_epoch)
+
+    def _refresh_zendure_headunit_power_locked(self, now: Optional[float] = None, now_monotonic: Optional[float] = None) -> None:
         now = time.time() if now is None else float(now)
+        now_monotonic = time.monotonic() if now_monotonic is None else now_monotonic
         derived = derive_zendure_actual_power(
             pack_input=self.actual_zendure_charge_power,
             output_home=self.actual_zendure_discharge_power,
@@ -1298,19 +2432,13 @@ class ControllerState:
         # instead of being made certain by a stale companion topic.
         evidence_max_age_s = 15.0
 
-        def fresh_value(value: int, epoch: Optional[float]) -> Optional[int]:
-            if epoch is None or (now - float(epoch)) > evidence_max_age_s:
-                return None
-            return value
+        def fresh_value(attr, epoch_attr):
+            return getattr(self, attr) if self._power_field_current_locked(
+                attr, getattr(self, epoch_attr), evidence_max_age_s, now, now_monotonic) else None
 
-        observation_inputs = {
-            "pack_input": fresh_value(self.actual_zendure_charge_power, self.actual_zendure_pack_input_update_epoch),
-            "output_home": fresh_value(self.actual_zendure_discharge_power, self.actual_zendure_output_home_update_epoch),
-            "grid_input": fresh_value(self.actual_zendure_grid_input_power, self.actual_zendure_grid_input_update_epoch),
-            "output_pack": fresh_value(self.actual_zendure_output_pack_power, self.actual_zendure_output_pack_update_epoch),
-            "grid_off": fresh_value(self.actual_zendure_grid_off_power, self.actual_zendure_grid_off_update_epoch),
-            "solar_input": fresh_value(self.actual_zendure_solar_input_power, self.actual_zendure_solar_input_update_epoch),
-        }
+        observation_inputs = {name: fresh_value(attr, epoch_attr) for name, (attr, epoch_attr) in zip(
+            ("pack_input", "output_home", "grid_input", "output_pack", "grid_off", "solar_input"),
+            self._headunit_power_fields())}
         observation = derive_zendure_power_observation(**observation_inputs)
         source_epochs = [
             epoch for value, epoch in (
@@ -1352,12 +2480,41 @@ class ControllerState:
         self.zendure_power_observation_magnitude_w = int(observation["magnitude_w"] or 0)
         self.zendure_power_observation_reason = str(observation["reason"])
         self.zendure_power_observation_updated_epoch = observation_epoch
+        self._power_observation_received_monotonic = None
+        if self._power_live_admission_seen:
+            # Both AC directions are needed to establish the actual net direction.
+            # Use the older receipt (not max wall time or an auxiliary update).
+            if observation_inputs["grid_input"] is not None and observation_inputs["output_home"] is not None:
+                self._power_observation_received_monotonic = min(
+                    self._power_received_monotonic["actual_zendure_grid_input_power"],
+                    self._power_received_monotonic["actual_zendure_discharge_power"])
+            else:
+                self.zendure_power_observation_direction = "UNKNOWN"
+                self.zendure_power_observation_confidence = "NONE"
+                self.zendure_power_observation_signed_w = None
+                self.zendure_power_observation_updated_epoch = None
+                self.zendure_power_observation_reason = "AC-Leistung: keine vollständige aktuelle Beobachtung beider Richtungen."
         self.zendure_battery_signed_power_w = int(observation.get("battery_signed_power_w") or 0)
         self.zendure_battery_charge_power_w = int(observation.get("battery_charge_power_w") or 0)
         self.zendure_battery_discharge_power_w = int(observation.get("battery_discharge_power_w") or 0)
         self.zendure_offgrid_power_w = int(observation.get("offgrid_power_w") or 0)
         self.zendure_offgrid_active = bool(observation.get("offgrid_active"))
         self.zendure_power_balance_residual_w = int(observation.get("power_balance_residual_w") or 0)
+        if self._headunit_context_requires_ac_pair:
+            # Missing directions are not observed zero. Neither a retained
+            # auxiliary field nor a surviving one-sided AC sample can prove
+            # neutralisation after an identity/source-context invalidation.
+            self.zendure_power_observation_direction = "UNKNOWN"
+            self.zendure_power_observation_confidence = "NONE"
+            self.zendure_power_observation_signed_w = None
+            self.zendure_power_observation_updated_epoch = None
+            self._power_observation_received_monotonic = None
+            self.zendure_power_observation_reason = "AC-Telemetrie nach Kontextwechsel unvollständig."
+            self.last_zendure_power_update_epoch = None
+            self.last_zendure_power_update_time = "-"
+            self.actual_zendure_power_valid = False
+            self.actual_zendure_power_age_s = None
+            self.actual_zendure_power_validity_reason = "ZENDURE_POWER_MISSING"
 
     def refresh_zendure_headunit_power(self) -> None:
         """Recalculate Zendure actual power from the latest raw sensors and limits.
@@ -1395,6 +2552,388 @@ class ControllerState:
                     ordered.append(source_name)
             self.control_required_sources = ordered
 
+    def bind_grid_context(self, context: tuple, generation: Optional[int] = None) -> None:
+        """Invalidate selected grid observation before a changed context is used."""
+        with self.lock:
+            changed = (self._grid_config_context is not None and
+                       self._grid_config_context != context)
+            if changed:
+                self._grid_listener_generation = None
+            if (generation is not None and self._grid_listener_generation is not None
+                    and generation != self._grid_listener_generation):
+                changed = True
+            self._grid_config_context = context
+            if generation is not None:
+                self._grid_listener_generation = generation
+            if changed:
+                self._grid_live_admission_seen = True
+                self.grid_power_sample_epoch = None
+                self.grid_power_sample_monotonic = None
+                self.last_shelly_update_epoch = None
+                self.last_shelly_update_time = "-"
+                self.grid_power_valid = False
+                self.grid_power_used_for_control = False
+                self.grid_power_age_seconds = None
+                self.grid_power_validity_reason = "GRID_CONTEXT_CHANGED"
+                self.power_history.clear()
+                self._grid_filter_context = None
+                self._grid_filter_last_receipt = None
+                self._grid_filter_last_value = None
+
+    def grid_observation_age(self, *, now_epoch=None, now_monotonic=None) -> Optional[float]:
+        """Age of original grid receipt; never renew it by reading cached UDP data."""
+        with self.lock:
+            if self._grid_live_admission_seen:
+                return self._mqtt_observation_age(
+                    time.monotonic() if now_monotonic is None else now_monotonic,
+                    self.grid_power_sample_monotonic)
+            return self._mqtt_observation_age(
+                time.time() if now_epoch is None else now_epoch,
+                self.last_shelly_update_epoch)
+
+    def invalidate_primary_mqtt_observations(self) -> None:
+        """Invalidate the selected MQTT context, never a native Modbus sample."""
+        with self.lock:
+            if self.primary_storage_source_type != "mqtt":
+                return
+            self._primary_mqtt_receipts.clear()
+            self.last_sma_battery_update_epoch = None
+            self.last_sma_battery_update_monotonic = None
+            self.last_sma_battery_update_time = "-"
+            self.primary_storage_last_success_epoch = None
+            self.primary_storage_last_success_monotonic = None
+            self.primary_storage_data_available = self.evcc_data_available = False
+            self.second_battery_data_available = self.second_battery_data_fresh = self.second_battery_data_valid = False
+            self.second_battery_data_used_for_control = False
+            self.second_battery_data_age_seconds = None
+            self.second_battery_validity_reason = "SECOND_BATTERY_MISSING"
+            self.primary_storage_source_health = "STARTING"
+            self.primary_storage_last_poll_ok = None
+            self.sma_battery_soc = self.sma_battery_capacity_kwh = None
+
+    def sync_primary_mqtt_context(self, cfg) -> None:
+        with self.lock:
+            if self.primary_storage_source_type == "mqtt" and self._primary_mqtt_context is not None:
+                if self._primary_mqtt_context != primary_mqtt_context(cfg):
+                    self.invalidate_primary_mqtt_observations()
+                    self._primary_mqtt_context = primary_mqtt_context(cfg)
+
+    def primary_property_age(self, kind, *, now_epoch=None, now_monotonic=None) -> Optional[float]:
+        """Independent MQTT property age; native/legacy snapshots retain their contract."""
+        with self.lock:
+            if kind not in ("power", "soc", "capacity"):
+                raise ValueError("Unknown primary property")
+            if self.primary_storage_source_type == "mqtt" and self._primary_mqtt_context is not None:
+                receipt = self._primary_mqtt_receipts.get(kind)
+                return self._mqtt_observation_age(time.monotonic() if now_monotonic is None else now_monotonic,
+                                                  receipt[0] if receipt is not None and receipt[2] else None)
+            return self.primary_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)
+
+    def primary_property_value(self, kind, timeout, *, now_monotonic=None):
+        """Do not let an old optional MQTT property authorize SOC-dependent control."""
+        with self.lock:
+            value = getattr(self, {"soc": "sma_battery_soc", "capacity": "sma_battery_capacity_kwh"}[kind])
+            if self.primary_storage_source_type == "mqtt" and self._primary_mqtt_context is not None:
+                age = self.primary_property_age(kind, now_monotonic=now_monotonic)
+                if age is None or age > float(timeout):
+                    return None
+            return value
+
+    def primary_observation_age(self, *, floor=False, now_epoch=None, now_monotonic=None) -> Optional[float]:
+        """Original primary receipt age, with independent discharge-floor clock.
+
+        A missing live receipt must not fall back to a wall-clock timestamp.
+        The successful producer receipt is also a marker of the live path.
+        Epoch-only direct-state callers remain supported.
+        """
+        with self.lock:
+            receipt = (self.primary_storage_current_discharge_floor_last_update_monotonic
+                       if floor else self.last_sma_battery_update_monotonic)
+            epoch = (self.primary_storage_current_discharge_floor_last_update_epoch
+                     if floor else self.last_sma_battery_update_epoch)
+            live = receipt is not None or self.primary_storage_last_success_monotonic is not None
+            stamp = receipt if live else epoch
+            now = ((time.monotonic() if now_monotonic is None else now_monotonic) if live
+                   else (time.time() if now_epoch is None else now_epoch))
+            try:
+                if stamp is None or isinstance(stamp, bool):
+                    return None
+                age = float(now) - float(stamp)
+                return age if math.isfinite(age) and age >= 0 else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+    def _primary_observation_status_locked(self, timeout, now_epoch, now_monotonic, *, floor=False, enabled=True):
+        age = self.primary_observation_age(floor=floor, now_epoch=now_epoch, now_monotonic=now_monotonic)
+        if floor:
+            name = "primary_storage_current_discharge_floor"
+            available = bool(enabled and self.primary_storage_current_discharge_floor_soc_percent is not None
+                             and (self.primary_storage_current_discharge_floor_last_update_monotonic is not None
+                                  or self.primary_storage_current_discharge_floor_last_update_epoch is not None))
+            missing = "PRIMARY_DISCHARGE_FLOOR_MISSING" if enabled else "PRIMARY_DISCHARGE_FLOOR_UNSUPPORTED"
+            stale = "PRIMARY_DISCHARGE_FLOOR_STALE"
+        else:
+            name = "second_battery"
+            available = bool(enabled and (self.last_sma_battery_update_monotonic is not None
+                                          or self.last_sma_battery_update_epoch is not None))
+            missing = "SECOND_BATTERY_MISSING" if enabled else "SECOND_BATTERY_DISABLED"
+            stale = "SECOND_BATTERY_STALE"
+        try:
+            valid = bool(available and age is not None and age <= float(timeout))
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        return DataStatus(name, available, valid, valid,
+                          False if floor else self.second_battery_data_used_for_control,
+                          int(age) if age is not None and enabled else None,
+                          "OK" if valid else stale if available else missing)
+
+    def observation_sample_token(self, kind: str, *, now_monotonic=None) -> Optional[str]:
+        """Identify an admitted sample by its original receipt, never wall time.
+
+        Legacy direct-state fixtures retain their epoch token.  For AC the
+        older required receipt is conservative: a one-sided update alone
+        cannot advance the token while the other direction remains older.
+        Tokens are process-local, not persistent event identifiers.
+        """
+        with self.lock:
+            if kind == "grid":
+                live, receipt, epoch = (self._grid_live_admission_seen,
+                    self.grid_power_sample_monotonic, self.grid_power_sample_epoch)
+            elif kind == "soc":
+                live, receipt, epoch = (bool(self._selected_soc_owner),
+                    self._soc_received_monotonic, self.last_soc_update_epoch)
+            elif kind == "primary":
+                live, receipt, epoch = (self.primary_storage_last_success_monotonic is not None,
+                    self.last_sma_battery_update_monotonic, self.last_sma_battery_update_epoch)
+                if live or receipt is not None:
+                    if self.primary_observation_age(now_monotonic=now_monotonic) is None:
+                        return None
+                    return "mono:" + float(receipt).hex()
+            elif kind == "ac":
+                live, receipt, epoch = (self._power_live_admission_seen,
+                    self._power_observation_received_monotonic,
+                    self.zendure_power_observation_updated_epoch)
+            else:
+                raise ValueError("Unknown observation kind")
+            if live or receipt is not None:
+                now = time.monotonic() if now_monotonic is None else now_monotonic
+                if self._mqtt_observation_age(now, receipt) is None:
+                    return None
+                return "mono:" + float(receipt).hex()
+            return str(epoch) if epoch is not None else None
+
+    def soc_observation_age(self, source: str = "selected", *, now_epoch=None, now_monotonic=None) -> Optional[float]:
+        """Actual observation age; the live producers always supply monotonic receipts.
+
+        Epoch-only, ownerless state is supported for legacy in-process callers
+        and historical offline fixtures, never for an admitted live sample.
+        """
+        with self.lock:
+            if source == "selected":
+                receipt, epoch = self._soc_received_monotonic, self.last_soc_update_epoch
+                require_receipt = bool(self._selected_soc_owner)
+            elif source == "MQTT":
+                receipt, epoch = self._mqtt_soc_received_monotonic, self.last_mqtt_soc_update_epoch
+                require_receipt = self._selected_soc_owner == "MQTT"
+            elif source == "Lokale API":
+                receipt, epoch = self._api_soc_received_monotonic, self.last_local_api_update_epoch
+                require_receipt = self._selected_soc_owner == "Lokale API"
+            else:
+                raise ValueError("Unknown SOC source")
+            if epoch is None or (require_receipt and receipt is None):
+                return None
+            if receipt is not None:
+                now = time.monotonic() if now_monotonic is None else now_monotonic
+                stamp = receipt
+            else:
+                now = time.time() if now_epoch is None else now_epoch
+                stamp = epoch
+            try:
+                age = float(now) - float(stamp)
+                return age if math.isfinite(age) and age >= 0 else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+    @staticmethod
+    def http_soc_context(cfg, generation):
+        return (cfg.get("DEVICE_ID"), str(cfg.get("ZENDURE_LOCAL_IP", "") or "").strip(),
+                str(cfg.get("ZENDURE_LOCAL_API_SOC_PRIORITY", "properties_first") or "properties_first"), generation)
+
+    def observe_http_soc(self, data, cfg, *, update_epoch, received_monotonic, generation):
+        """Admit two bounded HTTP SOC observations; missing is not invalid.
+
+        Legacy local_api_* fields describe the latest report, whereas these
+        records retain actual property receipts. First-pack fallback is tied
+        to the positively observed first pack, never another pack's cache.
+        """
+        with self.lock:
+            if (not self._command_http_admitted or generation != self._command_http_generation
+                    or self._command_bound_device != data.device_sn
+                    or data.device_sn != cfg.get("DEVICE_ID")
+                    or self._mqtt_observation_age(time.monotonic(), received_monotonic) is None):
+                return
+            context = self.http_soc_context(cfg, generation)
+            records = self._http_soc_observations
+            for prop, record in tuple(records.items()):
+                if record[3] != context:
+                    del records[prop]
+                    if self._selected_http_soc_property == prop:
+                        self._invalidate_selected_soc_locked("Lokale API")
+            invalid = set(data.invalid_telemetry_properties)
+            values = {}
+            if data.electric_level is not None or "electricLevel" in invalid:
+                values["electricLevel"] = (data.electric_level, None)
+            previous_pack = records.get("packSoc")
+            pack_id = data.first_pack_soc_identity
+            if data.pack_soc_level is not None or "packSoc" in invalid:
+                values["packSoc"] = (data.pack_soc_level if pack_id else None, pack_id)
+            elif data.pack_data_present and (not pack_id or previous_pack is not None and previous_pack[4] != pack_id):
+                values["packSoc"] = (None, pack_id)
+            for prop, (value, identity) in values.items():
+                previous = records.get(prop)
+                if previous is not None and received_monotonic <= previous[1]:
+                    continue
+                records[prop] = (value, received_monotonic, update_epoch, context, identity)
+                if value is None and self._selected_http_soc_property == prop:
+                    self._invalidate_selected_soc_locked("Lokale API")
+
+    def zendure_soc_property_observations(self, now_monotonic=None):
+        """Additive, identity-redacted diagnostic view of independently timed SOC."""
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            limit = min(self._soc_timeout_seconds, self.zendure_local_api_snapshot_stale_after_s)
+            http = {}
+            for prop, record in self._http_soc_observations.items():
+                age = self._mqtt_observation_age(mono, record[1])
+                http[prop] = {"value": record[0], "age_s": age, "generation": record[3][-1],
+                    "current": bool(record[0] is not None and age is not None and age <= limit
+                        and self._http_soc_eligible and self._command_http_admitted
+                        and self.zendure_local_api_snapshot_valid and record[3] == self._api_soc_context)}
+            mqtt_record = self._mqtt_soc_observation
+            mqtt_age = (self._mqtt_observation_age(mono, mqtt_record[1]) if mqtt_record is not None
+                        else self.soc_observation_age("MQTT", now_monotonic=mono))
+            selected_age = self.soc_observation_age(now_monotonic=mono)
+            return {"http": http, "mqtt": {"value": self.mqtt_battery_soc, "age_s": mqtt_age,
+                    "received_epoch": mqtt_record[2] if mqtt_record is not None else None,
+                    "generation": mqtt_record[3][-1] if mqtt_record is not None else None,
+                    "valid_value": bool(mqtt_record is not None and mqtt_record[0] is not None),
+                    "current": bool(self.mqtt_battery_soc is not None and mqtt_age is not None
+                        and mqtt_age <= self._soc_timeout_seconds and self._mqtt_soc_received_monotonic is not None)},
+                "selected": {"source": self._selected_soc_owner or None,
+                    "property": self._selected_http_soc_property or ("electricLevel" if self._selected_soc_owner == "MQTT" else None),
+                    "value": self.battery_soc, "age_s": selected_age,
+                    "current": bool(self.battery_soc is not None and selected_age is not None
+                        and selected_age <= self._soc_timeout_seconds)}}
+
+    def reselect_zendure_soc(self, cfg, *, http_eligible=True, now_epoch=None, now_monotonic=None) -> bool:
+        """Select independently admitted source observations without replaying them.
+
+        Actual live observations need their original receipt and admitted
+        identity/context. The historical ownerless MQTT fixture can prevent
+        fallback (legacy compatibility), but cannot manufacture a live sample.
+        """
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            epoch = time.time() if now_epoch is None else now_epoch
+            timeout = float(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90))
+            self._soc_timeout_seconds = timeout
+            fallback_only = bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True))
+            mqtt_record = self._mqtt_soc_observation
+            if mqtt_record is not None and mqtt_record[3][:3] != self._ac_mqtt_context(cfg):
+                # Controller-observed endpoint/device changes invalidate the
+                # old raw candidate even before a new MQTT callback arrives.
+                self._mqtt_soc_observation = None
+                self.invalidate_mqtt_soc_observation()
+            mqtt_age = self.soc_observation_age("MQTT", now_epoch=epoch, now_monotonic=mono)
+            mqtt_current = (self.mqtt_battery_soc is not None and mqtt_age is not None and mqtt_age <= timeout)
+            context = self.http_soc_context(cfg, self._command_http_generation)
+            for prop, record in tuple(self._http_soc_observations.items()):
+                if record[3] != context:
+                    del self._http_soc_observations[prop]
+                    if self._selected_http_soc_property == prop:
+                        self._invalidate_selected_soc_locked("Lokale API")
+            api_allowed = bool(http_eligible and cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False)
+                and self._command_http_admitted and self.zendure_local_api_snapshot_valid
+                and self._command_bound_device == cfg.get("DEVICE_ID")
+                and self._api_soc_context == context)
+            self._http_soc_eligible = api_allowed
+            api_prop, api_record = "", None
+            order = ("packSoc", "electricLevel") if context[2] == "pack_first" else ("electricLevel", "packSoc")
+            if api_allowed:
+                for prop in order:
+                    record = self._http_soc_observations.get(prop)
+                    age = self._mqtt_observation_age(mono, record[1]) if record else None
+                    if record and record[0] is not None and age is not None and age <= min(timeout, self.zendure_local_api_snapshot_stale_after_s):
+                        api_prop, api_record = prop, record
+                        break
+            if api_record is not None and (not fallback_only or not mqtt_current):
+                source, value, stamp, wall = ("Lokale API", *api_record[:3])
+            elif mqtt_current and self._mqtt_soc_received_monotonic is not None:
+                source, value, stamp, wall = ("MQTT", self.mqtt_battery_soc,
+                    self._mqtt_soc_received_monotonic, self.last_mqtt_soc_update_epoch)
+                api_prop = ""
+            else:
+                return False
+            if (self._selected_soc_owner == source and self._soc_received_monotonic == stamp
+                    and self.battery_soc == value and self.last_soc_update_epoch == wall
+                    and self._selected_http_soc_property == api_prop):
+                self.zendure_local_api_fallback_active = source == "Lokale API" and fallback_only
+                return False
+            self._selected_http_soc_property = api_prop
+            self.battery_soc = value
+            self._selected_soc_owner = source
+            self._soc_received_monotonic = stamp
+            self.last_soc_update_epoch = wall
+            self.last_soc_update_time = datetime.fromtimestamp(wall).strftime("%H:%M:%S")
+            self.zendure_telemetry_source = source
+            self.zendure_local_api_fallback_active = source == "Lokale API" and fallback_only
+            return True
+
+    def _soc_status_locked(self, timeout, now_epoch, now_monotonic):
+        age = self.soc_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)
+        available = self.battery_soc is not None and self.last_soc_update_epoch is not None
+        try:
+            valid = bool(available and age is not None and age <= float(timeout))
+        except (ValueError, TypeError, OverflowError):
+            valid = False
+        return DataStatus("soc", available, valid, valid, self.soc_used_for_control,
+                          int(age) if age is not None else None,
+                          "OK" if valid else "SOC_STALE" if available else "SOC_MISSING")
+
+    def _refresh_admitted_soc_status_locked(self, now_epoch, now_monotonic):
+        # Only refresh live producer-owned state here. Legacy offline callers
+        # may supply their own validity flags; the normal control cycle still
+        # evaluates those through update_data_validity_model.
+        if not self._selected_soc_owner:
+            return
+        status = self._soc_status_locked(self._soc_timeout_seconds, now_epoch, now_monotonic)
+        self.soc_available = status.available
+        self.soc_fresh = status.fresh
+        self.soc_valid = status.valid
+        self.soc_age_seconds = status.age_s
+        self.soc_validity_reason = status.reason
+
+    def _admitted_power_status_locked(self, now_epoch, now_monotonic):
+        age = self.selected_ac_power_age(now_epoch=now_epoch, now_monotonic=now_monotonic)
+        available = all(attr in self._power_received_monotonic for attr in
+                        ("actual_zendure_grid_input_power", "actual_zendure_discharge_power"))
+        try:
+            valid = bool(available and age is not None and age <= float(self._power_timeout_seconds))
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        return DataStatus("zendure_power", available, valid, valid, False,
+                          int(age) if age is not None else None,
+                          "OK" if valid else "ZENDURE_POWER_STALE" if available else "ZENDURE_POWER_MISSING")
+
+    def _refresh_admitted_power_status_locked(self, now_epoch, now_monotonic):
+        if not self._power_live_admission_seen:
+            return
+        self._refresh_zendure_headunit_power_locked(now=now_epoch, now_monotonic=now_monotonic)
+        status = self._admitted_power_status_locked(now_epoch, now_monotonic)
+        self.actual_zendure_power_valid = status.valid
+        self.actual_zendure_power_age_s = status.age_s
+        self.actual_zendure_power_validity_reason = status.reason
+
     def update_data_validity_model(self, cfg: Dict[str, Any]) -> None:
         """Refresh per-cycle freshness/validity fields for external data.
 
@@ -1404,26 +2943,18 @@ class ControllerState:
         """
         now_epoch = time.time()
         with self.lock:
-            grid_status = timestamp_status(
-                "grid",
-                self.last_shelly_update_epoch,
-                cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15),
-                has_value=self.last_shelly_update_epoch is not None,
-                used_for_control=self.grid_power_used_for_control,
-                now_epoch=now_epoch,
-                missing_reason="GRID_MISSING",
-                stale_reason="GRID_STALE",
-            )
-            soc_status = timestamp_status(
-                "soc",
-                self.last_soc_update_epoch,
-                cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90),
-                has_value=self.battery_soc is not None,
-                used_for_control=self.soc_used_for_control,
-                now_epoch=now_epoch,
-                missing_reason="SOC_MISSING",
-                stale_reason="SOC_STALE",
-            )
+            self.sync_primary_mqtt_context(cfg)
+            self._refresh_pack_temperatures_locked(now_epoch)
+            grid_timeout = cfg.get("SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS", cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15)) if str(cfg.get("GRID_METER_SOURCE", "shelly_http")) == "sma_energy_meter_udp" else cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15)
+            grid_age = self.grid_observation_age(now_epoch=now_epoch)
+            grid_available = self.last_shelly_update_epoch is not None
+            grid_current = bool(grid_available and grid_age is not None and grid_age <= float(grid_timeout or 15))
+            grid_status = DataStatus("grid", grid_available, grid_current, grid_current,
+                                     self.grid_power_used_for_control,
+                                     int(grid_age) if grid_age is not None else None,
+                                     "OK" if grid_current else "GRID_STALE" if grid_available else "GRID_MISSING")
+            self._soc_timeout_seconds = cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)
+            soc_status = self._soc_status_locked(self._soc_timeout_seconds, now_epoch, time.monotonic())
             mqtt_status = boolean_status(
                 "mqtt_command_path",
                 self.mqtt_connected,
@@ -1434,40 +2965,25 @@ class ControllerState:
                 "SECOND_BATTERY_INTEGRATION_ENABLED",
                 cfg.get("CROSS_CHARGE_ENABLED", cfg.get("EVCC_ENABLED", False)),
             ))
-            second_timestamp = (
-                self.last_sma_battery_update_monotonic
-                if self.last_sma_battery_update_monotonic is not None
-                else self.last_sma_battery_update_epoch
-            )
-            second_now = time.monotonic() if self.last_sma_battery_update_monotonic is not None else now_epoch
-            second_has_value = bool(
-                integration_enabled
-                and (
-                    self.primary_storage_data_available
-                    or self.evcc_data_available
-                    or second_timestamp is not None
-                )
-            )
-            second_status = timestamp_status(
-                "second_battery",
-                second_timestamp,
+            second_status = self._primary_observation_status_locked(
                 cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)),
-                has_value=second_has_value,
-                used_for_control=self.second_battery_data_used_for_control,
-                now_epoch=second_now,
-                missing_reason="SECOND_BATTERY_MISSING" if integration_enabled else "SECOND_BATTERY_DISABLED",
-                stale_reason="SECOND_BATTERY_STALE",
-            )
-            zendure_power_status = timestamp_status(
-                "zendure_power",
-                self.last_zendure_power_update_epoch,
-                cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90),
-                has_value=self.last_zendure_power_update_epoch is not None,
-                used_for_control=False,
-                now_epoch=now_epoch,
-                missing_reason="ZENDURE_POWER_MISSING",
-                stale_reason="ZENDURE_POWER_STALE",
-            )
+                now_epoch, time.monotonic(), enabled=integration_enabled)
+            self._power_timeout_seconds = cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)
+            if self._power_live_admission_seen:
+                power_now_monotonic = time.monotonic()
+                self._refresh_zendure_headunit_power_locked(now=now_epoch, now_monotonic=power_now_monotonic)
+                zendure_power_status = self._admitted_power_status_locked(now_epoch, power_now_monotonic)
+            else:
+                zendure_power_status = timestamp_status(
+                    "zendure_power",
+                    self.last_zendure_power_update_epoch,
+                    cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90),
+                    has_value=self.last_zendure_power_update_epoch is not None,
+                    used_for_control=False,
+                    now_epoch=now_epoch,
+                    missing_reason="ZENDURE_POWER_MISSING",
+                    stale_reason="ZENDURE_POWER_STALE",
+                )
 
             self.grid_power_available = grid_status.available
             self.grid_power_fresh = grid_status.fresh
@@ -1497,27 +3013,9 @@ class ControllerState:
                 self.primary_storage_current_discharge_floor_supported
                 and self.primary_storage_source_profile == "modbus_template"
             )
-            floor_timestamp = (
-                self.primary_storage_current_discharge_floor_last_update_monotonic
-                if self.primary_storage_current_discharge_floor_last_update_monotonic is not None
-                else self.primary_storage_current_discharge_floor_last_update_epoch
-            )
-            floor_now = (
-                time.monotonic()
-                if self.primary_storage_current_discharge_floor_last_update_monotonic is not None
-                else now_epoch
-            )
             floor_timeout = float(cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30)
-            floor_status = timestamp_status(
-                "primary_storage_current_discharge_floor",
-                floor_timestamp,
-                floor_timeout,
-                has_value=floor_supported and self.primary_storage_current_discharge_floor_soc_percent is not None,
-                used_for_control=False,
-                now_epoch=floor_now,
-                missing_reason=("PRIMARY_DISCHARGE_FLOOR_MISSING" if floor_supported else "PRIMARY_DISCHARGE_FLOOR_UNSUPPORTED"),
-                stale_reason="PRIMARY_DISCHARGE_FLOOR_STALE",
-            )
+            floor_status = self._primary_observation_status_locked(
+                floor_timeout, now_epoch, time.monotonic(), floor=True, enabled=floor_supported)
             floor_value = self.primary_storage_current_discharge_floor_soc_percent
             floor_range_ok = bool(floor_value is not None and 0.0 <= float(floor_value) < 100.0)
             self.primary_storage_current_discharge_floor_age_seconds = floor_status.age_s
@@ -1557,11 +3055,44 @@ class ControllerState:
 
         self.update_zendure_mqtt_status(cfg)
 
-    def update_power_history(self, value: float, samples: int) -> float:
+    def update_power_history(self, value: float, samples: int, *,
+                             source: Optional[str] = None,
+                             device_key: str = "",
+                             received_monotonic: Optional[float] = None) -> float:
+        """Weight each admitted SMA snapshot once, not once per control read.
+
+        Shelly reads are independent HTTP transactions. The legacy direct-call
+        path keeps its append semantics. Context changes must not blend samples
+        from different grid sources or selected SMA devices.
+        """
         with self.lock:
+            if samples <= 0:
+                raise ValueError("MOVING_AVERAGE_SAMPLES must be positive")
+            context = (source, device_key) if source is not None else None
+            is_sma = source == "sma_energy_meter_udp"
+            same_context = context == self._grid_filter_context
+            duplicate = False
+            if is_sma:
+                if self._mqtt_observation_age(time.monotonic(), received_monotonic) is None:
+                    raise ValueError("SMA-Netzfilter: ungültige monotone Empfangszeit")
+                if same_context and self._grid_filter_last_receipt is not None:
+                    if received_monotonic < self._grid_filter_last_receipt:
+                        raise ValueError("SMA-Netzfilter: überholte Beobachtung")
+                    duplicate = received_monotonic == self._grid_filter_last_receipt
+                    if duplicate and value != self._grid_filter_last_value:
+                        raise ValueError("SMA-Netzfilter: widersprüchliche Beobachtung")
+            if not same_context:
+                self.power_history.clear()
+                self._grid_filter_last_receipt = None
+                self._grid_filter_last_value = None
+                self._grid_filter_context = context
             if self.power_history.maxlen != samples:
                 self.power_history = deque(self.power_history, maxlen=samples)
-            self.power_history.append(value)
+            if not duplicate or not self.power_history:
+                self.power_history.append(value)
+                if is_sma:
+                    self._grid_filter_last_receipt = received_monotonic
+                    self._grid_filter_last_value = value
             return sum(self.power_history) / len(self.power_history)
 
     def ensure_graph_limit(self, limit: int) -> None:
@@ -1569,12 +3100,32 @@ class ControllerState:
             if self.graph_history.maxlen != limit:
                 self.graph_history = deque(self.graph_history, maxlen=limit)
 
+    def _local_api_snapshot_diagnostic_locked(self, now_monotonic: float):
+        """Qualify the last admitted report at this observation instant.
+
+        Read-only projection: the controller owns admission, reselection and
+        its latched stale flag. Reading status or history must not renew or
+        resurrect an expired report. Compare before display rounding.
+        """
+        age = self._mqtt_observation_age(now_monotonic, self.zendure_local_api_last_success_monotonic)
+        limit = self.zendure_local_api_snapshot_stale_after_s
+        current = (self.zendure_local_api_snapshot_valid
+                   and not self.zendure_local_api_snapshot_stale
+                   and age is not None and math.isfinite(limit) and 0 <= age <= limit)
+        return (round(age, 3) if age is not None else None, not current)
+
     def record_graph_point(self, graph_limit: int) -> None:
         with self.lock:
             self.ensure_graph_limit(graph_limit)
             now_dt = datetime.now()
             now_epoch = time.time()
             now_monotonic_ns = time.monotonic_ns()
+            api_success_age, api_snapshot_stale = self._local_api_snapshot_diagnostic_locked(now_monotonic_ns / 1e9)
+            self._refresh_pack_temperatures_locked(now_epoch, now_monotonic=now_monotonic_ns / 1e9)
+            self._refresh_admitted_soc_status_locked(now_epoch, now_monotonic_ns / 1e9)
+            self._refresh_admitted_power_status_locked(now_epoch, now_monotonic_ns / 1e9)
+            if self._command_readback_live_admission_seen:
+                self._refresh_zendure_command_state_locked(now_epoch, self._command_readback_max_age_s, now_monotonic=now_monotonic_ns / 1e9)
             if self.last_record_epoch is None:
                 dt_s = 0.0
             else:
@@ -1645,6 +3196,16 @@ class ControllerState:
                 "command_path_valid": self.mqtt_command_path_valid,
             }
 
+            # History receives only relative temperature ages, never process-local clocks.
+            temperature_details = []
+            for entry in self.zendure_battery_details.values():
+                item = dict(entry)
+                receipt = self._pack_temperature_received_monotonic.get(entry["pack_sn"], {}).get(entry.get("temperature_source"))
+                age = self._mqtt_observation_age(now_monotonic_ns / 1e9, receipt)
+                item["temperature_age_s"] = age
+                item["temperature_valid"] = entry.get("temperature_c") is not None and age is not None and age <= 120
+                temperature_details.append(item)
+
             row = {
                 # Schema / Zeitbasis
                 "controller_version": APP_VERSION,
@@ -1673,7 +3234,8 @@ class ControllerState:
                 "raw_grid_source": self.raw_grid_source,
                 "raw_grid_age_s": self.grid_power_age_seconds,
                 "raw_zendure_soc_percent": self.battery_soc,
-                "raw_zendure_soc_source": self.zendure_telemetry_source,
+                "raw_zendure_soc_source": self._selected_soc_source_locked(),
+                "raw_zendure_ac_source": self._selected_ac_source_locked(),
                 "raw_zendure_soc_age_s": self.soc_age_seconds,
                 "raw_zendure_battery_temperature_c": self.current_battery_temperature_c,
                 "raw_second_battery_power_w": round(self.sma_battery_power, 1),
@@ -1753,12 +3315,10 @@ class ControllerState:
                 "zendure_local_api_snapshot_sequence": self.zendure_local_api_snapshot_sequence,
                 "zendure_local_api_success_sequence": self.zendure_local_api_success_sequence,
                 "zendure_local_api_new_success_applied": self.zendure_local_api_new_success_applied,
-                "zendure_local_api_last_success_age_s": (
-                    round(max(0.0, time.monotonic() - self.zendure_local_api_last_success_monotonic), 3)
-                    if self.zendure_local_api_last_success_monotonic is not None else None
-                ),
+                "zendure_local_api_last_success_age_s": api_success_age,
                 "zendure_local_api_snapshot_valid": self.zendure_local_api_snapshot_valid,
-                "zendure_local_api_snapshot_stale": self.zendure_local_api_snapshot_stale,
+                "zendure_local_api_identity_status": self.zendure_local_api_identity_status,
+                "zendure_local_api_snapshot_stale": api_snapshot_stale,
                 "zendure_local_api_request_duration_ms": self.zendure_local_api_request_duration_ms,
                 "zendure_local_api_snapshot_apply_ms": self.zendure_local_api_snapshot_apply_ms,
                 "battery_temperature_c": self.current_battery_temperature_c,
@@ -1946,6 +3506,7 @@ class ControllerState:
                 "zendure_mqtt_partial_stale": self.zendure_mqtt_partial_stale,
                 "zendure_mqtt_after_broker_restart_no_live_updates": self.zendure_mqtt_after_broker_restart_no_live_updates,
                 "zendure_mqtt_critical_data_age_s": self.zendure_mqtt_critical_data_age_s,
+                "zendure_mqtt_recovery": self.zendure_mqtt_recovery_snapshot(now_monotonic_ns / 1e9),
                 "zendure_mqtt_last_live_epoch_s": self.zendure_mqtt_last_live_epoch_s,
                 "zendure_mqtt_last_received_epoch_s": self.zendure_mqtt_last_received_epoch_s,
                 "zendure_mqtt_missing_critical_groups": self.zendure_mqtt_missing_critical_groups,
@@ -2008,15 +3569,15 @@ class ControllerState:
                 "command_neutralization_since_time": self.command_neutralization_since_time,
                 "command_neutralization_reason": self.command_neutralization_reason,
                 "command_mismatch_resolution": self.command_mismatch_resolution,
-                "zendure_command_smart_mode": self.zendure_command_smart_mode,
-                "zendure_command_ac_mode": self.zendure_command_ac_mode,
-                "zendure_command_input_limit_w": self.zendure_command_input_limit_w,
-                "zendure_command_output_limit_w": self.zendure_command_output_limit_w,
+                "zendure_command_smart_mode": self._qualified_command_core_value_locked("smartMode"),
+                "zendure_command_ac_mode": self._qualified_command_core_value_locked("acMode"),
+                "zendure_command_input_limit_w": self._qualified_command_core_value_locked("inputLimit"),
+                "zendure_command_output_limit_w": self._qualified_command_core_value_locked("outputLimit"),
                 "zendure_device_inverse_max_power_w": self.zendure_device_inverse_max_power_w,
                 "zendure_device_inverse_max_power_source": self.zendure_device_inverse_max_power_source,
                 "zendure_device_inverse_max_power_age_s": (
-                    round(max(0.0, now_epoch - float(self.zendure_device_inverse_max_power_updated_epoch)), 1)
-                    if self.zendure_device_inverse_max_power_updated_epoch is not None else ""
+                    round(age, 1) if (age := self._selected_command_observation_age_locked(
+                        "inverseMaxPower", now_epoch, now_monotonic_ns / 1e9)) is not None else ""
                 ),
                 "zendure_device_charge_max_limit_w": self.zendure_device_charge_max_limit_w,
                 "zendure_grid_off_mode": self.zendure_grid_off_mode,
@@ -2024,14 +3585,13 @@ class ControllerState:
                 "zendure_flash_protection_reason": self.zendure_flash_protection_reason,
                 "zendure_command_state_complete": self.zendure_command_state_complete,
                 "zendure_command_state_reason": self.zendure_command_state_reason,
-                "zendure_command_state_source": self.zendure_command_state_source,
+                "zendure_command_state_source": self._qualified_command_source_locked(),
                 "zendure_power_observation_direction": self.zendure_power_observation_direction,
                 "zendure_power_observation_confidence": self.zendure_power_observation_confidence,
                 "zendure_power_observation_signed_w": self.zendure_power_observation_signed_w,
                 "zendure_power_observation_magnitude_w": self.zendure_power_observation_magnitude_w,
                 "zendure_power_observation_age_s": (
-                    round(max(0.0, now_epoch - float(self.zendure_power_observation_updated_epoch)), 1)
-                    if self.zendure_power_observation_updated_epoch is not None else ""
+                    round(age, 1) if (age := self.power_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic_ns / 1e9)) is not None else ""
                 ),
                 "zendure_power_observation_reason": self.zendure_power_observation_reason,
                 "controller_started_epoch": self.controller_started_epoch,
@@ -2104,10 +3664,16 @@ class ControllerState:
                 "target_limiters_json": json.dumps(active_limiters, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                 "control_decision_json": json.dumps({"mode": self.current_mode, "path": self.technical_control_path, "action": self.last_control_action, "reason": self.control_reason}, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                 "freshness_details_json": json.dumps({"grid": self.grid_power_validity_reason, "soc": self.soc_validity_reason, "mqtt_command_path": self.mqtt_command_path_validity_reason, "second_battery": self.second_battery_validity_reason, "zendure_power": self.actual_zendure_power_validity_reason}, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                "zendure_pack_data_json": json.dumps(list(self.zendure_battery_details.values()), ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                "zendure_mqtt_topic_groups_json": self.zendure_mqtt_topic_groups_json(),
+                "zendure_pack_data_json": json.dumps(temperature_details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                "zendure_mqtt_topic_groups_json": self.zendure_mqtt_topic_groups_json(now_monotonic_ns / 1e9),
                 "zendure_mqtt_topics_json": self.zendure_mqtt_topics_json(),
             }
+            # A5: observation-only provenance captured under this same lock.
+            # The effective config is independently joined at DB enqueue.
+            from primary_limit_capture import capture_primary_limit_context
+            primary_limit_capture = capture_primary_limit_context(self, now_monotonic_ns)
+            if primary_limit_capture is not None:
+                row["_primary_limit_capture"] = primary_limit_capture
             self.graph_history.append(row)
 
     def readiness_snapshot(self, command_state_max_age_s: float = 30.0) -> Dict[str, Any]:
@@ -2120,21 +3686,24 @@ class ControllerState:
         with self.lock:
             now_epoch = time.time()
             now_monotonic = time.monotonic()
+            self._refresh_admitted_soc_status_locked(now_epoch, now_monotonic)
+            self._refresh_admitted_power_status_locked(now_epoch, now_monotonic)
 
             def age_seconds(epoch_value: Optional[float]) -> Optional[int]:
                 if epoch_value is None:
                     return None
                 return max(0, int(now_epoch - epoch_value))
 
-            def primary_storage_age_seconds() -> Optional[int]:
-                if self.last_sma_battery_update_monotonic is not None:
-                    return max(0, int(now_monotonic - self.last_sma_battery_update_monotonic))
-                return age_seconds(self.last_sma_battery_update_epoch)
+            def soc_age_display(source: str) -> Optional[int]:
+                age = self.soc_observation_age(source, now_epoch=now_epoch, now_monotonic=now_monotonic)
+                return int(age) if age is not None else None
 
-            # Refresh the command-state freshness against the same wall clock
-            # used for all other bounded readiness ages. No history or I/O is
-            # touched here.
-            self._refresh_zendure_command_state_locked(now_epoch, max_age_s=command_state_max_age_s)
+            def primary_storage_age_seconds() -> Optional[int]:
+                age = self.primary_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)
+                return int(age) if age is not None else None
+
+            # Qualify against the same monotone observation clock.
+            self._refresh_zendure_command_state_locked(now_epoch, max_age_s=command_state_max_age_s, now_monotonic=now_monotonic)
             return {
                 "uptime_seconds": int(now_epoch - self.startup_epoch),
                 "instance_owner_active": self.instance_owner_active,
@@ -2143,11 +3712,14 @@ class ControllerState:
                 "instance_owner_since_utc": self.instance_owner_since_utc,
                 "instance_owner_lock_path": self.instance_owner_lock_path,
                 "mqtt_connected": self.mqtt_connected,
-                "last_shelly_update_age_seconds": age_seconds(self.last_shelly_update_epoch),
+                "last_shelly_update_age_seconds": int(grid_age) if (grid_age := self.grid_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)) is not None else None,
                 "grid_power_valid": self.grid_power_valid,
                 "grid_power_validity_reason": self.grid_power_validity_reason,
                 "battery_soc": self.battery_soc,
-                "last_soc_update_age_seconds": age_seconds(self.last_soc_update_epoch),
+                "last_soc_update_age_seconds": soc_age_display("selected"),
+                "zendure_soc_source": self._selected_soc_source_locked(),
+                "zendure_ac_source": self._selected_ac_source_locked(),
+                "zendure_ac_live_admission_seen": self._power_live_admission_seen,
                 "soc_valid": self.soc_valid,
                 "soc_validity_reason": self.soc_validity_reason,
                 "zendure_telemetry_source": self.zendure_telemetry_source,
@@ -2183,11 +3755,11 @@ class ControllerState:
                 "actual_zendure_power_validity_reason": self.actual_zendure_power_validity_reason,
                 "zendure_command_state_complete": self.zendure_command_state_complete,
                 "zendure_command_state_reason": self.zendure_command_state_reason,
-                "zendure_command_state_source": self.zendure_command_state_source,
-                "zendure_command_smart_mode": self.zendure_command_smart_mode,
-                "zendure_command_ac_mode": self.zendure_command_ac_mode,
-                "zendure_command_input_limit_w": self.zendure_command_input_limit_w,
-                "zendure_command_output_limit_w": self.zendure_command_output_limit_w,
+                "zendure_command_state_source": self._qualified_command_source_locked(),
+                "zendure_command_smart_mode": self._qualified_command_core_value_locked("smartMode"),
+                "zendure_command_ac_mode": self._qualified_command_core_value_locked("acMode"),
+                "zendure_command_input_limit_w": self._qualified_command_core_value_locked("inputLimit"),
+                "zendure_command_output_limit_w": self._qualified_command_core_value_locked("outputLimit"),
                 "command_desired_sequence_id": self.command_desired_sequence_id,
                 "command_desired_ac_mode": self.command_desired_ac_mode,
                 "command_desired_input_limit_w": self.command_desired_input_limit_w,
@@ -2208,20 +3780,30 @@ class ControllerState:
                 "last_error_time": self.last_error_time,
             }
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, *, include_mqtt_topic_groups: bool = False) -> Dict[str, Any]:
         with self.lock:
             now_epoch = time.time()
             now_monotonic = time.monotonic()
+            api_success_age, api_snapshot_stale = self._local_api_snapshot_diagnostic_locked(now_monotonic)
+            self._refresh_pack_temperatures_locked(now_epoch, now_monotonic=now_monotonic)
+            self._refresh_admitted_soc_status_locked(now_epoch, now_monotonic)
+            self._refresh_admitted_power_status_locked(now_epoch, now_monotonic)
+            if self._command_readback_live_admission_seen:
+                self._refresh_zendure_command_state_locked(now_epoch, self._command_readback_max_age_s, now_monotonic=now_monotonic)
+            selected_soc_age = self.soc_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)
 
             def age_seconds(epoch_value: Optional[float]) -> Optional[int]:
                 if epoch_value is None:
                     return None
                 return max(0, int(now_epoch - epoch_value))
 
+            def soc_age_display(source: str) -> Optional[int]:
+                age = self.soc_observation_age(source, now_epoch=now_epoch, now_monotonic=now_monotonic)
+                return int(age) if age is not None else None
+
             def primary_storage_age_seconds() -> Optional[int]:
-                if self.last_sma_battery_update_monotonic is not None:
-                    return max(0, int(now_monotonic - self.last_sma_battery_update_monotonic))
-                return age_seconds(self.last_sma_battery_update_epoch)
+                age = self.primary_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)
+                return int(age) if age is not None else None
 
             def signed_target_stage(value: Any) -> int:
                 try:
@@ -2306,8 +3888,7 @@ class ControllerState:
                 # snapshots of the same stored sample reuse exactly this ID.
                 "care_soc_percent": self.battery_soc,
                 "care_soc_fresh": bool(self.soc_fresh and self.soc_valid and
-                                         self.last_soc_update_epoch is not None and
-                                         0 <= now_epoch - self.last_soc_update_epoch <= 90),
+                                         selected_soc_age is not None and selected_soc_age <= 90),
                 "care_soc_sample_id": (f"soc:{self.last_soc_update_epoch:.6f}"
                                        if self.last_soc_update_epoch is not None else ""),
                 "care_physical_charge_confirmed": bool(
@@ -2316,10 +3897,10 @@ class ControllerState:
                     and self.zendure_power_observation_signed_w is not None
                     and self.zendure_power_observation_signed_w >= 20
                     and self.zendure_power_observation_updated_epoch is not None
-                    and 0 <= now_epoch - self.zendure_power_observation_updated_epoch <= 30
+                    and (effect_age := self.power_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)) is not None and effect_age <= 30
                     and self.zendure_battery_charge_power_w >= 20
                     and self.actual_zendure_output_pack_update_epoch is not None
-                    and 0 <= now_epoch - self.actual_zendure_output_pack_update_epoch <= 30
+                    and self._power_field_current_locked("actual_zendure_output_pack_power", self.actual_zendure_output_pack_update_epoch, 30, now_epoch, now_monotonic)
                 ),
                 "care_pv_shadow_candidate_w": self.care_pv_shadow_candidate_w,
                 "care_pv_shadow_extra_w": self.care_pv_shadow_extra_w,
@@ -2374,6 +3955,8 @@ class ControllerState:
                 "zendure_mqtt_partial_stale": self.zendure_mqtt_partial_stale,
                 "zendure_mqtt_after_broker_restart_no_live_updates": self.zendure_mqtt_after_broker_restart_no_live_updates,
                 "zendure_mqtt_critical_data_age_s": self.zendure_mqtt_critical_data_age_s,
+                "zendure_mqtt_recovery": self.zendure_mqtt_recovery_snapshot(now_monotonic),
+                "manufacturer_soc_status": self.manufacturer_soc_status_snapshot(now_monotonic),
                 "zendure_mqtt_missing_critical_groups": self.zendure_mqtt_missing_critical_groups,
                 "zendure_mqtt_stale_critical_groups": self.zendure_mqtt_stale_critical_groups,
                 "last_mqtt_command": self.last_mqtt_command,
@@ -2431,25 +4014,34 @@ class ControllerState:
                 "command_neutralization_since_time": self.command_neutralization_since_time,
                 "command_neutralization_reason": self.command_neutralization_reason,
                 "command_mismatch_resolution": self.command_mismatch_resolution,
-                "zendure_command_smart_mode": self.zendure_command_smart_mode,
-                "zendure_command_ac_mode": self.zendure_command_ac_mode,
-                "zendure_command_input_limit_w": self.zendure_command_input_limit_w,
-                "zendure_command_output_limit_w": self.zendure_command_output_limit_w,
+                "zendure_command_smart_mode": self._qualified_command_core_value_locked("smartMode"),
+                "zendure_command_ac_mode": self._qualified_command_core_value_locked("acMode"),
+                "zendure_command_input_limit_w": self._qualified_command_core_value_locked("inputLimit"),
+                "zendure_command_output_limit_w": self._qualified_command_core_value_locked("outputLimit"),
                 "zendure_device_inverse_max_power_w": self.zendure_device_inverse_max_power_w,
                 "zendure_device_inverse_max_power_source": self.zendure_device_inverse_max_power_source,
-                "zendure_device_inverse_max_power_age_s": age_seconds(self.zendure_device_inverse_max_power_updated_epoch),
+                "zendure_device_inverse_max_power_age_s": (
+                    int(age) if (age := self._selected_command_observation_age_locked(
+                        "inverseMaxPower", now_epoch, now_monotonic)) is not None else None),
                 "zendure_device_charge_max_limit_w": self.zendure_device_charge_max_limit_w,
                 "zendure_grid_off_mode": self.zendure_grid_off_mode,
                 "zendure_flash_protection_active": self.zendure_flash_protection_active,
                 "zendure_flash_protection_reason": self.zendure_flash_protection_reason,
                 "zendure_command_state_complete": self.zendure_command_state_complete,
                 "zendure_command_state_reason": self.zendure_command_state_reason,
-                "zendure_command_state_source": self.zendure_command_state_source,
+                "zendure_command_state_source": self._qualified_command_source_locked(),
+                "zendure_command_selected_core_qualification": dict(self._command_core_qualification),
+                "zendure_command_selected_observations": self._selected_command_observations_locked(
+                    now_epoch, now_monotonic, self._command_readback_max_age_s),
+                "zendure_command_readback_evidence": self._command_readback_evidence.snapshot(
+                    now_monotonic, self._command_readback_max_age_s),
+                "zendure_ac_property_observations": self.zendure_ac_property_observations(now_monotonic),
+                "zendure_aux_power_property_observations": self.zendure_aux_power_property_observations(now_monotonic),
                 "zendure_power_observation_direction": self.zendure_power_observation_direction,
                 "zendure_power_observation_confidence": self.zendure_power_observation_confidence,
                 "zendure_power_observation_signed_w": self.zendure_power_observation_signed_w,
                 "zendure_power_observation_magnitude_w": self.zendure_power_observation_magnitude_w,
-                "zendure_power_observation_age_s": age_seconds(self.zendure_power_observation_updated_epoch),
+                "zendure_power_observation_age_s": int(age) if (age := self.power_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)) is not None else None,
                 "zendure_power_observation_reason": self.zendure_power_observation_reason,
                 "command_not_effective_active": self.command_not_effective_active,
                 "command_not_effective_since_time": self.command_not_effective_since_time,
@@ -2502,15 +4094,18 @@ class ControllerState:
                 "last_cycle_timing_stats_json": self.last_cycle_timing_stats_json,
                 "loop_counter": self.loop_counter,
                 "last_shelly_update_time": self.last_shelly_update_time,
-                "last_shelly_update_age_seconds": age_seconds(self.last_shelly_update_epoch),
+                "last_shelly_update_age_seconds": int(grid_age) if (grid_age := self.grid_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)) is not None else None,
                 "last_soc_update_time": self.last_soc_update_time,
-                "last_soc_update_age_seconds": age_seconds(self.last_soc_update_epoch),
+                "last_soc_update_age_seconds": soc_age_display("selected"),
+                "zendure_soc_source": self._selected_soc_source_locked(),
+                "zendure_ac_source": self._selected_ac_source_locked(),
+                "zendure_ac_live_admission_seen": self._power_live_admission_seen,
                 "last_mqtt_soc_update_time": self.last_mqtt_soc_update_time,
-                "last_mqtt_soc_update_age_seconds": age_seconds(self.last_mqtt_soc_update_epoch),
+                "last_mqtt_soc_update_age_seconds": soc_age_display("MQTT"),
                 "last_mqtt_zendure_sensor_update_time": self.last_mqtt_zendure_sensor_update_time,
                 "last_mqtt_zendure_sensor_update_age_seconds": age_seconds(self.last_mqtt_zendure_sensor_update_epoch),
                 "last_local_api_update_time": self.last_local_api_update_time,
-                "last_local_api_update_age_seconds": age_seconds(self.last_local_api_update_epoch),
+                "last_local_api_update_age_seconds": soc_age_display("Lokale API"),
                 "last_local_api_error": self.last_local_api_error,
                 "last_local_api_error_time": self.last_local_api_error_time,
                 "zendure_local_api_worker_state": self.zendure_local_api_worker_state,
@@ -2531,12 +4126,10 @@ class ControllerState:
                     datetime.fromtimestamp(self.zendure_local_api_last_success_epoch).strftime("%Y-%m-%d %H:%M:%S")
                     if self.zendure_local_api_last_success_epoch is not None else "-"
                 ),
-                "zendure_local_api_last_success_age_s": (
-                    round(max(0.0, time.monotonic() - self.zendure_local_api_last_success_monotonic), 3)
-                    if self.zendure_local_api_last_success_monotonic is not None else None
-                ),
+                "zendure_local_api_last_success_age_s": api_success_age,
                 "zendure_local_api_snapshot_valid": self.zendure_local_api_snapshot_valid,
-                "zendure_local_api_snapshot_stale": self.zendure_local_api_snapshot_stale,
+                "zendure_local_api_identity_status": self.zendure_local_api_identity_status,
+                "zendure_local_api_snapshot_stale": api_snapshot_stale,
                 "zendure_local_api_snapshot_stale_after_s": self.zendure_local_api_snapshot_stale_after_s,
                 "zendure_local_api_request_duration_ms": self.zendure_local_api_last_request_duration_ms,
                 "zendure_local_api_snapshot_apply_ms": self.zendure_local_api_snapshot_apply_ms,
@@ -2573,7 +4166,7 @@ class ControllerState:
                 "primary_storage_usable_soc_percent": self.primary_storage_usable_soc_percent,
                 "primary_storage_usable_soc_valid": self.primary_storage_usable_soc_valid,
                 "last_zendure_power_update_time": self.last_zendure_power_update_time,
-                "last_zendure_power_update_age_seconds": age_seconds(self.last_zendure_power_update_epoch),
+                "last_zendure_power_update_age_seconds": int(age) if (age := self.selected_ac_power_age(now_epoch=now_epoch, now_monotonic=now_monotonic)) is not None else None,
                 "battery_soc": self.battery_soc,
                 "soc_available": self.soc_available,
                 "soc_fresh": self.soc_fresh,
@@ -2594,6 +4187,7 @@ class ControllerState:
                 "night_discharge_stop_reason": self.night_discharge_stop_reason,
                 "mqtt_battery_soc": self.mqtt_battery_soc,
                 "local_api_soc": self.local_api_soc,
+                "zendure_soc_property_observations": self.zendure_soc_property_observations(now_monotonic),
                 "local_api_electric_level": self.local_api_electric_level,
                 "local_api_pack_soc_level": self.local_api_pack_soc_level,
                 "zendure_telemetry_source": self.zendure_telemetry_source,
@@ -2605,6 +4199,11 @@ class ControllerState:
                 "lowest_battery_temperature_time": self.lowest_battery_temperature_time,
                 "zendure_pack_temperatures": list(self.zendure_pack_temperatures),
                 "zendure_battery_details": list(self.zendure_battery_details.values()),
+                "zendure_pack_property_observations": self.zendure_pack_property_observations(now_monotonic),
+                "zendure_http_pack_inventory_current": self._http_pack_inventory_current_locked(now_monotonic),
+                "zendure_http_pack_inventory_complete": self._http_pack_inventory_complete and self._http_pack_inventory_current_locked(now_monotonic),
+                "zendure_pack_inventory_rejected_count": self.zendure_pack_inventory_rejected_count,
+                "zendure_mqtt_topic_inventory_evictions": self.zendure_mqtt_topic_inventory_evictions,
                 "sma_battery_power": self.sma_battery_power,
                 "sma_battery_display_power": self.sma_battery_display_power,
                 "sma_battery_soc": self.sma_battery_soc,
@@ -2711,6 +4310,8 @@ class ControllerState:
                 "harvest_capacity_mode": self.harvest_capacity_mode,
                 "primary_remaining_capacity_kwh": None if self.primary_remaining_capacity_kwh is None else round(float(self.primary_remaining_capacity_kwh), 3),
                 "zendure_remaining_capacity_kwh": None if self.zendure_remaining_capacity_kwh is None else round(float(self.zendure_remaining_capacity_kwh), 3),
+                **({"zendure_mqtt_topic_groups_json": self.zendure_mqtt_topic_groups_json(now_monotonic)}
+                   if include_mqtt_topic_groups else {}),
                 "graph_history": list(self.graph_history),
                 "event_history": list(self.event_history),
                 "mqtt_topic_diagnostics": list(self.mqtt_topic_diagnostics),

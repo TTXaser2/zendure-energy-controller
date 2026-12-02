@@ -9,13 +9,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-# The CI/container used for ZIP assembly does not need a real MQTT broker client.
-# Provide a tiny import stub before importing controller_logic.
-sys.modules.setdefault("paho", types.ModuleType("paho"))
-sys.modules.setdefault("paho.mqtt", types.ModuleType("paho.mqtt"))
-fake_mqtt_client = types.ModuleType("paho.mqtt.client")
-fake_mqtt_client.Client = object
-sys.modules.setdefault("paho.mqtt.client", fake_mqtt_client)
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from controller_logic import ZendureController
 from csv_logger import CsvRotatingLogger

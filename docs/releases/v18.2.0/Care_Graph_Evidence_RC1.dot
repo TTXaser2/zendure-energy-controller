@@ -1,0 +1,17 @@
+digraph CareEvidence {
+  graph [fontname="DejaVu Sans", bgcolor="white", rankdir=LR, labelloc=t, label="ZEC V18.2.0 RC1 | Historische Battery-Care-Evidenz (Entwurf)"];
+  node [shape=box, style="rounded,filled", fillcolor="#eaf4f4", color="#316a75", fontname="DejaVu Sans"];
+  edge [fontname="DejaVu Sans", fontsize=10, color="#5c7580"];
+  Journal [label="Betriebsjournal SQLite\ncompleted-cycle Stage-Anker"];
+  GraphDB [label="Graph Core V3 SQLite\nConfig / Runs / Commands / Coverage"];
+  Correlator [label="Read-only Cross-DB\nZyklus + Run + historische Policy"];
+  Guard [label="GAP / Retention / SoC-Validität\nkein zeitliches Auto-Merge"];
+  Episode [label="Episodenfragmente\nPV / GRID / EMERGENCY / HOLD"];
+  API [label="GET /api/graph/v1/\nbattery-care-episodes"];
+  UI [label="5. Untersuchung / Inspector\nEvidenzstufen separat"];
+  Follow [label="Command-Follow on demand\nPublish / Readback / Istleistung"];
+  NoCause [shape=note, fillcolor="#fff4dd", label="Keine Care-Kausalität;\nkein physischer Erfolgs-PASS"];
+  Journal -> Correlator; GraphDB -> Correlator; Correlator -> Guard -> Episode -> API -> UI;
+  GraphDB -> Follow; UI -> Follow [label="Einzelauswahl"];
+  UI -> NoCause [style=dashed, color="#b58229"];
+}

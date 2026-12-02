@@ -1,8 +1,11 @@
 {
-  "release_version": "18.0.1",
-  "release_label": "V18.0.1",
-  "build_id": "v18.0.1-20261102",
-  "document_status": "DEVELOPMENT_DRAFT_RELEASE_HOLD",
-  "docx_sha256": "5db1807191dd8ad7f27b1b8dffbbf633d26f2c8f76f2dff3469399901daa5824",
-  "pdf_sha256": "33ce087f7cf245442a31440fd9a5f2e7f743c81031b03024c1dc88eeddd320e7"
+  "release_version": "18.3.0",
+  "release_label": "V18.3.0",
+  "build_id": "v18.3.0-20261201",
+  "document_status": "FINAL_CONTENT_VISUAL_REVIEW_PASS_RELEASE_APPROVAL_EXTERNAL",
+  "docx_sha256": "2e4e16e31412e3ad9570d939c222c41684b0c19d0bf7a8e49746f660aa6fd64d",
+  "pdf_sha256": "c86f24c58ff56b4fe81bd6532af9ba2fd8be8019bfb4f5ebde67f77f4c87377f",
+  "source_candidate": "V18.3.0 CP282 product scope unchanged; deployment correction, release status bound externally",
+  "field_acceptance": "NOT_EVALUABLE_BEFORE_INSTALLATION",
+  "release_hold": false
 }

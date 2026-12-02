@@ -1,0 +1,9 @@
+{
+  "version": "18.3.0",
+  "label": "V18.3.0",
+  "build_id": "v18.3.0-20261201",
+  "update_source_version": "18.2.0",
+  "update_source_build_id": "v18.2.0-20261112",
+  "stage": "FINAL",
+  "hold_key": "ZEC_V18_3_0_RELEASE_HOLD"
+}

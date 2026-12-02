@@ -5,12 +5,9 @@ import version
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_v15_0_2_release_identity_and_exact_source():
-    assert version.APP_VERSION == "17.1.3"
-    assert version.APP_VERSION_LABEL == "V17.1.3"
-    assert version.APP_BUILD_ID == "v17.1.3-20261022"
+def test_current_installer_report_and_package_contract():
     script = (ROOT / "tools/install_zendure_controller.sh").read_text(encoding="utf-8")
-    for token in ('EXPECTED_VERSION_ARG="v17_1_3"','EXPECTED_SOURCE_VERSION="17.1.2"','EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"','EXPECTED_TARGET_VERSION="17.1.3"','EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"','SOURCE_MANIFEST="V17_1_3_SOURCE_MANIFEST.sha256"','INSTALL_REPORT="$DOWNLOAD_DIR/zec_${VERSION}_install_report_${STAMP}.json"','INSTALL_REPORT_COMPAT="/tmp/zec_${VERSION}_install_report.json"'):
+    for token in ('INSTALL_REPORT="$DOWNLOAD_DIR/zec_${VERSION}_install_report_${STAMP}.json"','INSTALL_REPORT_COMPAT="/tmp/zec_${VERSION}_install_report.json"'):
         assert token in script
 
 def test_v15_installer_preserves_config_runtime_and_graph_core_v3():

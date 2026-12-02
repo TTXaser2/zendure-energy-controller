@@ -43,14 +43,7 @@ class V1302ConfigArtifactHotfixTests(unittest.TestCase):
         self.coordinator = ConfigArtifactCoordinator(self.manager, self.service, self.store)
         self.session = "v1302-session"
 
-    def test_release_and_registry_contract_are_v13_0_2(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
-        self.assertEqual("v17.1.3-20261022", version.APP_BUILD_ID)
+    def test_current_registry_version_and_legacy_hash_separation(self):
         self.assertEqual("1.26-v13.0", SCHEMA_VERSION)
         self.assertNotEqual(OLD_REGISTRY_HASH, registry_contract_sha256())
 
@@ -300,18 +293,6 @@ class V1302BackfillAndUiContractTests(unittest.TestCase):
         self.assertIsNone(re.search(r"(?<!ver)\bteilbares Regelprofil\b", xml, re.I))
         self.assertIn("verteilbares Regelprofil", xml)
 
-    def test_installer_is_strict_v13_0_1_to_v13_0_2(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_installer
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_installer(self, Path(__file__).resolve().parents[1])
-            return
-        script=(ROOT/"tools"/"install_zendure_controller.sh").read_text(encoding="utf-8")
-        for marker in (
-            'EXPECTED_VERSION_ARG="v17_1_3"', 'EXPECTED_SOURCE_VERSION="17.1.2"',
-            'EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"', 'EXPECTED_TARGET_VERSION="17.1.3"',
-            'EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"', 'SOURCE_MANIFEST="V17_1_3_SOURCE_MANIFEST.sha256"',
-        ):
-            self.assertIn(marker,script)
 
 if __name__ == '__main__':
     unittest.main()

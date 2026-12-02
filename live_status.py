@@ -11,6 +11,8 @@ import time
 import math
 from typing import Any, Dict, Mapping, Optional
 
+from cross_charge import primary_mqtt_context
+
 
 def _number(value: Any) -> Optional[float]:
     try:
@@ -28,20 +30,57 @@ def _age(now: float, epoch: Any) -> Optional[float]:
     return round(max(0.0, now - value), 1)
 
 
+def zendure_source_summary(soc_source: Any, soc_current: bool,
+                           ac_source: Any, ac_current: bool) -> str:
+    """Describe selected telemetry, not broker connectivity or command effect."""
+    labels = {"MQTT": {"MQTT"}, "Lokale API": {"API"},
+              "MQTT + Lokale API": {"MQTT", "API"}}
+    soc = labels.get(soc_source, set())
+    ac = labels.get(ac_source, set())
+    sources = (soc if soc_current else set()) | (ac if ac_current else set())
+    if not sources:
+        return "Telemetrie nicht aktuell" if soc or ac else "Quelle unbekannt"
+    label = "API + MQTT" if len(sources) == 2 else ("lokale API" if "API" in sources else "MQTT")
+    complete = bool(soc and ac and soc_current and ac_current)
+    return f"{label} · {'aktuell' if complete else 'teilweise aktuell'}"
+
+
 def build_live_status(cfg: Mapping[str, Any], state: Any, *, sma_energy_meter_client: Any = None, shelly_sampler: Any = None) -> Dict[str, Any]:
     now = time.time()
     # Snapshot scalar telemetry with a SHORT state lock, no expensive DB or IO.
     with state.lock:
+        # A request can hold a config snapshot older than the producer's current
+        # binding. Never let a GET invalidate (or roll back) shared observations.
+        # Producer/control context synchronization owns actual invalidation.
+        primary_context_matches = (
+            state.primary_storage_source_type != "mqtt"
+            or (state._primary_mqtt_context is not None
+                and state._primary_mqtt_context == primary_mqtt_context(cfg))
+        )
         grid_controller = _number(state.raw_grid_power)
         grid_controller_epoch = state.grid_power_sample_epoch
         primary_raw = _number(state.sma_battery_power)
         primary_source_profile = str(getattr(state, "primary_storage_source_profile", "") or "")
         primary_soc = state.sma_battery_soc
-        primary_epoch = state.last_sma_battery_update_epoch
+        primary_now_monotonic = time.monotonic()
+        primary_age = state.primary_observation_age(now_epoch=now, now_monotonic=primary_now_monotonic)
+        primary_soc_age = state.primary_property_age("soc", now_epoch=now, now_monotonic=primary_now_monotonic)
         zendure_power = _number(state.actual_zendure_system_signed_power)
         zendure_epoch = state.last_zendure_power_update_epoch
         zendure_soc = state.battery_soc
         soc_epoch = state.last_soc_update_epoch
+        # The source, original receipt and value must be sampled under the
+        # same lock. Never let a wall-clock correction or a one-sided AC
+        # update make the live channel contradict the admitted observations.
+        zendure_now_monotonic = time.monotonic()
+        ac_source = state._selected_ac_source_locked()
+        soc_source = state._selected_soc_source_locked()
+        ac_live = state._power_live_admission_seen
+        soc_live = bool(state._selected_soc_owner or state._soc_received_monotonic is not None)
+        zendure_age = (state.selected_ac_power_age(now_epoch=now, now_monotonic=zendure_now_monotonic)
+                       if ac_live else _age(now, zendure_epoch))
+        soc_age = (state.soc_observation_age(now_epoch=now, now_monotonic=zendure_now_monotonic)
+                   if soc_live else _age(now, soc_epoch))
         mode = str(state.current_mode or "")
         primary_enabled = bool(cfg.get("SECOND_BATTERY_INTEGRATION_ENABLED", False))
     meter_source = str(cfg.get("GRID_METER_SOURCE", "shelly_http") or "shelly_http")
@@ -73,19 +112,27 @@ def build_live_status(cfg: Mapping[str, Any], state: Any, *, sma_energy_meter_cl
         primary_power = _number(-float(sign) * primary_raw) if primary_raw is not None else None
     except (ValueError, TypeError):
         primary_power = None
-    primary_age = _age(now, primary_epoch)
     primary_timeout = float(cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30)
     active_primary_profile = str(cfg.get("SECOND_BATTERY_SOURCE_PROFILE") or "evcc_standard")
     # Do not misattribute an older collector's sample to a newly selected
     # primary profile during live source migration.
-    primary_source_matches = (not primary_source_profile or primary_source_profile == active_primary_profile)
-    primary_fresh = bool(primary_enabled and primary_power is not None and primary_source_matches
-                         and primary_age is not None and primary_age <= primary_timeout)
-    zendure_age = _age(now, zendure_epoch)
-    soc_age = _age(now, soc_epoch)
-    zendure_power_fresh = bool(zendure_power is not None and zendure_age is not None
+    primary_source_matches = (primary_context_matches and
+                              (not primary_source_profile or primary_source_profile == active_primary_profile))
+    primary_sample_current = bool(primary_enabled and primary_source_matches
+                                 and primary_age is not None and primary_age <= primary_timeout)
+    primary_fresh = bool(primary_sample_current and primary_power is not None)
+    primary_soc_numeric = _number(primary_soc)
+    primary_soc_fresh = bool(primary_enabled and primary_source_matches and primary_soc_age is not None
+                             and primary_soc_age <= primary_timeout and primary_soc_numeric is not None
+                             and 0 <= primary_soc_numeric <= 100)
+    zendure_power_valid = bool(zendure_power is not None and
+        (not ac_live or (ac_source != "UNKNOWN" and zendure_age is not None)))
+    zendure_power_fresh = bool(zendure_power_valid and zendure_age is not None
         and zendure_age <= float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 15) or 15))
-    zendure_soc_fresh = bool(_number(zendure_soc) is not None and soc_age is not None
+    zendure_soc_numeric = _number(zendure_soc)
+    zendure_soc_valid = bool(zendure_soc_numeric is not None and 0 <= zendure_soc_numeric <= 100
+        and (not soc_live or (soc_source != "UNKNOWN" and soc_age is not None)))
+    zendure_soc_fresh = bool(zendure_soc_valid and soc_age is not None
         and soc_age <= float(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90) or 90))
     return {
         "server_epoch_ms": int(now * 1000), "controller_mode_observed": mode,
@@ -104,11 +151,13 @@ def build_live_status(cfg: Mapping[str, Any], state: Any, *, sma_energy_meter_cl
         "primary": {
             "present": primary_enabled,
             "power_w": primary_power if primary_fresh else None,
-            "last_value_w": primary_power if primary_enabled else None,
-            "soc_percent": _number(primary_soc) if primary_fresh else None,
-            "age_s": primary_age if primary_enabled else None,
+            "last_value_w": primary_power if primary_enabled and primary_source_matches else None,
+            "soc_percent": primary_soc_numeric if primary_soc_fresh else None,
+            "soc_fresh": primary_soc_fresh,
+            "soc_age_s": round(primary_soc_age, 1) if primary_enabled and primary_source_matches and primary_soc_age is not None else None,
+            "age_s": round(primary_age, 1) if primary_enabled and primary_source_matches and primary_age is not None else None,
             "fresh": primary_fresh,
-            "valid": bool(primary_fresh and _number(primary_soc) is not None),
+            "valid": primary_soc_fresh,
             "source_matches_config": primary_source_matches,
             "measurement_path": str(cfg.get("SECOND_BATTERY_SOURCE_PROFILE") or "evcc_standard"),
             "max_charge_w": cfg.get("SECOND_BATTERY_MAX_CHARGE_POWER_W"),
@@ -117,12 +166,16 @@ def build_live_status(cfg: Mapping[str, Any], state: Any, *, sma_energy_meter_cl
         "zendure": {
             "power_w": zendure_power if zendure_power_fresh else None,
             "last_value_w": zendure_power,
-            "age_s": zendure_age,
+            "age_s": round(zendure_age, 1) if zendure_age is not None else None,
             "fresh": zendure_power_fresh,
-            "valid": zendure_power is not None,
-            "soc_percent": _number(zendure_soc) if zendure_soc_fresh else None,
+            "valid": zendure_power_valid,
+            "ac_source": ac_source,
+            "soc_percent": zendure_soc_numeric if zendure_soc_fresh else None,
             "soc_fresh": zendure_soc_fresh,
-            "soc_age_s": soc_age,
+            "soc_valid": zendure_soc_valid,
+            "soc_age_s": round(soc_age, 1) if soc_age is not None else None,
+            "soc_source": soc_source,
+            "source_text": zendure_source_summary(soc_source, zendure_soc_fresh, ac_source, zendure_power_fresh),
             "max_charge_w": cfg.get("MAX_CHARGE_POWER_W"),
             "max_discharge_w": cfg.get("MAX_DISCHARGE_POWER_W"),
         },

@@ -1,0 +1,17 @@
+{
+  "approval": "NOT_RELEASE_APPROVED",
+  "authoritative_released_datasheet_unchanged": true,
+  "build_id": "v18.2.0-20261111-rc1",
+  "document_status": "RC1_DRAFT_NOT_RELEASE_APPROVED",
+  "docx_bytes": 41886,
+  "docx_sha256": "ee162be4818e5a4638c931a425b91f25dbccdb2ce0f61f042a70d6fa3cd087b6",
+  "pdf_bytes": 90847,
+  "pdf_sha256": "5a97561c188393be39da69fe32842a7a516742d3f0d0d5e0bfedf258312ada65",
+  "release_gate": "RELEASE_HOLD",
+  "release_label": "V18.2.0",
+  "release_version": "18.2.0",
+  "render": "DOCX_skill_render_docx.py --emit_pdf, headless LO, inspected montage 2026-11-12",
+  "schema": "ZEC_RC1_DATASHEET_DRAFT_V1",
+  "source_basis": "CP32 extern verifiziert; neue CP33 Dokumentationsarbeiten",
+  "visual_review": "VISUAL_LAYOUT_REVIEW_PASS_3_PAGES_RC1_DRAFT_ONLY"
+}

@@ -130,13 +130,8 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_release_identity_and_installer_v3_preservation_contract_are_v14_1():
-    assert version.APP_VERSION == "17.1.3"
-    assert version.APP_VERSION_LABEL == "V17.1.3"
-    assert version.APP_BUILD_ID == "v17.1.3-20261022"
+def test_current_installer_v3_preservation_and_no_test_dependency():
     script = (ROOT / "tools" / "install_zendure_controller.sh").read_text(encoding="utf-8")
-    for token in ('EXPECTED_VERSION_ARG="v17_1_3"','EXPECTED_SOURCE_VERSION="17.1.2"','EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"','EXPECTED_TARGET_VERSION="17.1.3"','EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"','SOURCE_MANIFEST="V17_1_3_SOURCE_MANIFEST.sha256"'):
-        assert token in script
     assert "tools/v14_cutover.py rebuild" not in script
     assert "tools/v14_cutover.py verify" in script
     assert "graph_core_v3_preserved" in script
@@ -259,7 +254,7 @@ def test_installer_rollback_restores_full_release_backup_and_collects_diagnostic
     script = (ROOT / "tools" / "install_zendure_controller.sh").read_text(encoding="utf-8")
     error = script[script.index("on_error()"):script.index("trap 'on_error")]
     assert error.index('start_support_capture "pre_rollback"') < error.index('rollback_update') < error.index('finalize_support_capture')
-    assert 'sudo tar -xzf "$BACKUP" -C /opt' in script
+    assert 'zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1' in script
     assert 'BACKUP_SHA256="$(sha256sum "$BACKUP"' in script
     assert "graph_core_v3_preserved" in script
     assert "control_readiness_impact" in script

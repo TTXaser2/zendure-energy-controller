@@ -22,3 +22,5 @@
 
 
 **Update 22.10.2026:** 22/22 DOT-Source- und Visualreviews durchgeführt; Beleg `SOURCE_REVIEW_V17_1_3.md`; diese Checkliste beschreibt historisch die damaligen Reviewpflichten, nicht erneut offene UML-Einzelreviews. Die vollständige Release-QA und Fresh-extract-Abnahme bleiben unverändert zwingend.
+
+**V18.3.0-Nachtrag CP201:** 26/26 Source-/Bildreviews abgeschlossen (Assistent; kein unabhängiges menschliches Audit), vollständiger `DOC_UML_RELEASE_GATE=PASS` am CP201. Obige historische Statusangaben sind nicht aktuelle PENDINGS. Finale Fresh-Extract-, Source-, Dokumentations-, Installer- und Release-QA bleiben offen.

@@ -78,8 +78,12 @@ def test_calendar_navigation_steps_local_windows_without_duplicate_label():
 
 def test_toolbar_reserves_status_width_to_prevent_loading_layout_shift():
     css = _read("static/graph_v14_1.css")
-    assert ".gf-toolbar-status{width:278px;min-width:278px;max-width:278px" in css
-    assert "text-overflow:ellipsis" in css
+    assert ".gf-toolbar-status{display:flex;flex-wrap:wrap;min-width:0;width:auto;max-width:100%;overflow:visible;white-space:normal" in css
+    assert ".gf-toolbar-status .gf-badge,.gf-toolbar-status .gf-busy-badge{min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere" in css
+    assert ".gf-toolbar-status .gf-busy-badge[hidden]" in css
+    page = _read("graph_ui/page.py")
+    assert 'id="gfRuntimeBadge" class="gf-badge neutral" role="status"' in page
+    assert 'id="gfLoadBadge" class="gf-badge neutral" role="status"' in page
 
 
 def test_target_pipeline_uses_distinct_colors_dash_patterns_and_final_emphasis():

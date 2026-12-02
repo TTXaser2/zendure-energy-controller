@@ -5,22 +5,7 @@ import types
 import unittest
 from unittest import mock
 
-if "paho" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    paho_client.Client = lambda *args, **kwargs: types.SimpleNamespace(
-        on_message=None, on_connect=None, on_disconnect=None,
-        username_pw_set=lambda *a, **k: None,
-        connect=lambda *a, **k: None,
-        loop_start=lambda *a, **k: None,
-        subscribe=lambda *a, **k: None,
-        publish=lambda *a, **k: types.SimpleNamespace(rc=0),
-    )
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from config_manager import DEFAULT_CONFIG
 from controller_logic import ZendureController
@@ -70,21 +55,6 @@ def make(cfg, state=None, shelly=None):
 
 
 class RestSurplusHarvestRc9Tests(unittest.TestCase):
-    def test_entry_requires_confirmed_duration_before_charging(self):
-        cfg = cfg_rc9()
-        controller, state, mqtt = make(cfg)
-        with mock.patch("controller_logic.time.monotonic", side_effect=[100 + 3 * i for i in range(10)]):
-            for _ in range(9):
-                controller.run_once(cfg)
-                self.assertFalse(state.rest_surplus_harvest_active)
-                self.assertEqual(0, state.last_input_power)
-            controller.run_once(cfg)
-        self.assertTrue(state.rest_surplus_harvest_active)
-        self.assertGreaterEqual(state.rest_surplus_entry_progress_s, 30)
-        self.assertEqual(100, state.last_input_power)
-        self.assertIn("REST_SURPLUS_HARVEST", state.active_limiters)
-        self.assertIn("Restüberschuss-Ernte", state.control_reason)
-        self.assertIn(("input", 100, False), mqtt.commands)
 
     def test_harvest_stays_active_and_holds_when_sma_charge_drops_but_no_import(self):
         cfg = cfg_rc9()

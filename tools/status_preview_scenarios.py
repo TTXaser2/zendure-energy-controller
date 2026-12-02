@@ -369,6 +369,11 @@ def build_preview_soc_payload(scenario: Any, *, date: Any = None, now_epoch: flo
             "minute": minute,
             "time": f"{hour:02d}:{minute_part:02d}",
             "zendure_soc": max(0.0, min(100.0, zendure_1)),
+            # This is explicitly synthetic UI preview evidence, never runtime telemetry.
+            "zendure_soc_valid": True,
+            "zendure_soc_data_status": "gültig",
+            "zendure_unit_1_soc_valid": True,
+            "zendure_unit_2_soc_valid": True if definition["zendure_unit_count"] > 1 else None,
             "zendure_unit_1_soc": max(0.0, min(100.0, zendure_1)),
             "zendure_unit_2_soc": max(0.0, min(100.0, unit_2)) if definition["zendure_unit_count"] > 1 else None,
             "primary_soc": max(0.0, min(100.0, primary)) if definition["primary_storage_present"] else None,

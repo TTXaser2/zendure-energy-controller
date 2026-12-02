@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from typing import Any, Dict, Iterable
 
 from version import APP_VERSION_LABEL
@@ -52,7 +53,9 @@ def _info_button(title: str, text: str, *, extra_attrs: str = "") -> str:
 def _ring(key: str, label: str, soc: Any, subtitle: str = "SOC aktuell") -> str:
     try:
         n = float(soc)
-        value = max(0.0, min(100.0, n))
+        if not math.isfinite(n) or not 0 <= n <= 100:
+            raise ValueError("invalid SoC")
+        value = n
         shown = f"{round(n):.0f} %"
         valid = True
     except Exception:
@@ -79,7 +82,7 @@ def _storage_quick_metrics(key: str, payload: Dict[str, Any]) -> str:
         fill = max(0.0, min(100.0, float(payload.get("power_meter_percent") or 0.0)))
     except Exception:
         fill = 0.0
-    meter_label = "Ladeleistung" if direction == "charge" else "Entladeleistung"
+    meter_label = "Ladeleistung" if direction == "charge" else "Entladeleistung" if direction == "discharge" else "Leistung"
     return f"""
       <div class="zec-storage-quickmetrics">
         <div class="zec-power-meter is-{_e(direction)}" data-zec-row="{_e(key)}.power_meter"{' ' if meter_visible else ' hidden'} style="--power-fill:{fill:.2f}%">
@@ -91,13 +94,16 @@ def _storage_quick_metrics(key: str, payload: Dict[str, Any]) -> str:
 
 
 def _storage_remaining_row(key: str, payload: Dict[str, Any]) -> str:
-    remaining_visible = bool(payload.get("remaining_visible"))
-    return (
-        f'<div class="zec-detail-row zec-remaining-row" data-zec-row="{_e(key)}.remaining"'
-        f"{' ' if remaining_visible else ' hidden'}>"
-        f'<span data-zec="{_e(key)}.remaining_label">{_e(payload.get("remaining_label"))}</span>'
-        f'<strong data-zec="{_e(key)}.remaining_text">{_e(payload.get("remaining_text"))}</strong></div>'
-    )
+    """Render both independently known headrooms without hiding either line."""
+    pair = payload.get("remaining_pair") or {}
+    rows = []
+    for direction, label in (("charge", "Noch ladbar"), ("discharge", "Noch entladbar")):
+        value = (pair.get(direction) or {}).get("text") or "—"
+        rows.append(
+            f'<div class="zec-detail-row zec-remaining-row" data-zec-row="{_e(key)}.remaining.{direction}">'
+            f'<span>{label}</span><strong data-zec="{_e(key)}.remaining_{direction}">{_e(value)}</strong></div>'
+        )
+    return '<div class="zec-remaining-pair" role="group" aria-label="Restkapazitäten">' + "".join(rows) + '</div>'
 
 
 def _care_compact(zendure: Dict[str, Any]) -> str:
@@ -111,6 +117,8 @@ def _care_compact(zendure: Dict[str, Any]) -> str:
         f'role="group" aria-label="Battery-Care-Status"{ "" if visible else " hidden" }>'
         f'<strong data-zec="zendure.care.title"><span aria-hidden="true">{("⚠ " if tone in ("warn", "bad") else "🛡 ")}</span>{"Battery Care · " if care.get("title") == "Schutz aktiv" else ""}{_e(care.get("title"))}</strong>'
         f'<span data-zec="zendure.care.detail">{_e(care.get("detail"))}</span>'
+        f'<span class="zec-care-full-soc" data-zec-care-full-soc '
+        f'{"" if care.get("full_soc_line") else "hidden"}>{_e(care.get("full_soc_line"))}</span>'
         f'</div>'
     )
 
@@ -203,6 +211,20 @@ def render_global_topbar(
   </header>'''
 
 
+def _care_max_soc_help(cfg: Dict[str, Any]) -> str:
+    """Optional B01 hint in the existing Zendure information dialog only."""
+    try:
+        max_soc = float(cfg.get('MAX_SOC_PERCENT', 100))
+    except (ValueError, TypeError, OverflowError):
+        return ''
+    if not 0 <= max_soc < 100:
+        return ''
+    return (' Bei eingestelltem Max-SoC unter 100 % begrenzt ZEC die reguläre '
+            'Volladung. Zendure kann abhängig von Gerät, Firmware und Einstellungen '
+            'eine eigene SoC-Kalibrierladung bis 100 % durchführen; dabei ist '
+            'auch Netzbezug möglich. ZEC startet dafür keine eigene Kalibrierladung.')
+
+
 def render_status_page_v2(
     cfg: Dict[str, Any],
     payload: Dict[str, Any],
@@ -255,6 +277,10 @@ def render_status_page_v2(
             <span>System-SOC</span><strong data-zec="zendure.system_soc_text">{_e(payload['zendure'].get('system_soc_text'))}</strong>
             <span>Ist gesamt</span><strong data-zec="zendure.actual">{_e(payload['zendure'].get('actual'))}</strong>
           </div>
+          <div class="zec-dual-system-metrics" role="group" aria-label="Zendure-Systemleistung und Restkapazitäten">
+            {_storage_quick_metrics('zendure', payload['zendure'])}
+            {_storage_remaining_row('zendure', payload['zendure'])}
+          </div>
           <div class="zec-unit-list">{_unit_rows(units)}</div>
           {_care_compact(payload['zendure'])}
         '''
@@ -293,7 +319,7 @@ def render_status_page_v2(
         <header class="zec-card-header"><div class="zec-card-title">{_icon('primary')}<h2 data-zec="primary.name">{_e(primary_name)}</h2></div>{_info_button(str(primary_name), primary_info_text, extra_attrs=primary_info_attrs)}</header>
         <div class="zec-storage-layout zec-storage-layout-single">
           <div class="zec-storage-visual">
-            {_ring('primary', str(primary_name), payload['primary'].get('soc'), 'SOC aktuell')}
+            {_ring('primary', str(primary_name), payload['primary'].get('soc') if payload['primary'].get('soc_valid', True) else None, 'SOC aktuell')}
             {_storage_quick_metrics('primary', payload['primary'])}
           </div>
           <div class="zec-storage-details">
@@ -365,7 +391,7 @@ def render_status_page_v2(
         </div>
         <div class="zec-mini-chart-wrap"><canvas id="gridMiniChart" aria-label="Zeitlich korrekter Netzleistungsverlauf mit Messlücken"></canvas><div id="gridMiniTooltip" class="zec-chart-tooltip" hidden></div></div>
         <div class="zec-mini-chart-caption" id="gridMiniCaption" aria-live="polite">Minigraph-Update 3 s · Livewert 1 s</div>
-        <footer class="zec-card-footer"><span class="zec-status-dot { _e(payload['grid'].get('tone','ok')) }"></span><span>Quelle: <b data-zec="grid.source">{_e(payload['grid'].get('source'))}</b> · <span data-zec="grid.freshness_text">{_e(payload['grid'].get('freshness_text'))}</span></span></footer>
+        <footer class="zec-card-footer"><span class="zec-status-dot { _e(payload['grid'].get('source_tone','unknown')) }"></span><span>Quelle: <b data-zec="grid.source">{_e(payload['grid'].get('source'))}</b> · <span data-zec="grid.freshness_text">{_e(payload['grid'].get('freshness_text'))}</span></span></footer>
       </article>
 
       <article class="zec-card zec-mode-card" data-card="mode">
@@ -386,7 +412,7 @@ def render_status_page_v2(
       </article>
 
       <article class="zec-card zec-zendure-card" data-card="zendure">
-        <header class="zec-card-header"><div class="zec-card-title">{_icon('battery')}<h2>{'Zendure-System' if len(units)>1 else 'Zendure / Batterie'}</h2></div><div class="zec-card-actions"><button type="button" class="zec-warning-chip" data-zec-warning="zendure" data-info-title="{_e(payload['zendure'].get('command_warning_title') or 'Zendure-Warnung')}" data-info-text="{_e(payload['zendure'].get('command_warning'))}" aria-haspopup="dialog" aria-controls="zecInfoPopover" aria-label="Aktive Zendure-Warnung anzeigen" {'hidden' if not payload['zendure'].get('command_warning') else ''}><span class="zec-warning-dot" aria-hidden="true"></span><span data-zec-warning-label="zendure">Ladeannahme</span></button>{_info_button('Zendure / Batterie','Diese Karte zeigt SOC und tatsächliche Leistung des Zendure-Speichers. Bei zwei Headunits werden beide Units separat dargestellt; beide folgen weiterhin dem gemeinsamen systemischen Operating Mode. Battery Care: Der saisonale Reserveschutz wird nur bei gültiger Konfiguration, frischem SOC und automatischer Regelung aktiv. Eine angeforderte PV-, Netzpflege- oder Notladung ist keine gemessene Wirkung. STOP/HOLD setzt die Care-Regelung aus.',extra_attrs='data-zec-care-help="zendure"')}</div></header>
+        <header class="zec-card-header"><div class="zec-card-title">{_icon('battery')}<h2>{'Zendure-System' if len(units)>1 else 'Zendure / Batterie'}</h2></div><div class="zec-card-actions"><button type="button" class="zec-warning-chip" data-zec-warning="zendure" data-info-title="{_e(payload['zendure'].get('command_warning_title') or 'Zendure-Warnung')}" data-info-text="{_e(payload['zendure'].get('command_warning'))}" aria-haspopup="dialog" aria-controls="zecInfoPopover" aria-label="Aktive Zendure-Warnung anzeigen" {'hidden' if not payload['zendure'].get('command_warning') else ''}><span class="zec-warning-dot" aria-hidden="true"></span><span data-zec-warning-label="zendure">Ladeannahme</span></button>{_info_button('Zendure / Batterie','Diese Karte zeigt SOC und tatsächliche Leistung des Zendure-Speichers. Bei zwei Headunits werden beide Units separat dargestellt; beide folgen weiterhin dem gemeinsamen systemischen Operating Mode. Battery Care: Der saisonale Reserveschutz wird nur bei gültiger Konfiguration, frischem SOC und automatischer Regelung aktiv. Eine angeforderte PV-, Netzpflege- oder Notladung ist keine gemessene Wirkung. STOP/HOLD setzt die Care-Regelung aus.'+_care_max_soc_help(cfg),extra_attrs='data-zec-care-help="zendure"')}</div></header>
         {zendure_body}
         <footer class="zec-card-footer"><span class="zec-status-dot { _e(payload['zendure'].get('tone','ok')) }"></span><span>Telemetrie: <b data-zec="zendure.source">{_e(payload['zendure'].get('source'))}</b></span></footer>
       </article>
@@ -412,7 +438,7 @@ def render_status_page_v2(
         <div><div class="zec-card-title">{_icon('graph')}<h2>Speicher-SOC Tagesgraph</h2></div></div>
         <div class="zec-day-nav"><button id="socCareGraphDetails" type="button" aria-pressed="false" aria-label="Battery-Care-Expertenlinien und Ereignismarker einblenden">Care-Details</button><button id="dayPrev" type="button">‹ Zurück</button><button id="dayToday" type="button">Heute</button><button id="dayNext" type="button">Vor ›</button><span class="zec-day-picker-wrap"><button id="socDayPickerButton" class="zec-day-picker-button" type="button" aria-label="Datum direkt auswählen"><strong id="socDayLabel"></strong></button><input id="socDayPicker" class="zec-day-picker-input" type="date" aria-label="Datum des Speicher-SOC-Tagesgraphen auswählen"></span></div>
       </header>
-      <div class="zec-day-chart-wrap"><canvas id="storageSocChart" aria-label="Speicher-SOC im Tagesverlauf"></canvas><div id="storageSocTooltip" class="zec-chart-tooltip" hidden></div></div>
+      <div class="zec-day-chart-wrap"><canvas id="storageSocChart" aria-label="Speicher-SOC im Tagesverlauf"></canvas><div id="storageSocTooltip" class="zec-chart-tooltip" role="tooltip" hidden></div><div id="storageSocLoading" class="zec-soc-loading" role="status" aria-live="polite" hidden><span class="zec-soc-spinner" aria-hidden="true"></span><span id="storageSocLoadingText">SOC-Tageskurve wird geladen…</span></div></div>
       <div id="storageSocMobileDetails" class="zec-chart-mobile-details" hidden aria-live="polite"></div>
       <div id="storageSocLegend" class="zec-chart-legend"></div>
       <div id="storageSocStatus" class="zec-chart-status">SOC-Daten werden geladen…</div>
@@ -453,11 +479,12 @@ def render_status_page_v2(
 
       <article class="zec-lower-card" data-lower="diagnostics">
         <header class="zec-card-header"><div class="zec-card-title">{_icon('diagnostics')}<h2>Controller &amp; Schnittstellen</h2></div>{_info_button('Controller & Schnittstellen','Zeigt den zuletzt abgeschlossenen aktiven Gesamtdurchlauf und dessen wesentliche Abschnitte. Mittelwert, P95 und Maximum der jüngsten begrenzt gespeicherten Durchläufe stehen im Info-Pop-over. Der Zendure-Kommandoabgleich sendet AC-Modus sowie Lade-/Entladelimits nach Kommunikationsunsicherheit erneut.')}</header>
-        <div class="zec-health-chain"><span data-chain="rule">● Regelung</span><span data-chain="mqtt">● MQTT</span><span data-chain="api">● API</span><span data-chain="effect">● Wirkung</span></div>
+        <div class="zec-health-chain"><span data-chain="rule" class="{_e((payload['diag'].get('diagnostic_summary') or {}).get('chain',{}).get('rule','unknown'))}">● Regelung</span><span data-chain="mqtt" class="{_e((payload['diag'].get('diagnostic_summary') or {}).get('chain',{}).get('mqtt','unknown'))}">● MQTT</span><span data-chain="api" class="{_e((payload['diag'].get('diagnostic_summary') or {}).get('chain',{}).get('api','unknown'))}">● API</span><span data-chain="effect" class="{_e((payload['diag'].get('diagnostic_summary') or {}).get('chain',{}).get('effect','unknown'))}">● Wirkung</span></div>
         <div class="zec-health-rows">
           <div><span>Regelzyklus</span><strong data-zec="diag.rule">{_e(payload['diag'].get('rule'))}</strong></div>
           <div><span>MQTT-Broker</span><strong data-zec="diag.broker">{_e(payload['diag'].get('broker'))}</strong></div>
-          <div><span>Zendure-Telemetrie</span><strong data-zec="diag.mqtt">{_e(payload['diag'].get('mqtt'))}</strong></div>
+          <div><span>Zendure-MQTT</span><strong data-zec="diag.mqtt">{_e(payload['diag'].get('mqtt'))}</strong></div>
+          <div><span>Hersteller-SOC-Status</span><strong data-zec="diag.manufacturer_soc_status">{_e((payload['diag'].get('manufacturer_soc_status') or {}).get('label', 'Unbekannt · Keine Beobachtung'))}</strong></div>
           <div><span>Lokale API</span><strong data-zec="diag.api">{_e(payload['diag'].get('api'))}</strong></div>
           <div><span>API-Hintergrundworker</span><strong data-zec="diag.api_worker_text">{_e(payload['diag'].get('api_worker_text'))}</strong></div>
           <div><span>Kommandowirkung</span><strong data-zec="diag.effect">{_e(payload['diag'].get('effect'))}</strong></div>
@@ -482,7 +509,7 @@ def render_status_page_v2(
           <div class="zec-full-row"><span>Wirkung anschließend bestätigt</span><strong data-zec="diag.effect_confirmation_text">{_e(payload['diag'].get('effect_confirmation_text'))}</strong></div>
           <div class="zec-full-row"><span>Letzter unterdrückter Abgleichversuch</span><strong data-zec="diag.resync_suppressed_text">{_e(payload['diag'].get('resync_suppressed_text'))}</strong></div>
         </div>
-        <footer class="zec-card-footer"><span class="zec-status-dot ok"></span><span data-zec="diag.footer">Controller und Schnittstellen werden bewertet</span></footer>
+        <footer class="zec-card-footer"><span class="zec-status-dot {_e((payload['diag'].get('diagnostic_summary') or {}).get('tone','unknown'))}"></span><span data-zec="diag.footer">{_e((payload['diag'].get('diagnostic_summary') or {}).get('text','Diagnose nicht vollständig belegt'))}</span></footer>
       </article>
 
       <article class="zec-lower-card zec-events-card" data-lower="events">

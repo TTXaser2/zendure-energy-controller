@@ -1,3 +1,23 @@
-digraph L {graph [label="21 — Getrennte Status-/Mess-/Regel-Takte (V18.0.1)",labelloc=t,rankdir=TB,fontname="DejaVu Sans"];node [shape=box,style="rounded,filled",fillcolor="white",fontname="DejaVu Sans"]; sensor [label="SMA / Shelly / MQTT / Modbus\nQuellmessung mit eigenem Zeitstempel"]; state [label="Read-only Source-Snapshot\nValidity / Age / tatsächliche Frische"]; live [label="/status-live-data\nBrowser poll 1 s\nNICHT: neue Messung jede Sekunde"]; control [label="Controller run_once\nüblicher Takt ~3 s\nCommand/Safety getrennt"]; mini [label="/grid-mini-data\nBrowser poll 3 s\n5/15 Rohpunkte, 60-Min.-Verdichtung"]; ui [label="Statusseite mit Source-/Age/Validity\nLive und Kurven-Endwert können abweichen"];sensor->state;state->live;state->control;control->mini [style=dashed,label="bestehender History-/Graphpfad"];live->ui;mini->ui;
-  cp26_care_21 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nCare-Status und historische Graph-Marker verwenden belegte abgeschlossene Reglerzyklen und persistierte Events; 1-s-Browserpoll ist KEIN 1-s-Physiksample.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+digraph Atlas {
+graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.25,ranksep=0.4,labelloc=t,fontname="DejaVu Sans",fontsize=17];
+node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=10,margin="0.12,0.08"];
+edge [fontname="DejaVu Sans",fontsize=9,color="#455a64"];
+label="21 — V18.3.0 Status, Messung und Regler: getrennte Takte";
+rx [label="Hintergrundquellen: SMA / Shelly / MQTT / Modbus / lokale API\nOriginale Beobachtungszeit, Geräte- und Quellenkontext"];
+state [label="ControllerState / Empfänger-Snapshots\nPrimärleistung und SoC separat frisch; Zendure AC und SoC separat\nPlausibilität, monotones Alter, Source-Validity"];
+rx->state;
+control [label="run_once + finish_cycle\nkonfigurierte Wartezeit INTERVAL_SECONDS (Beispiel 3 s)\nCommand/Safety eigenständig"];
+live [label="GET /status-live-data — Poll 1.000 ms\nkeine SQLite-/Hardwareabfrage, kein Command\nGrid-Receiver oder Controller-Snapshot\nStale/invalid: power_w=null, last_value_w separat"];
+struct [label="GET /status-view-data — Poll 3.000 ms\nState, Care, Readback, HOLD und Hersteller-SoC-Diagnose\n100%-Historie nur bei aktivem Care"];
+state->control;state->live;state->struct;
+ctx [shape=note,fillcolor="#fff3d5",label="MQTT-Kontextvergleich unter State-Lock, rein lesend.\nMismatch: Power/SoC/Alter/Last-Value ausblenden.\nProducer/Control invalidieren alten Kontext separat.\nVerspäteter GET verändert keine neue Quellenbindung."];
+live->ctx [style=dashed,arrowhead=none];
+merge [label="Statuskarten K01–K07\nseparate server_epoch_ms / snapshot_epoch_ms Watermarks\nLive-Reapply nur wenn Live-Zeit ≥ Strukturzeit\nMehrgeräte-SoC: kapazitätsgewichtete Struktur bleibt erhalten\nSafety-/Command-Warnung nicht durch normales Live-Label ersetzen"];
+live->merge;struct->merge;
+mini [label="GET /grid-mini-data — Poll 3.000 ms\n5/15 min: tatsächliche Controllerpunkte; 60 min: Minutenwerte\nältere V3-Buckets, aktuelle Rohsamples bevorzugt; keine Gap-Interpolation"];
+history [label="SoC-Tagesverlauf / Graph-Historie (25)\nPrimär-MIN/MAX getrennt nullable mit Sampleprovenienz\nkeine heutige Konfiguration als historische Grenze"];
+control->mini [label="Graph-History"];control->history [label="persistierte Beobachtungen"];
+mini->merge [style=dotted,label="Verlauf ≠ Livezahl"];
+note [shape=note,fillcolor="#eaf4ec",label="1-s-Poll ≠ 1-Hz-Messung ≠ schnellerer Regler.\nGrid-Farbe aus Leistung, Quellenpunkt aus Frische/Validität;\n0 W bleibt von fehlendem Wert unterscheidbar."];
+merge->note [style=dotted,arrowhead=none];
 }

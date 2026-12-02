@@ -88,9 +88,6 @@ body.zec-modern-body{background:var(--gf-bg,#f5f7fb)}
 
 /* V15.0.1 visual field acceptance fixes: stable synchronized detail/comparison panels,
    calendar stepping, command mini-chart readability and distinct target-pipeline encoding. */
-.gf-toolbar-status{width:278px;min-width:278px;max-width:278px;overflow:hidden}
-.gf-toolbar-status .gf-badge,.gf-toolbar-status .gf-busy-badge{min-width:0;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gf-toolbar-status #gfRuntimeBadge{flex:0 0 auto;max-width:82px}
 .gf-day-step{min-width:28px;padding-left:6px!important;padding-right:6px!important}
 .gf-day-step:disabled{opacity:.42;cursor:not-allowed}
 
@@ -114,6 +111,93 @@ body.zec-modern-body{background:var(--gf-bg,#f5f7fb)}
 .gf-command-values-head{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:start;min-height:30px;margin-bottom:3px}.gf-command-values-head strong{color:var(--gf-text)}.gf-command-values-head span{color:var(--gf-muted);text-align:right;line-height:1.25}
 .gf-command-values .gf-cursor-row{display:flex;justify-content:space-between;gap:8px;padding:1px 0}.gf-command-values .gf-cursor-row span{display:flex;gap:5px;align-items:center;color:var(--gf-muted);min-width:0}.gf-command-values .gf-cursor-row i{width:7px;height:7px;border-radius:50%;flex:none}.gf-command-values .gf-cursor-row b{white-space:nowrap;color:var(--gf-text)}
 
-@media(max-width:1380px){.gf-toolbar-status{width:230px;min-width:230px;max-width:230px}.gf-toolbar-status .gf-badge,.gf-toolbar-status .gf-busy-badge{max-width:140px}}
-@media(max-width:1080px){.gf-toolbar-status{width:auto;min-width:0;max-width:none;justify-content:flex-start}.gf-analysis-toolbar{grid-template-columns:auto minmax(0,1fr);grid-template-areas:"title status" "controls controls" "custom custom" "selection selection"}}
-@media(max-width:760px){.gf-state-axis-row{grid-template-columns:82px minmax(0,1fr)}.gf-toolbar-status .gf-badge,.gf-toolbar-status .gf-busy-badge{max-width:170px}}
+@media(max-width:760px){.gf-state-axis-row{grid-template-columns:82px minmax(0,1fr)}}
+
+/* V18.2.0 Block 1: fixed state hover geometry, accessible full-text scroll,
+   invisible floating cards during selection and inline narrow-width details. */
+.gf-state-hover-panel{height:148px;min-height:0;grid-template-rows:minmax(0,1fr);align-items:stretch}
+.gf-state-magnifier{min-height:0;overflow:auto;overscroll-behavior:contain}
+.gf-state-card{height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
+.gf-state-card .gf-cursor-row{min-width:0}
+.gf-state-magnifier-title span{overflow-wrap:anywhere;text-align:right}
+.gf-selection-mode .gf-cursor-card:not(.gf-state-card){visibility:hidden!important;opacity:0!important}
+.gf-selection-mode .gf-state-card{visibility:hidden!important;opacity:0!important}
+.gf-cursor-inline{max-height:210px;overflow:auto;overscroll-behavior:contain;margin-top:7px;padding:8px 10px;border:1px solid var(--gf-border);border-radius:10px;background:var(--gf-panel-alt);font-size:11px;color:var(--gf-text);overflow-wrap:anywhere}
+.gf-cursor-inline[hidden]{display:none}
+.gf-cursor-inline strong{display:block;margin-bottom:5px}
+.gf-cursor-inline .gf-cursor-row{display:flex;justify-content:space-between;gap:8px;padding:2px 0}
+.gf-cursor-inline .gf-cursor-row span{min-width:0;overflow-wrap:anywhere;color:var(--gf-muted)}
+.gf-cursor-inline .gf-cursor-row b{text-align:right;white-space:normal;overflow-wrap:anywhere}
+.gf-cursor-inline .gf-cursor-row i{display:inline-block;width:7px;height:7px;margin-right:4px;border-radius:50%}
+@media(max-width:1080px){.gf-state-hover-panel{height:233px;grid-template-rows:105px minmax(0,1fr)}}
+@media(max-width:760px){.gf-state-hover-panel{height:210px;grid-template-rows:96px minmax(0,1fr)}}
+
+/* V18.2.0 Block 2: scoped Command-Follow navigation / historical config. */
+.gf-command-navigation{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.gf-command-navigation .gf-button{font-size:.78rem;padding:6px 9px}
+.gf-command-navigation .gf-button:disabled{opacity:.45;cursor:not-allowed}
+#gfCommandPosition{font-size:.76rem;color:var(--gf-muted,#64748b);flex:1;min-width:130px}
+.gf-care-config-heading{font-size:.81rem;font-weight:700;margin:12px 0 5px;padding-top:9px;border-top:1px solid var(--gf-border,#dce3ec)}
+@media(max-width:760px){.gf-command-navigation{gap:6px}.gf-command-navigation .gf-button{flex:1}.gf-command-navigation #gfCommandPosition{order:3;flex-basis:100%;text-align:center}}
+
+/* V18.2.0 Block3: additional Care-only evidence section; old four view layouts unchanged. */
+.gf-care-panel[hidden],.gf-care-inspector[hidden]{display:none!important}
+.gf-care-context{font-size:11px;color:var(--gf-muted);padding:8px 0;line-height:1.45}
+.gf-care-phase-track{height:38px;position:relative;border:1px solid var(--gf-border);border-radius:9px;background:var(--gf-panel-alt);margin:7px 0 11px}
+.gf-care-phase{position:absolute;top:4px;height:28px;border:1px solid var(--gf-accent);background:var(--gf-accent-soft);border-radius:5px;cursor:pointer;min-width:3px;padding:0}
+.gf-care-phase:focus-visible,.gf-care-episode:focus-visible{outline:3px solid var(--gf-accent);outline-offset:2px}
+.gf-care-episode-list{max-height:295px;overflow:auto;display:grid;gap:5px}
+.gf-care-episode{width:100%;text-align:left;background:var(--gf-panel-alt);border:1px solid var(--gf-border);border-radius:9px;padding:8px;display:grid;gap:4px;cursor:pointer;color:var(--gf-text)}
+.gf-care-episode strong{font-size:12px;overflow-wrap:anywhere}.gf-care-episode span{font-size:10px;color:var(--gf-muted);overflow-wrap:anywhere}
+.gf-care-episode[aria-pressed="true"]{border-color:var(--gf-accent)}
+.gf-care-inspector{border:1px solid var(--gf-border);border-radius:10px;padding:9px;margin:0 0 10px;background:var(--gf-panel-alt)}
+.gf-care-inspector h3{font-size:12px;margin:0 0 7px}
+.gf-care-attempt{border-top:1px solid var(--gf-border);padding-top:7px;margin-top:7px;display:grid;gap:5px}
+.gf-care-attempt strong{font-size:11px}.gf-care-attempt small{font-size:10px;color:var(--gf-muted);line-height:1.4}
+.gf-care-publish-row{display:flex;align-items:start;flex-wrap:wrap;gap:5px;min-width:0}
+.gf-care-proof-result{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
+.gf-care-proof-result .gf-kv{font-size:10px}
+.gf-care-proof-warning{font-size:10px;line-height:1.4;color:var(--gf-muted);padding:8px 0}
+@media(max-width:760px){.gf-care-phase-track{height:34px}.gf-care-phase{height:24px}.gf-care-episode-list{max-height:240px}}
+
+.gf-care-phase[data-care-stage="PV_PRIORITY_REQUESTED"]{border-color:var(--gf-ok);background:color-mix(in srgb,var(--gf-ok) 24%,var(--gf-panel))}
+.gf-care-phase[data-care-stage="GRID_REQUESTED"]{border-color:var(--gf-accent);background:var(--gf-accent-soft)}
+.gf-care-phase[data-care-stage="EMERGENCY_REQUESTED"]{border-color:var(--gf-warn);background:color-mix(in srgb,var(--gf-warn) 27%,var(--gf-panel))}
+
+/* V18.2.0 CP41: restore the mobile left-rail geometry after the later desktop-density
+   override (`top:76px; max-height:calc(...)`). Without this correction the actual
+   Care investigation button is visually covered by the temporal workspace at 390px.
+   Keep all four existing graph investigations and their canvas layout unchanged. */
+@media(max-width:760px){
+  .gf-left-rail{position:relative;top:auto;max-height:none;overflow:visible;}
+}
+
+/* V18.3.0 WP1: full-width status row isolates transient loading text from
+   the control row. No fixed badge widths, clipping or horizontal scroller. */
+.gf-analysis-toolbar{grid-template-columns:minmax(0,auto) minmax(0,1fr);grid-template-areas:"title controls" "status status" "custom custom" "selection selection"}
+.gf-toolbar-title{min-width:0;flex-wrap:wrap;white-space:normal}
+.gf-toolbar-status{display:flex;flex-wrap:wrap;min-width:0;width:auto;max-width:100%;overflow:visible;white-space:normal;justify-content:flex-end}
+.gf-toolbar-status .gf-badge,.gf-toolbar-status .gf-busy-badge{min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;box-sizing:border-box;line-height:1.35}
+.gf-toolbar-status .gf-busy-badge[hidden],.gf-lane-body[hidden]{display:none!important}
+.gf-toolbar-status .gf-spinner{flex:none}
+#gfBusyText{min-width:0;overflow-wrap:anywhere}
+.gf-lane.is-collapsed .gf-lane-busy,.gf-comparison-area.is-collapsed .gf-lane-busy{display:none}
+.gf-lane-tools button[aria-disabled="true"]{opacity:.45;cursor:default}
+.gf-lane-tools button:focus-visible{outline:2px solid var(--gf-accent);outline-offset:2px}
+.gf-care-panel .gf-lane-head-right{flex-wrap:wrap}
+.gf-care-panel #gfCareStatus{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+@media(max-width:1080px){.gf-analysis-toolbar{grid-template-columns:minmax(0,1fr);grid-template-areas:"title" "controls" "status" "custom" "selection"}.gf-toolbar-status{justify-content:flex-start}}
+@media(max-width:760px){.gf-lane-tools button{min-width:36px;min-height:36px}.gf-toolbar-title{justify-content:flex-start}}
+
+/* V18.3.0 WP1 / A3: at intermediate widths the old comparison date
+   input min-content sizes forced the entire workspace wider than the
+   viewport. Keep all inputs visible and use the existing two-column
+   workspace until the three-column minimum can actually fit. */
+@media(min-width:761px) and (max-width:1130px){
+  .gf-three-column{grid-template-columns:210px minmax(0,1fr)}
+  .gf-context-panel{grid-column:1/-1;position:relative;top:auto;max-height:none}
+  .gf-compare-controls{grid-template-columns:minmax(0,1fr)}
+  .gf-period-block{grid-template-columns:auto minmax(0,1fr);min-width:0}
+  .gf-period-block input{min-width:0;max-width:100%}
+  .gf-compare-actions{grid-column:auto;flex-wrap:wrap;justify-content:flex-start;min-width:0}
+}

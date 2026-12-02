@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Transactional ZEC V16 uninstaller / clean-fresh-reset tool.
+# ZEC uninstaller / clean-fresh-reset tool (exact release identities).
 set -Eeuo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
 TARGET="/opt/zendure-controller"
 DOWNLOAD_DIR="/home/pi/Downloads"
@@ -81,7 +81,8 @@ trap 'on_error $? $LINENO' EXIT
 [ "$(id -un)" = "pi" ] || { echo "FEHLER: als Benutzer pi ausführen; sudo wird intern verwendet."; false; }
 [ -d /home/pi ] || { echo "FEHLER: /home/pi fehlt."; false; }
 
-# The uninstaller accepts the current release or its directly supported predecessor.
+# Exact current release and directly supported predecessor; retain the explicitly
+# supported legacy identities rather than accepting arbitrary installations.
 IDENTITY_JSON="$(python3 - "$TARGET/version.py" <<'PY'
 import json,sys
 from pathlib import Path
@@ -103,11 +104,19 @@ if [ ! -e "$TARGET" ]; then
   fi
 fi
 case "$INSTALLED_VERSION/$INSTALLED_BUILD" in
-  "15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
+  "18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
   *) echo "FEHLER: Uninstaller verweigert unbekannte/partielle Installation: $INSTALLED_VERSION / $INSTALLED_BUILD"; false ;;
 esac
 STATE="$(python3 "$SCRIPT_DIR/deployment_contract.py" classify --expected-version "$INSTALLED_VERSION" --expected-build "$INSTALLED_BUILD" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
 [ "$STATE" = "SUPPORTED_UPDATE" ] || { echo "FEHLER: aktiver ZEC-Zustand ist nicht vollständig/konsistent: $STATE"; false; }
+
+# The post-removal classifier and failure-support tools must survive removal.
+# Reject a self-deleting invocation, including a symlinked package location.
+TARGET_REAL="$(cd "$TARGET" && pwd -P)"
+case "$SCRIPT_DIR/" in
+  "$TARGET_REAL/"*) echo "FEHLER: Uninstaller aus einem separat entpackten Releasepaket außerhalb der aktiven Installation ausführen."; false ;;
+esac
+cd "$SCRIPT_DIR"
 
 echo "UNINSTALL_MODE=$MODE"
 echo "INSTALLED_VERSION=$INSTALLED_VERSION"

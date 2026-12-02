@@ -134,20 +134,8 @@ class V12121HelpMobileQualityTests(unittest.TestCase):
         self.assertNotIn("Registry-Risikoklasse", xml)
         self.assertNotIn("Serververtrag", xml)
 
-    def test_updater_requires_v13_0_3_as_primary_source(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_installer
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_installer(self, Path(__file__).resolve().parents[1])
-            return
+    def test_installer_has_no_legacy_source_mode_override(self):
         script = (ROOT / "tools" / "install_zendure_controller.sh").read_text(encoding="utf-8")
-        for marker in (
-            'EXPECTED_VERSION_ARG="v17_1_3"',
-            'EXPECTED_SOURCE_VERSION="17.1.2"',
-            'EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"',
-            'EXPECTED_TARGET_VERSION="17.1.3"',
-            'EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"',
-        ):
-            self.assertIn(marker, script)
         self.assertNotIn('SOURCE_MODE=', script)
 
 if __name__ == "__main__":

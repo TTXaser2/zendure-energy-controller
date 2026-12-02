@@ -4,22 +4,7 @@ import time
 import unittest
 from unittest import mock
 
-if "paho" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    paho_client.Client = lambda *args, **kwargs: types.SimpleNamespace(
-        on_message=None, on_connect=None, on_disconnect=None,
-        username_pw_set=lambda *a, **k: None,
-        connect=lambda *a, **k: None,
-        loop_start=lambda *a, **k: None,
-        subscribe=lambda *a, **k: None,
-        publish=lambda *a, **k: types.SimpleNamespace(rc=0),
-    )
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from tests.test_v12_10_rc9_rest_surplus import cfg_rc9, make
 from tests.test_v12_10_rc6_cross_charge import state_with_second_battery
@@ -78,9 +63,13 @@ class HighSmaSocHarvestRc1Tests(unittest.TestCase):
             state.actual_zendure_grid_input_update_epoch = now
             state.actual_zendure_output_home_update_epoch = now
         controller, state, mqtt = make(cfg, state=state, shelly=OkShelly(0))
-        with mock.patch("controller_logic.time.monotonic", side_effect=[100, 103]):
-            for _ in range(2):
-                controller.run_once(cfg)
+        # Clock observations are not controller cycles. All observers in a
+        # single cycle share its explicit timestamp; fresh-data consumers may
+        # independently read the same monotonic clock any number of times.
+        with mock.patch("controller_logic.time.monotonic", return_value=100) as clock:
+            controller.run_once(cfg)
+            clock.return_value = 103
+            controller.run_once(cfg)
         self.assertTrue(state.rest_surplus_harvest_active)
         self.assertEqual("HIGH_SMA_SOC", state.rest_surplus_harvest_reason)
         self.assertGreater(state.last_input_power, 500)

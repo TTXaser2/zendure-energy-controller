@@ -1,42 +1,17 @@
-digraph FastCapture {
-  graph [rankdir=LR, bgcolor="white", pad=0.3, nodesep=0.48, ranksep=0.8, labelloc=t,
-         label="05 — Fast Capture A400/R100: Overlay-State-Machine", fontsize=20, fontname="DejaVu Sans"];
-  node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=11, margin="0.13,0.08"];
-  edge [fontname="DejaVu Sans", fontsize=9, color="#444444"];
+digraph G {
+graph [rankdir=TB, labelloc=t, label="05 — V18.3.0: Fast Capture A400/R100", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-  start [shape=circle, width=.18, label="", fillcolor="#222222", style=filled];
-  disabled [label="FAST_DISABLED\nmode=off oder Guard blockiert"];
-  ready [label="FAST_READY\nBaseline B vorhanden\nFast-Prerequisites erfüllt"];
-  fic [label="FULL_IDLE_CONFIRM\nFULL_IDLE-Kandidat\nmuss mit distinct samples bestätigt werden"];
-  fi [label="FULL_IDLE\nO_desired = aktueller Export"];
-  nl [label="NEAR_LIMIT\nreserve = P_primary,max − P_primary,actual\nO_desired = max(0, Export − reserve)"];
-  unk [label="RESERVE_UNKNOWN\nkeine belastbare kurzfristige Reserve\nO = 0"];
-  ramp [shape=note, fillcolor="#f7f7f7", label="Overlay-Dynamik\nAttack A400 = +400 W/s\nRelease R100 = −100 W/s\nHeadroom: O <= ZendureLimit − B"];
-  modes [shape=note, fillcolor="#f7f7f7", label="Konfigurationsmodus\nOFF: O=0\nSHADOW: O berechnen/messen, physisch B\nACTIVE: physisch clamp(B+O)"];
-  guards [shape=note, fillcolor="#f7f7f7", label="Force-zero / Block (Auszug)\nGrid-Import • MAX_SOC • stale/invalid\nCommand path not ready • fehlende Limits\nManual • Night fixed discharge • Discharge\nSAFE_STATE • Cross-Charge-Korrektur"];
-  layer [shape=note, fillcolor="#f7f7f7", label="Wichtig: Fast Capture ist KEIN Hauptmodus.\nEs ist ein kurzfristiges Overlay O auf Baseline B\nund nur für FULL_IDLE / NEAR_LIMIT spezifiziert."];
-
-  start -> disabled;
-  disabled -> ready [label="mode shadow|active\n+ alle Prerequisites"];
-  ready -> fic [label="FULL_IDLE candidate"];
-  fic -> fi [label="Confirm erfüllt"];
-  fic -> unk [label="Kandidat verloren"];
-  ready -> nl [label="NEAR_LIMIT candidate"];
-  ready -> unk [label="kein bewiesener Branch"];
-  fi -> unk [label="Branch/Export weg"];
-  nl -> unk [label="Reserve nicht mehr bewiesen"];
-  unk -> fic [label="FULL_IDLE candidate"];
-  unk -> nl [label="NEAR_LIMIT candidate"];
-  ready -> disabled [label="Guard verletzt / force_zero"];
-  fi -> disabled [label="harter Guard"];
-  nl -> disabled [label="harter Guard"];
-  unk -> disabled [label="harter Guard"];
-
-  fi -> ramp [style=dashed, arrowhead=none];
-  nl -> ramp [style=dashed, arrowhead=none];
-  ready -> modes [style=dashed, arrowhead=none];
-  disabled -> guards [style=dashed, arrowhead=none];
-  unk -> layer [style=dashed, arrowhead=none];
-
-  cp26_care_05 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nBattery-Care-PV-Absolutziel und Fast-Capture-Overlay dürfen denselben Export NICHT doppelt allokieren. Normaler Baselinepfad nach Care-Exit erhalten.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+ entry [label="B isoliert, Modus off / shadow / active\nVerlassen von active mit O>0: Return-to-Baseline pending"];
+ gates [label="Mode on + Primary/Harvest/CC enabled\nGrid/Primary/SOC/AC gültig und frisch, SOC < MAX\nCommand ready, Import ≤ 100 W, Limits > 0?",shape=diamond]; zero [label="Force-zero: O=0; return B\nContinuity reset bei harten Guards",fillcolor="#ffe9e5"];
+ token [label="Vollständiges Grid/Primary/SOC/AC-Token-Tupel\nNur bei Änderung: monotonic Δt\nGap >10 s oder Δt≤0 nach erstem Sample: Reset"];
+ release [label="E_eff <100 W + vorher bewiesener Branch + O>0?",shape=diamond]; r [label="CONTROLLED_RELEASE_NO_EXPORT\nBranch behalten, desired O=0\nR100 bei distinkter Beobachtung"];
+ full [label="FULL_IDLE bestätigt?\nSOC ≥99%, |Primary P| ≤100 W, E_eff ≥100 W\n15 s distinkte Beobachtungen",shape=diamond]; f [label="FULL_IDLE: desired O = E_eff"];
+ near [label="NEAR_LIMIT?\nPprimary >0 und ≥ Pmax−150 W\nE_eff ≥100 W",shape=diamond]; n [label="Reserve = max(0, Pmax−Pprimary)\ndesired O = max(0, E_eff−Reserve)"];
+ unk [label="RESERVE_UNKNOWN / FULL_IDLE_CONFIRMING\nO sofort 0, Confirm-Progress ggf. erhalten",fillcolor="#ffe9e5"];
+ head [label="E_eff = effective_export (valid)\nHeadroom = max(0, ZendureLimit−B)\nO_desired begrenzen; A400 / R100 nur bei neuem Token\nErstes Sample/Gap: O=0; sonst altes O ohne neues Token"];
+ out [label="Combined = min(Limit, B+O)\nshadow → B; active → Combined\nCross-Charge prüft danach erneut (Blatt 06)",fillcolor="#e9f4eb"];
+ entry->gates;gates->zero[label="nein / off"];gates->token[label="ja"];token->release;release->r[label="ja"];release->full[label="nein"];full->f[label="ja"];full->near[label="nein"];near->n[label="ja"];near->unk[label="nein"];r->head;f->head;n->head;head->out;
+ note [shape=note,fillcolor="#fff4dc",label="Care-PV-Absolutziel > B: Fast wird vor dem Step auf 0 gesetzt.\nDevice-Limit: frischer positiver gebundener Cap begrenzt Config-Limit; sonst Config-Limit.\nFast ist keine Betriebsart und kein Beleg physischer Ladeleistung."];out->note[style=dashed,arrowhead=none];
 }

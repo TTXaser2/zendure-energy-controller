@@ -319,3 +319,96 @@ html[data-theme="dark"] body.zec-settings-v2 .primary-source-jump{background:var
 /* User-oriented section purpose: visible without opening help; compact on phones. */
 body.zec-settings-v2 .section-purpose{margin:-5px 0 15px;color:var(--zec-muted);font-size:13px;line-height:1.55;max-width:85ch;overflow-wrap:anywhere}
 @media(max-width:820px){body.zec-settings-v2 .section-purpose{font-size:12px;line-height:1.48;margin:-4px 0 13px}}
+
+/* V18.3.0 WP1: category header is outside the overflow:hidden panel and
+   sticky within .settings-main, the existing desktop/mobile scroll owner. */
+.settings-main{scroll-padding-top:var(--settings-category-offset,0px);scroll-padding-bottom:var(--settings-save-offset,0px)}
+.category-head.settings-category-sticky{position:sticky;top:0;z-index:10;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:9px 12px;margin-bottom:8px;background:var(--zec-card-bg);border:1px solid var(--zec-card-border);border-radius:10px;box-shadow:var(--zec-shadow)}
+.settings-category-sticky .category-icon{width:32px;height:32px;border-radius:8px}
+.settings-category-sticky .category-icon .settings-category-svg{width:20px;height:20px}
+.settings-category-sticky .category-head-copy{flex:1 1 180px;min-width:0}
+.settings-category-sticky .category-title-line h1{font-size:1.1rem;line-height:1.25;overflow-wrap:anywhere;min-width:0}
+.settings-category-description{margin:0;padding:12px 20px;color:var(--zec-muted);line-height:1.4;border-bottom:1px solid var(--zec-card-border);overflow-wrap:anywhere}
+.settings-section-nav{display:flex;align-items:center;gap:6px;flex:0 1 360px;min-width:0;max-width:100%}
+.settings-section-nav select,.settings-section-nav button{font:inherit;color:var(--zec-text);background:var(--zec-card-bg);border:1px solid var(--zec-card-border);border-radius:7px;min-height:36px;padding:5px 8px}
+.settings-section-nav select{flex:1 1 0;width:0;min-width:0;max-width:100%;text-overflow:ellipsis}
+.settings-section-nav button{flex:none;cursor:pointer;white-space:nowrap}
+.settings-section-nav :focus-visible,.section-title-line h2:focus-visible{outline:2px solid var(--zec-blue);outline-offset:2px}
+@media(max-width:820px){
+  .category-head.settings-category-sticky{padding:7px 9px;gap:6px 8px}
+  .settings-category-sticky .category-head-copy{flex:1 1 0}
+  .settings-category-sticky .category-title-line h1{font-size:1rem}
+  .settings-section-nav{flex:1 0 100%}
+  .settings-category-description{padding:10px 12px}
+}
+@media(prefers-reduced-motion:reduce){.settings-main{scroll-behavior:auto}}
+
+/* V18.3.0 WP5: approved settings chrome reflow only. Keep existing
+   controls, handlers, responsive visibility and the real main scroll owner. */
+body.zec-settings-v2 .settings-contextbar{
+  height:auto;min-height:68px;max-height:45dvh;flex:0 0 auto;
+  flex-wrap:wrap;padding-block:8px;overflow-y:auto;align-content:center;
+}
+.settings-contextbar .settings-title-block,
+.settings-contextbar .header-statuses,
+.settings-contextbar .config-health,
+.settings-contextbar .mode-toggle{min-width:0;max-width:100%}
+.settings-contextbar .settings-title,
+.settings-contextbar .settings-subtitle,
+.settings-contextbar .header-pill,
+.settings-contextbar .config-health,
+.settings-contextbar .toolbar-button,
+.settings-contextbar .mode-toggle button{white-space:normal;overflow-wrap:anywhere}
+.settings-contextbar .settings-title{overflow:visible;text-overflow:clip}
+.settings-contextbar .header-statuses{flex-wrap:wrap}
+.settings-contextbar .header-spacer{min-width:0;flex:1 1 0}
+.settings-contextbar .health-dot{flex:none}
+.settings-contextbar .toolbar-button{height:auto;min-height:38px;min-width:0;max-width:100%;padding-block:7px}
+.settings-contextbar .mode-toggle button{min-width:0;min-height:36px}
+@media(min-width:821px){
+  body.zec-settings-v2{display:flex;flex-direction:column}
+  body.zec-settings-v2 .zec-topbar{flex:0 0 auto}
+  body.zec-settings-v2 .settings-app{flex:1 1 0;height:auto;min-height:0}
+}
+body.zec-settings-v2 .save-bar{
+  height:auto;min-height:68px;max-height:40dvh;overflow-y:auto;
+  flex-wrap:wrap;gap:8px;padding-block:10px;
+}
+.save-bar .dirty-count{display:flex;align-items:center;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.save-bar .dirty-count .dot{flex:none}
+.save-bar .discard-btn,.save-bar .review-btn{
+  height:auto;min-height:40px;max-width:100%;padding-block:8px;
+  margin:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;
+}
+/* scroll-padding alone cannot expose the last field under a growing fixed bar.
+   The existing ResizeObserver supplies the measured bar height + clearance. */
+body.zec-settings-v2 .settings-main{padding-bottom:max(100px,var(--settings-save-offset,0px))}
+@media(max-width:820px){
+  body.zec-settings-v2 .settings-contextbar{
+    grid-template-columns:auto minmax(0,1fr) minmax(0,1fr);
+    grid-template-rows:auto auto auto;
+    grid-template-areas:"menu title title" "states states search" "mode mode mode";
+    gap:6px 8px;
+  }
+  .settings-contextbar #openConfigStates{grid-area:states}
+  .settings-contextbar #openSearch{grid-area:search}
+  .settings-contextbar #openConfigStates,.settings-contextbar #openSearch{
+    width:100%;min-width:0;font-size:inherit;display:block;padding:7px 8px;
+  }
+  .settings-contextbar .toolbar-button::before{content:none}
+  body.zec-settings-v2 .save-bar{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+  .save-bar .dirty-count{flex:1 0 100%}
+  .save-bar .discard-btn,.save-bar .review-btn{flex:1 1 120px}
+  body.zec-settings-v2 .settings-main{padding-bottom:max(calc(132px + env(safe-area-inset-bottom)),var(--settings-save-offset,0px))}
+}
+
+/* Keep a usable central scrollport when increased text size and a short
+   viewport coincide. Scroll the complete chrome vertically when necessary;
+   don't clip its first row or truncate labels to force a fixed height. */
+@media(max-height:700px){
+  body.zec-settings-v2 .settings-contextbar,
+  body.zec-settings-v2 .save-bar{max-height:30dvh;align-content:start}
+}
+@media(max-width:820px) and (max-height:700px){
+  body.zec-settings-v2 .settings-contextbar{grid-template-rows:max-content max-content max-content}
+}

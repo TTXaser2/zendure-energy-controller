@@ -131,8 +131,9 @@ class TestV1600DeploymentHardening(unittest.TestCase):
         self.assertIn("effective_local_web_endpoint", field)
         self.assertNotIn('default="http://127.0.0.1:8080"', field)
 
-    def test_canonical_release_process_contains_deployment_exit_contract(self):
-        text = (ROOT / "06_ZEC_RELEASE_AND_HANDOVER_PROCESS.md").read_text(encoding="utf-8")
+    def test_current_qa_contains_deployment_exit_contract(self):
+        # Release-local contract; actual harness and negative tests above remain active.
+        text = (ROOT / "docs/QA_CURRENT.md").read_text(encoding="utf-8")
         for marker in (
             "install_zendure_controller.sh", "uninstall_zendure_controller.sh", "--preflight-only",
             "CLEAN_FRESH_INSTALL", "AMBIGUOUS_OR_PARTIAL_INSTALL", "FIRST_INSTALL_SETUP",

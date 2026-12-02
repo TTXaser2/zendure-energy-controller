@@ -142,19 +142,17 @@ def discover_csv_files(root: Path, config_path: Path, cfg: Dict[str, Any], paths
 
 
 def sniff_dialect(path: Path) -> csv.Dialect:
-    try:
-        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-            sample = fh.read(8192).replace("\x00", "")
-        if not sample:
-            return csv.excel
-        try:
-            return csv.Sniffer().sniff(sample, delimiters=";,\t,")
-        except Exception:
-            class Semi(csv.excel):
-                delimiter = ";"
-            return Semi if sample.count(";") >= sample.count(",") else csv.excel
-    except Exception:
-        return csv.excel
+    # Column names, not quoted diagnostic payloads, determine the delimiter.
+    # Keep the existing tab-delimited legacy input support and bound the read.
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        header = fh.readline(65537)
+    if len(header) > 65536:
+        raise ValueError(f"Measurement CSV header exceeds 65536 characters: {path}")
+    delimiter = max((";", ",", "\t"), key=header.count)
+    class HeaderDialect(csv.excel):
+        pass
+    HeaderDialect.delimiter = delimiter
+    return HeaderDialect
 
 
 def iter_csv_points(files: Sequence[Path]) -> Iterable[Tuple[Path, Dict[str, Any]]]:

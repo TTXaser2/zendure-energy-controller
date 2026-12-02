@@ -11,15 +11,18 @@ from typing import Any, Callable, Dict, Optional
 import paho.mqtt.client as mqtt
 
 from state import ControllerState
+from command_readback_evidence import evidence_value
 from app_logger import RotatingAppLogger
 from zendure_local_api import zendure_temp_to_celsius
 from cross_charge import (
     parse_second_battery_value,
+    primary_mqtt_context,
     second_battery_mqtt_source_enabled,
     second_battery_subscription_topics,
     second_battery_topics,
 )
 from mqtt_topic_filter import mqtt_diagnostic_should_capture, mqtt_topic_matches_filter
+from manufacturer_soc_status import diagnostic_payload as manufacturer_diagnostic_payload
 
 
 class MqttBridge:
@@ -35,7 +38,20 @@ class MqttBridge:
         self.last_device_readback_values: Dict[str, Any] = {}
         self.last_device_readback_epoch_by_topic: Dict[str, float] = {}
         self.last_sent_values = self.last_published_values
+        self._readback_cache_device = None
         self._connected_once = False
+        # State-lock protected, process-local admission generations. These
+        # fence callbacks that started before an observed context transition.
+        self._connection_generation = 0
+        self._connection_active = False
+        self._transport_endpoint = None
+        self._headunit_context = None
+        self._headunit_generation = 0
+        self._primary_context = None
+        self._primary_generation = 0
+        self._observation_context_initialized = False
+        # Immutable ingress token also covers callbacks waiting for State.lock.
+        self._callback_generation_token = (0, 0, 0)
         self.app_logger = app_logger or RotatingAppLogger()
 
         self.client.on_message = self.on_message
@@ -75,6 +91,7 @@ class MqttBridge:
             "grid_off_mode_select_state": f"Zendure/select/{device_id}/gridOffMode",
             "grid_off_mode_sensor_state": f"Zendure/sensor/{device_id}/gridOffMode",
             "battery_soc": f"Zendure/sensor/{device_id}/electricLevel",
+            "manufacturer_soc_status": f"Zendure/sensor/{device_id}/socStatus",
             "pack_input_power": f"Zendure/sensor/{device_id}/packInputPower",
             "output_home_power": f"Zendure/sensor/{device_id}/outputHomePower",
             "grid_input_power": f"Zendure/sensor/{device_id}/gridInputPower",
@@ -91,8 +108,71 @@ class MqttBridge:
             "second_battery_capacity": second_topics.get("capacity", ""),
         }
 
+    @staticmethod
+    def _broker_endpoint(cfg):
+        return (str(cfg.get("MQTT_BROKER", "")), str(cfg.get("MQTT_PORT", "")))
+
+    def _sync_observation_context_locked(self, cfg):
+        """Observe config transitions even if no matching message arrives."""
+        endpoint = self._broker_endpoint(cfg)
+        headunit = (cfg.get("DEVICE_ID"), endpoint)
+        primary = primary_mqtt_context(cfg)
+        initialized = self._observation_context_initialized
+        if not initialized or headunit != self._headunit_context:
+            old = self._headunit_context
+            self._headunit_context = headunit
+            self._headunit_generation += 1
+            self.last_device_readback_values.clear()
+            self.last_device_readback_epoch_by_topic.clear()
+            self._readback_cache_device = cfg.get("DEVICE_ID")
+            self.state.bind_command_readback_context(cfg.get("DEVICE_ID"))
+            if initialized and old[1] != endpoint:
+                # A different transport cannot attest to this MQTT context,
+                # even for an unchanged headunit identity. Keep independent HTTP.
+                self.state._invalidate_selected_command_properties_locked("MQTT")
+                self.state._command_readback_evidence.invalidate("MQTT")
+                self.state._invalidate_selected_headunit_telemetry_locked("MQTT")
+                self.state._invalidate_pack_metrics_locked("MQTT")
+                self.state._reset_mqtt_live_receipts_locked()
+        if not initialized or primary != self._primary_context:
+            if initialized:
+                self.state.invalidate_primary_mqtt_observations()
+            self.state.sync_primary_mqtt_context(cfg)
+            self._primary_context = primary
+            self._primary_generation += 1
+        self.state.configure_manufacturer_soc_status(cfg)
+        self._observation_context_initialized = True
+        self._update_callback_generation_token_locked()
+
+    def _update_callback_generation_token_locked(self):
+        self._callback_generation_token = (self._connection_generation,
+            self._headunit_generation, self._primary_generation)
+
+    def _callback_client_current_locked(self, client, cfg):
+        # Paho always supplies the client; None is reserved for existing
+        # direct in-process fixtures. Never treat it as a real connection.
+        if client is None:
+            return True
+        return (client is self.client and self._connection_active
+                and self._transport_endpoint == self._broker_endpoint(cfg))
+
+    @staticmethod
+    def _connect_succeeded(reason_code):
+        if reason_code is None:
+            return True  # historical callback fixtures
+        failure = getattr(reason_code, "is_failure", None)
+        if failure is not None:
+            return not bool(failure)
+        try:
+            return int(getattr(reason_code, "value", reason_code)) == 0
+        except (TypeError, ValueError):
+            return False
+
     def start(self) -> None:
-        cfg = self.config_getter()
+        cfg = dict(self.config_getter())
+        with self.state.lock:
+            self._transport_endpoint = self._broker_endpoint(cfg)
+            self._sync_observation_context_locked(cfg)
         if cfg.get("MQTT_USER"):
             self.client.username_pw_set(cfg.get("MQTT_USER"), cfg.get("MQTT_PASSWORD", ""))
 
@@ -101,7 +181,9 @@ class MqttBridge:
         self.refresh_subscriptions()
 
     def refresh_subscriptions(self) -> None:
-        cfg = self.config_getter()
+        with self.state.lock:
+            cfg = dict(self.config_getter())
+            self._sync_observation_context_locked(cfg)
         topics = self.topics(cfg)
         for key in (
             "battery_soc", "pack_input_power", "output_home_power", "grid_input_power",
@@ -114,6 +196,10 @@ class MqttBridge:
         ):
             self.client.subscribe(topics[key])
 
+        if (isinstance(cfg.get("DEVICE_ID"), str) and cfg["DEVICE_ID"].strip()
+                and not any(c in cfg["DEVICE_ID"] for c in "/+#\x00")):
+            self.client.subscribe(topics["manufacturer_soc_status"])
+
         if second_battery_mqtt_source_enabled(cfg):
             for topic in sorted(second_battery_subscription_topics(cfg)):
                 self.client.subscribe(topic)
@@ -124,12 +210,42 @@ class MqttBridge:
                 self.client.subscribe(diagnostic_filter)
 
     def on_connect(self, client, userdata, flags, reason_code=None, properties=None):
-        self.state.mark_zendure_mqtt_connect(time.time())
-        self.refresh_subscriptions()
-        self.log("[MQTT] Verbunden")
+        with self.state.lock:
+            if client is not None and client is not self.client:
+                return
+            cfg = dict(self.config_getter())
+            self._sync_observation_context_locked(cfg)
+            self._connection_generation += 1
+            self._update_callback_generation_token_locked()
+            if self._transport_endpoint is None:
+                self._transport_endpoint = self._broker_endpoint(cfg)
+            self._connection_active = (self._connect_succeeded(reason_code)
+                and self._transport_endpoint == self._broker_endpoint(cfg))
+            self.last_device_readback_values.clear()
+            self.last_device_readback_epoch_by_topic.clear()
+            if self._connection_active:
+                self.state.mark_zendure_mqtt_connect(time.time())
+            else:
+                self.state.mark_zendure_mqtt_disconnect(time.time())
+            self.state.invalidate_primary_mqtt_observations()
+            connected = self._connection_active
+        if connected:
+            self.refresh_subscriptions()
+            self.log("[MQTT] Verbunden")
+        else:
+            self.log("[MQTT] Verbindungsaufbau nicht bestätigt")
 
     def on_disconnect(self, client, userdata, flags=None, reason_code=None, properties=None):
-        self.state.mark_zendure_mqtt_disconnect(time.time())
+        with self.state.lock:
+            if client is not None and client is not self.client:
+                return
+            self._connection_generation += 1
+            self._update_callback_generation_token_locked()
+            self._connection_active = False
+            self.last_device_readback_values.clear()
+            self.last_device_readback_epoch_by_topic.clear()
+            self.state.mark_zendure_mqtt_disconnect(time.time())
+            self.state.invalidate_primary_mqtt_observations()
         self.log("[MQTT] Verbindung getrennt")
 
     def zendure_topic_group(self, topic: str, topics: Dict[str, str]) -> str:
@@ -138,8 +254,11 @@ class MqttBridge:
         if topic in {
             topics.get("pack_input_power"), topics.get("output_home_power"), topics.get("grid_input_power"),
             topics.get("output_pack_power"), topics.get("grid_off_power"), topics.get("solar_input_power"),
-        } or topic.endswith("/power"):
+        }:
             return "headunit_power"
+        if mqtt_topic_matches_filter("Zendure/sensor/+/power", topic):
+            # A wildcard delivery does not establish pack membership or headunit identity.
+            return "pack_power_unbound"
         if topic in {
             topics.get("smart_mode_state"), topics.get("ac_mode_state"), topics.get("input_limit_state"),
             topics.get("output_limit_state"), topics.get("inverse_max_power_state"),
@@ -157,16 +276,42 @@ class MqttBridge:
         return "optional_diagnostics"
 
     def on_message(self, client, userdata, msg) -> None:
-        cfg = self.config_getter()
-        topics = self.topics(cfg)
-        topic = msg.topic
-        payload = msg.payload.decode(errors="replace").strip()
+        ingress = self._callback_generation_token
+        received_monotonic = time.monotonic()
         now = time.time()
-        now_text = datetime.now().strftime("%H:%M:%S")
+        now_text = datetime.fromtimestamp(now).strftime("%H:%M:%S")
+        topic = msg.topic
+        with self.state.lock:
+            if client is not None and client is not self.client:
+                return
+            cfg = dict(self.config_getter())
+            # A callback already waiting for this lock when another thread
+            # changed the context must not acquire its successor generation.
+            if (ingress[0] != self._connection_generation
+                    or (topic.startswith("Zendure/") and ingress[1] != self._headunit_generation)
+                    or (topic in second_battery_subscription_topics(cfg) and ingress[2] != self._primary_generation)):
+                return
+            self._sync_observation_context_locked(cfg)
+            if not self._callback_client_current_locked(client, cfg):
+                return
+            if (client is not None and self.state._zendure_mqtt_connect_monotonic is not None
+                    and received_monotonic < self.state._zendure_mqtt_connect_monotonic):
+                return
+            generation = self._connection_generation
+            headunit_generation = self._headunit_generation
+            primary_generation = self._primary_generation
+        topics = self.topics(cfg)
+        # The new producer is separately bounded; even the optional wildcard
+        # tap must not expose arbitrary socStatus strings or malformed bytes.
+        manufacturer_topic = mqtt_topic_matches_filter("Zendure/sensor/+/socStatus", topic)
+        diagnostic_payload = manufacturer_diagnostic_payload(msg.payload) if manufacturer_topic else None
+        # An explicitly configured legacy primary MQTT mapping must keep its
+        # original parser input, even in the unusual case of topic overlap.
+        primary_overlap = (second_battery_mqtt_source_enabled(cfg)
+                           and topic in second_battery_subscription_topics(cfg))
+        payload = (diagnostic_payload if manufacturer_topic and not primary_overlap
+                   else msg.payload.decode(errors="replace").strip())
         retain = bool(getattr(msg, "retain", False))
-        if topic.startswith("Zendure/"):
-            self.state.track_zendure_mqtt_topic(topic, payload, retain, self.zendure_topic_group(topic, topics))
-
         if mqtt_diagnostic_should_capture(cfg, topic):
             try:
                 limit = int(cfg.get("MQTT_TOPIC_DIAGNOSTIC_HISTORY_LIMIT", 200))
@@ -174,7 +319,7 @@ class MqttBridge:
                 view_mode = str(cfg.get("MQTT_TOPIC_DIAGNOSTIC_VIEW_MODE", "filtered")).strip().lower()
                 self.state.add_mqtt_diagnostic(
                     topic,
-                    payload,
+                    diagnostic_payload if manufacturer_topic else payload,
                     limit,
                     diagnostic_filter=diagnostic_filter,
                     diagnostic_view_mode=view_mode,
@@ -185,168 +330,218 @@ class MqttBridge:
 
         try:
             with self.state.lock:
-                if topic.startswith("Zendure/sensor/"):
+                current_cfg = dict(self.config_getter())
+                self._sync_observation_context_locked(current_cfg)
+                if (generation != self._connection_generation
+                        or not self._callback_client_current_locked(client, current_cfg)):
+                    return
+                if topic.startswith("Zendure/") and headunit_generation != self._headunit_generation:
+                    return
+                if topic == topics["manufacturer_soc_status"]:
+                    # Same ingress and generation fences as other headunit
+                    # observations, but no critical-group or command evidence.
+                    self.state.bind_command_readback_context(current_cfg.get("DEVICE_ID"))
+                    self.state.observe_manufacturer_soc_status(msg.payload, current_cfg,
+                        retained=retain, epoch_s=now, receipt=received_monotonic)
+                    if not primary_overlap:
+                        return
+                # A retained delivery is transport/diagnostic evidence, not a
+                # new device measurement. Exact command topics still enter the
+                # observation layer, but never the selected state or cache.
+                command_topics = {
+                    topics["smart_mode_state"]: ("smartMode", "smart_mode"),
+                    topics["ac_mode_state"]: ("acMode", "ac_mode"),
+                    topics["input_limit_state"]: ("inputLimit", "input_limit"),
+                    topics["output_limit_state"]: ("outputLimit", "output_limit"),
+                    topics["inverse_max_power_state"]: ("inverseMaxPower", None),
+                    topics["charge_max_limit_number_state"]: ("chargeMaxLimit", None),
+                    topics["charge_max_limit_sensor_state"]: ("chargeMaxLimit", None),
+                    topics["grid_off_mode_number_state"]: ("gridOffMode", None),
+                    topics["grid_off_mode_select_state"]: ("gridOffMode", None),
+                    topics["grid_off_mode_sensor_state"]: ("gridOffMode", None),
+                }
+                if topic.startswith("Zendure/"):
+                    # State may have independently observed an HTTP identity
+                    # transition since the last bridge context synchronization.
+                    self.state.bind_command_readback_context(current_cfg.get("DEVICE_ID"))
+                    # The diagnostic admission watermark must also fence the
+                    # actual selected-state and command cache updates.
+                    if not self.state.track_zendure_mqtt_topic(topic, payload, retain,
+                            self.zendure_topic_group(topic, topics), now=now,
+                            received_monotonic=received_monotonic,
+                            recovery_context=self.state.mqtt_recovery_context(current_cfg)):
+                        return
+                if topic in command_topics:
+                    name, cache_key = command_topics[topic]
+                    admitted = self.state.update_zendure_command_property(name, payload, "MQTT", now,
+                        device_id=cfg.get("DEVICE_ID"), retained=retain, received_monotonic=received_monotonic)
+                    if cache_key is not None and admitted:
+                        cache_topic = topics[cache_key]
+                        valid = evidence_value(name, payload, self.state._normalize_zendure_command_property(name, payload))
+                        if valid is None:
+                            self.last_device_readback_values.pop(cache_topic, None)
+                            self.last_device_readback_epoch_by_topic.pop(cache_topic, None)
+                        else:
+                            self.last_device_readback_values[cache_topic] = ("ON" if valid == 1 else "OFF") if name == "smartMode" else valid
+                            self.last_device_readback_epoch_by_topic[cache_topic] = now
+                    return
+
+                # Limit the admission change to Zendure's existing consumers;
+                # unrelated primary-storage MQTT contracts remain untouched.
+                if retain and topic.startswith("Zendure/sensor/") and self.zendure_topic_group(topic, topics) != "optional_diagnostics":
+                    return
+                if topic.startswith("Zendure/sensor/") and not retain:
                     self.state.mark_zendure_mqtt_sensor(now, now_text)
 
-                if topic == topics["smart_mode_state"]:
-                    self.state.update_zendure_command_property("smartMode", payload, "MQTT", now)
-                    self.last_device_readback_values[topics["smart_mode"]] = "ON" if str(payload).strip().upper() == "ON" else "OFF"
-                    self.last_device_readback_epoch_by_topic[topics["smart_mode"]] = now
-
-                elif topic == topics["ac_mode_state"]:
-                    self.state.update_zendure_command_property("acMode", payload, "MQTT", now)
-                    self.last_device_readback_values[topics["ac_mode"]] = payload
-                    self.last_device_readback_epoch_by_topic[topics["ac_mode"]] = now
-
-                elif topic == topics["input_limit_state"]:
-                    self.state.update_zendure_command_property("inputLimit", payload, "MQTT", now)
-                    try:
-                        self.last_device_readback_values[topics["input_limit"]] = int(float(payload))
-                        self.last_device_readback_epoch_by_topic[topics["input_limit"]] = now
-                    except Exception:
-                        pass
-
-                elif topic == topics["output_limit_state"]:
-                    self.state.update_zendure_command_property("outputLimit", payload, "MQTT", now)
-                    try:
-                        self.last_device_readback_values[topics["output_limit"]] = int(float(payload))
-                        self.last_device_readback_epoch_by_topic[topics["output_limit"]] = now
-                    except Exception:
-                        pass
-
-                elif topic == topics["inverse_max_power_state"]:
-                    self.state.update_zendure_command_property("inverseMaxPower", payload, "MQTT", now)
-
-                elif topic in {topics["charge_max_limit_number_state"], topics["charge_max_limit_sensor_state"]}:
-                    self.state.update_zendure_command_property("chargeMaxLimit", payload, "MQTT", now)
-
-                elif topic in {topics["grid_off_mode_number_state"], topics["grid_off_mode_select_state"], topics["grid_off_mode_sensor_state"]}:
-                    self.state.update_zendure_command_property("gridOffMode", payload, "MQTT", now)
-
-                elif topic == topics["battery_soc"]:
-                    self.state.battery_soc = int(float(payload))
-                    self.state.mqtt_battery_soc = self.state.battery_soc
-                    self.state.last_soc_update_epoch = now
-                    self.state.last_soc_update_time = now_text
-                    self.state.last_mqtt_soc_update_epoch = now
-                    self.state.last_mqtt_soc_update_time = now_text
-                    self.state.zendure_telemetry_source = "MQTT"
-                    self.state.zendure_local_api_fallback_active = False
-                    if cfg.get("LOG_SOC", False):
-                        self.log(f"[SOC] Zendure MQTT: {self.state.battery_soc} %")
+                if topic == topics["battery_soc"]:
+                    accepted = self.state.observe_mqtt_soc(payload, current_cfg, update_epoch=now,
+                        received_monotonic=received_monotonic, generation=(generation, headunit_generation))
+                    if accepted and self.state.mqtt_battery_soc is not None and current_cfg.get("LOG_SOC", False):
+                        self.log(f"[SOC] Zendure MQTT: {self.state.mqtt_battery_soc} %")
 
                 elif topic == topics["pack_input_power"]:
-                    self.state.update_zendure_headunit_power("MQTT", pack_input=payload)
+                    self.state.observe_zendure_aux_power("MQTT", {"packInputPower": payload}, current_cfg,
+                        update_epoch=now, received_monotonic=received_monotonic, generation=(generation, headunit_generation))
 
                 elif topic == topics["output_home_power"]:
-                    self.state.update_zendure_headunit_power("MQTT", output_home=payload)
+                    self.state.observe_zendure_ac("MQTT", {"outputHomePower": payload}, current_cfg,
+                        update_epoch=now, received_monotonic=received_monotonic,
+                        generation=(generation, headunit_generation))
 
                 elif topic == topics["grid_input_power"]:
-                    self.state.update_zendure_headunit_power("MQTT", grid_input=payload)
+                    self.state.observe_zendure_ac("MQTT", {"gridInputPower": payload}, current_cfg,
+                        update_epoch=now, received_monotonic=received_monotonic,
+                        generation=(generation, headunit_generation))
 
                 elif topic == topics["output_pack_power"]:
-                    self.state.update_zendure_headunit_power("MQTT", output_pack=payload)
+                    self.state.observe_zendure_aux_power("MQTT", {"outputPackPower": payload}, current_cfg,
+                        update_epoch=now, received_monotonic=received_monotonic, generation=(generation, headunit_generation))
 
                 elif topic == topics["grid_off_power"]:
-                    self.state.update_zendure_headunit_power("MQTT", grid_off=payload)
+                    self.state.observe_zendure_aux_power("MQTT", {"gridOffPower": payload}, current_cfg,
+                        update_epoch=now, received_monotonic=received_monotonic, generation=(generation, headunit_generation))
 
                 elif topic == topics["solar_input_power"]:
-                    self.state.update_zendure_headunit_power("MQTT", solar_input=payload)
+                    self.state.observe_zendure_aux_power("MQTT", {"solarInputPower": payload}, current_cfg,
+                        update_epoch=now, received_monotonic=received_monotonic, generation=(generation, headunit_generation))
 
                 elif topic == topics["hyper_tmp"]:
                     temp = zendure_temp_to_celsius(payload)
-                    if temp is not None:
-                        self.state.update_zendure_temperature("MQTT", [{"pack_sn": cfg.get("DEVICE_ID", "headunit"), "temperature_c": temp, "temperature_raw": payload}])
+                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": cfg.get("DEVICE_ID", "headunit"), "temperature_c": temp, "temperature_raw": payload}],
+                        update_epoch=now, received_monotonic=received_monotonic, cfg=current_cfg, generation=(generation, headunit_generation))
 
-                elif topic.startswith("Zendure/sensor/") and topic.endswith("/maxTemp"):
+                elif mqtt_topic_matches_filter("Zendure/sensor/+/maxTemp", topic) and bool(topic.split("/")[2].strip()) and topic.split("/")[2] != cfg.get("DEVICE_ID"):
                     parts = topic.split("/")
                     pack_sn = parts[-2] if len(parts) >= 3 else "unknown"
                     temp = zendure_temp_to_celsius(payload)
-                    if temp is not None:
-                        self.state.update_zendure_temperature("MQTT", [{"pack_sn": pack_sn, "temperature_c": temp, "temperature_raw": payload}])
+                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "temperature_c": temp, "temperature_raw": payload}],
+                        update_epoch=now, received_monotonic=received_monotonic, cfg=current_cfg, generation=(generation, headunit_generation))
 
-                elif topic.startswith("Zendure/sensor/") and topic.endswith("/power"):
+                elif mqtt_topic_matches_filter("Zendure/sensor/+/power", topic) and bool(topic.split("/")[2].strip()) and topic.split("/")[2] != cfg.get("DEVICE_ID"):
                     parts = topic.split("/")
                     pack_sn = parts[-2] if len(parts) >= 3 else "unknown"
-                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "power_w": payload}])
+                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "power_w": payload}], update_epoch=now, received_monotonic=received_monotonic,
+                        cfg=current_cfg, generation=(generation, headunit_generation))
 
-                elif topic.startswith("Zendure/sensor/") and topic.endswith("/socLevel"):
+                elif mqtt_topic_matches_filter("Zendure/sensor/+/socLevel", topic) and bool(topic.split("/")[2].strip()) and topic.split("/")[2] != cfg.get("DEVICE_ID"):
                     parts = topic.split("/")
                     pack_sn = parts[-2] if len(parts) >= 3 else "unknown"
-                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "soc_percent": payload}])
+                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "soc_percent": payload}], update_epoch=now, received_monotonic=received_monotonic,
+                        cfg=current_cfg, generation=(generation, headunit_generation))
 
-                elif topic.startswith("Zendure/sensor/") and topic.endswith("/state"):
+                elif mqtt_topic_matches_filter("Zendure/sensor/+/state", topic) and bool(topic.split("/")[2].strip()) and topic.split("/")[2] != cfg.get("DEVICE_ID"):
                     parts = topic.split("/")
                     pack_sn = parts[-2] if len(parts) >= 3 else "unknown"
-                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "state": payload}])
+                    self.state.update_zendure_battery_metrics("MQTT", [{"pack_sn": pack_sn, "state": payload}], update_epoch=now, received_monotonic=received_monotonic,
+                        cfg=current_cfg, generation=(generation, headunit_generation))
 
                 elif second_battery_mqtt_source_enabled(cfg):
-                    second_topics = second_battery_topics(cfg)
-                    updated_second_battery = False
-                    if topic == second_topics.get("power"):
-                        value = parse_second_battery_value("power", payload, cfg)
-                        if value is not None:
-                            with self.state.lock:
-                                self.state.sma_battery_power = float(value)
-                            updated_second_battery = True
-                    if topic == second_topics.get("soc"):
-                        value = parse_second_battery_value("soc", payload, cfg)
-                        if value is not None:
-                            with self.state.lock:
-                                self.state.sma_battery_soc = float(value)
-                            updated_second_battery = True
-                    if topic == second_topics.get("capacity"):
-                        value = parse_second_battery_value("capacity", payload, cfg)
-                        if value is not None:
-                            with self.state.lock:
-                                self.state.sma_battery_capacity_kwh = float(value)
-                            updated_second_battery = True
-                    if updated_second_battery:
-                        self._mark_evcc(now, now_text)
+                    context = primary_mqtt_context(cfg)
+                    if (retain or primary_generation != self._primary_generation
+                            or context != primary_mqtt_context(current_cfg)):
+                        return
+                    values = {kind: parse_second_battery_value(kind, payload, cfg)
+                              for kind, mapped in second_battery_topics(cfg).items()
+                              if mapped and topic == mapped}
+                    if values:
+                        self._apply_primary_mqtt(values, context, now, now_text, received_monotonic)
 
         except Exception as exc:
-            self.state.set_error(f"MQTT parse error on {topic}: {exc}")
-            self.log(f"[MQTT] Fehler auf {topic}: {exc}")
+            # Untrusted exception text may contain a payload or credential.
+            # Keep a bounded diagnostic class/group, not the raw topic/serial.
+            group = self.zendure_topic_group(topic, topics)
+            reason = "INVALID_VALUE" if isinstance(exc, (ValueError, TypeError, OverflowError)) else "PROCESSING_ERROR"
+            self.state.set_error(f"MQTT parse error: {group} ({reason})")
+            self.log(f"[MQTT] Verarbeitung fehlgeschlagen: {group} ({reason})")
 
-    def _mark_evcc(self, now: float, now_text: str) -> None:
-        """Compatibility name for a successful MQTT primary-storage observation."""
-        cfg = self.config_getter()
-        profile = str(cfg.get("SECOND_BATTERY_SOURCE_PROFILE", "evcc_standard") or "evcc_standard")
-        now_monotonic = time.monotonic()
+    def _apply_primary_mqtt(self, values, context, now, now_text, received_monotonic):
         with self.state.lock:
-            self.state.evcc_data_available = True
-            self.state.primary_storage_data_available = True
-            self.state.last_sma_battery_update_epoch = now
-            self.state.last_sma_battery_update_monotonic = now_monotonic
-            self.state.last_sma_battery_update_time = now_text
-            self.state.primary_storage_source_profile = profile
-            self.state.primary_storage_source_type = "mqtt"
-            self.state.primary_storage_template_id = ""
-            self.state.primary_storage_endpoint = "MQTT"
-            self.state.primary_storage_unit_id = None
-            self.state.primary_storage_source_health = "OK"
-            self.state.primary_storage_last_poll_ok = True
-            self.state.primary_storage_last_attempt_epoch = now
-            self.state.primary_storage_last_attempt_monotonic = now_monotonic
-            self.state.primary_storage_last_success_epoch = now
-            self.state.primary_storage_last_success_monotonic = now_monotonic
-            self.state.primary_storage_consecutive_failures = 0
-            self.state.primary_storage_last_error_code = ""
-            # Device-specific Modbus capabilities must never leak across a
-            # source/profile change.  MQTT primary-storage profiles do not
-            # expose the SMA Sunny Island discharge-floor capability.
-            self.state.primary_storage_current_discharge_floor_supported = False
-            self.state.primary_storage_current_discharge_floor_soc_percent = None
-            self.state.primary_storage_current_discharge_floor_source = ""
-            self.state.primary_storage_current_discharge_floor_last_poll_ok = None
-            self.state.primary_storage_current_discharge_floor_last_error_code = ""
-            self.state.primary_storage_current_discharge_floor_last_update_epoch = None
-            self.state.primary_storage_current_discharge_floor_last_update_monotonic = None
-            self.state.primary_storage_current_discharge_floor_age_seconds = None
-            self.state.primary_storage_current_discharge_floor_fresh = False
-            self.state.primary_storage_current_discharge_floor_valid = False
-            self.state.primary_storage_usable_soc_percent = None
-            self.state.primary_storage_usable_soc_valid = False
+            s = self.state
+            if context is None or context != primary_mqtt_context(self.config_getter()):
+                return
+            if s._mqtt_observation_age(time.monotonic(), received_monotonic) is None:
+                return
+            if (s.primary_storage_source_type != "mqtt" or s._primary_mqtt_context != context):
+                s.primary_storage_source_type = "mqtt"
+                s.invalidate_primary_mqtt_observations()
+                s._primary_mqtt_context = context
+                s.primary_storage_source_profile = context[0]
+                s.primary_storage_template_id = ""
+                s.primary_storage_endpoint = "MQTT"
+                s.primary_storage_unit_id = None
+                # A Modbus-only capability cannot survive a source change.
+                s.primary_storage_current_discharge_floor_supported = False
+                s.primary_storage_current_discharge_floor_soc_percent = None
+                s.primary_storage_current_discharge_floor_source = ""
+                s.primary_storage_current_discharge_floor_last_poll_ok = None
+                s.primary_storage_current_discharge_floor_last_error_code = ""
+                s.primary_storage_current_discharge_floor_last_update_epoch = None
+                s.primary_storage_current_discharge_floor_last_update_monotonic = None
+                s.primary_storage_current_discharge_floor_age_seconds = None
+                s.primary_storage_current_discharge_floor_fresh = False
+                s.primary_storage_current_discharge_floor_valid = False
+                s.primary_storage_usable_soc_percent = None
+                s.primary_storage_usable_soc_valid = False
+            for kind, value in values.items():
+                previous = s._primary_mqtt_receipts.get(kind)
+                # A delayed or duplicate receipt must not rewrite newer evidence.
+                if previous is not None and received_monotonic <= previous[0]:
+                    continue
+                if value is None:
+                    # Preserve a per-property rejection watermark, without a valid age.
+                    s._primary_mqtt_receipts[kind] = (received_monotonic, now, False)
+                else:
+                    s._primary_mqtt_receipts[kind] = (received_monotonic, now, True)
+                if kind == "soc":
+                    s.sma_battery_soc = value
+                elif kind == "capacity":
+                    s.sma_battery_capacity_kwh = value
+                elif kind == "power":
+                    s.primary_storage_last_attempt_epoch = now
+                    s.primary_storage_last_attempt_monotonic = received_monotonic
+                    s.primary_storage_last_poll_ok = value is not None
+                    if value is None:
+                        s.last_sma_battery_update_epoch = None
+                        s.last_sma_battery_update_monotonic = None
+                        s.last_sma_battery_update_time = "-"
+                        s.primary_storage_data_available = s.evcc_data_available = False
+                        s.second_battery_data_available = s.second_battery_data_fresh = s.second_battery_data_valid = False
+                        s.second_battery_data_used_for_control = False
+                        s.second_battery_data_age_seconds = None
+                        s.second_battery_validity_reason = "SECOND_BATTERY_MISSING"
+                        s.primary_storage_source_health = "DEGRADED"
+                        s.primary_storage_last_error_code = "MQTT_POWER_INVALID"
+                        continue
+                    s.sma_battery_power = float(value)
+                    s.evcc_data_available = s.primary_storage_data_available = True
+                    s.last_sma_battery_update_epoch = now
+                    s.last_sma_battery_update_monotonic = received_monotonic
+                    s.last_sma_battery_update_time = now_text
+                    s.primary_storage_source_health = "OK"
+                    s.primary_storage_last_success_epoch = now
+                    s.primary_storage_last_success_monotonic = received_monotonic
+                    s.primary_storage_consecutive_failures = 0
+                    s.primary_storage_last_error_code = ""
 
     def publish(self, topic: str, value: Any, force: bool = False, numeric: bool = True) -> bool:
         cfg = self.config_getter()
@@ -379,7 +574,9 @@ class MqttBridge:
         except Exception as exc:
             with self.state.lock:
                 self.state.last_mqtt_command_skipped = f"PUBLISH_FAILED:{topic.split('/')[-2]} -> {value}"
-            self.log(f"[MQTT] Publish-Ausnahme: {topic} -> {value}: {exc}")
+            property_name = topic.split('/')[-2]
+            safe_property = property_name if property_name in {"smartMode", "acMode", "inputLimit", "outputLimit"} else "command"
+            self.log(f"[MQTT] Publish-Ausnahme: {safe_property} (PUBLISH_ERROR)")
             return False
         # Paho returns MQTTMessageInfo with rc=MQTT_ERR_SUCCESS on local
         # acceptance. Historical test doubles often return None; preserve that
@@ -387,13 +584,17 @@ class MqttBridge:
         # non-zero rc.
         rc = getattr(result, "rc", 0)
         try:
-            publish_ok = int(rc) == int(getattr(mqtt, "MQTT_ERR_SUCCESS", 0))
+            rc_code = int(rc)
+            publish_ok = rc_code == int(getattr(mqtt, "MQTT_ERR_SUCCESS", 0))
         except Exception:
+            rc_code = "UNKNOWN"
             publish_ok = not bool(rc)
         if not publish_ok:
             with self.state.lock:
                 self.state.last_mqtt_command_skipped = f"PUBLISH_FAILED:{topic.split('/')[-2]} -> {value}"
-            self.log(f"[MQTT] Publish fehlgeschlagen rc={rc}: {topic} -> {value}")
+            property_name = topic.split('/')[-2]
+            safe_property = property_name if property_name in {"smartMode", "acMode", "inputLimit", "outputLimit"} else "command"
+            self.log(f"[MQTT] Publish fehlgeschlagen rc={rc_code}: {safe_property}")
             return False
 
         previous = self.last_published_values.get(topic)

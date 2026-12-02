@@ -1,58 +1,29 @@
-digraph Components {
-  graph [rankdir=LR, bgcolor="white", pad=0.3, nodesep=0.5, ranksep=0.9, labelloc=t,
-         label="09 — ZEC Regler: Komponenten- und Datenfluss-Landkarte", fontsize=20, fontname="DejaVu Sans", compound=true];
-  node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=10.5, margin="0.13,0.07"];
-  edge [fontname="DejaVu Sans", fontsize=9, color="#444444"];
-
-  subgraph cluster_inputs { label="Inputs / Quellen"; fontname="DejaVu Sans"; color="#aaaaaa";
-    grid [label="Grid Meter\nSMA Speedwire oder Shelly HTTP"];
-    primary [label="Primary Storage Source\nEVCC / Custom MQTT / Modbus Template"];
-    ztel [label="Zendure Telemetry\nMQTT + lokale API-Snapshots"];
-    cfg [label="Effective Config\nSettingsRegistry + valid snapshot"];
-  }
-  subgraph cluster_core { label="Control Core"; fontname="DejaVu Sans"; color="#aaaaaa";
-    core [label="ZendureController\ncontroller_logic.py\nState + Branching + Target Pipeline"];
-    state [label="ControllerState\nSnapshots • Reasons • Limiter • Diagnostics"];
-    cmd [label="Command Lifecycle\nIntent • Desired Batch • Readback Gates\nDedupe • Effect Watch • Resync"];
-  }
-  subgraph cluster_device { label="Gerätepfad"; fontname="DejaVu Sans"; color="#aaaaaa";
-    mqtt [label="MQTT Client"];
-    zend [label="Zendure SolarFlow 2400 AC+"];
-  }
-  subgraph cluster_evidence { label="Evidence / Beobachtung"; fontname="DejaVu Sans"; color="#aaaaaa";
-    meas [label="Measurement V4 / SQLite\ncycle-exakte Evidenz"];
-    status [label="Status & Diagnostics"];
-    graphui [label="Graph Core V3"];
-    fasta [label="Fast-Capture Field Analyzer\nread-only"];
-    careEvents [label="OperationalEventJournal / SQLite\nBattery-Care-Warnvorfall OPEN\nWrite-through nur bei bestätigtem Mismatch"];
-  }
-
-  grid -> core [label="Netzleistung + freshness"];
-  primary -> core [label="Power/SOC + validity"];
-  cfg -> core [label="Regelparameter"];
-  ztel -> state [label="SOC, power, command readback"];
-  state -> core [label="frischer State", dir=both];
-  core -> cmd [label="signed target + reason"];
-  cmd -> mqtt [label="smartMode/acMode/limits"];
-  mqtt -> zend;
-  zend -> ztel [label="Readback + physische Telemetrie"];
-  state -> meas;
-  state -> status;
-  cmd -> careEvents [style=dashed, label="Notlade-Mismatch: synchroner Commit\nkurzer Timeout, Fehlerstatus + Retry"];
-  state -> careEvents [style=dashed, label="asynchrone Recovery: frische SOC-Proben"];
-  reserveJournal [label="Schutzreserve-Journal (SQLite)\nepisoden-entprelltes Ereignis\nAnforderung ≠ gemessene 0-W-Wirkung"];
-  state -> reserveJournal [style=dashed, label="abgeschlossene Care-Zyklen + Readback + Istleistung"];
-  reserveJournal -> status [label="Anforderung / Bestätigung / Ende"];
-  careEvents -> status [label="persistierte OPEN-Events"];
-  meas -> graphui;
-  meas -> fasta;
-
-  diag [shape=note, fillcolor="#f7f7f7", label="Diagnostik ≠ Reglerinput:\nprimary_usable_soc_percent bleibt in V18.0.1\nfür FULL/IDLE, High-SOC, Fast und Safety ohne Reglerwirkung."];
-  rt [shape=note, fillcolor="#f7f7f7", label="Regelzyklus-Prinzip:\nkeine externen Netzwerk-/Geräte-I/O im Regelpfad;\nausnahmsweise bounded SQLite-Commit\nnur bei bestätigter Notlade-Nichtwirkung."];
-  state -> diag [style=dashed, arrowhead=none];
-  core -> rt [style=dashed, arrowhead=none];
-
-  uml_update_note [shape=note, style="filled", fillcolor="#eef5ff", fontcolor="#162e4d", fontsize=9, label="Live-Status-Poll 1000 ms; Minigraph-Poll 3000 ms; Reglerzyklus unverändert. Quelle/Alter unabhängig.\nQuellbezug: V18.0.1 Kandidat; physische Wirkung nur episodenspezifisch"];
-
-  cp26_care_09 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nCare Module: pure Policy, PV-Arbiter, Grid-Beobachtung, persistente Episoden. OperationalEventJournal: mehrere Notladevorfälle und bestätigte Stage-Transition nach 2 abgeschlossenen Zyklen; SOC-Graph read-only.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+digraph Atlas {
+graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.25,ranksep=0.4,labelloc=t,fontname="DejaVu Sans",fontsize=17];
+node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=10,margin="0.12,0.08"];
+edge [fontname="DejaVu Sans",fontsize=9,color="#455a64"];
+label="09 — V18.3.0 Komponenten und Evidenzpfade";
+subgraph cluster_obs {label="Quellen / ausgewählte Beobachtungen"; color="#aabccc";
+ grid [label="Grid: SMA UDP / Shelly HTTP\nWert + Plausibilität + Frische"];
+ primary [label="Primärspeicher: EVCC / Custom MQTT / Modbus\nPower, SoC, Kapazität getrennt qualifiziert"];
+ zend [label="Zendure: MQTT + lokaler API-Worker\nHeadunit-/Quellenbindung; AC, SoC, Pack"];
+ {rank=same;grid;primary;zend}
+ state [label="ControllerState / SettingsRegistry\nvalidierte Konfiguration + selektierte Beobachtungen"];
+ grid->state;primary->state;zend->state;
+}
+core [label="Regler: run_once / Care-Policy / PV- und Grid-Arbiter\nIntent + Sollwert + Reason / Limiter"];
+cmd [label="Command Lifecycle (07/08/24)\nReadback qualifiziert; Flash-Gate, Dedupe, Retry / Resync"];
+device [label="MQTT-Gerätepfad\naktive Limits / explizite Neutralisierung"];
+state->core; core->cmd; cmd->device; device->zend [style=dashed,label="unabhängiger Readback / Istwerte",constraint=false];
+cycle [label="finish_cycle: Graphpunkt, V4 / CSV bzw. DB-Queue\nV3-Writer: Run / Config / Commands / Coverage\nPrimärgrenzen zeit- und kontextgebunden (25)"];
+journal [label="OperationalEventJournal: eigener 2-s-Worker\nCare-Stufe: 2 verschiedene abgeschlossene Zyklen\nReserve: Anforderung ≠ bestätigte Neutralität\n100%-Beobachter; Hersteller-SoC (26), dedupliziert"];
+urgent [label="Bestätigter Notlade-Mismatch (08)\nkurzer Write-through, Fehlerstatus / Retry\nRecovery anhand frischer SoC-Proben",fillcolor="#fff3d5"];
+core->cycle; state->journal;cmd->urgent [style=dashed];urgent->journal;
+live [label="Status-Live 1 s / Struktur 3 s (21)\nQuellenfrische, Readback, HOLD, Pi-Ampel\nHerstellerstatus nur Diagnose"];
+care [label="Graph V3 / Care-Cross-DB (23)\nread-only: Run, Policy, GAP, Inspector\nkeine Care-Kausalität"];
+analyzer [label="Fast-Capture Field Analyzer\nread-only"];
+state->live; journal->live; cycle->care;journal->care;cycle->analyzer;
+{rank=same;live;care;analyzer}
+note [shape=note,fillcolor="#fff3d5",label="Keine neue Command-Autorität durch Anzeige, Graph oder Hersteller-SoC.\nLive-GET: kein Geräte-Poll; Kontext-Mismatch nur ausblenden (21).\nFeldwirkung separat: keine Freigabe aus Diagramm oder Anfrage ableiten."];
+live->note [style=dotted,arrowhead=none];care->note [style=dotted,arrowhead=none];
 }

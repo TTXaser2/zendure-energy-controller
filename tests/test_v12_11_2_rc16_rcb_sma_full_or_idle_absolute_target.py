@@ -7,22 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-if "paho" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    paho_client.Client = lambda *args, **kwargs: types.SimpleNamespace(
-        on_message=None, on_connect=None, on_disconnect=None,
-        username_pw_set=lambda *a, **k: None,
-        connect=lambda *a, **k: None,
-        loop_start=lambda *a, **k: None,
-        subscribe=lambda *a, **k: None,
-        publish=lambda *a, **k: types.SimpleNamespace(rc=0),
-    )
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 import status_page_v2
 import web_ui

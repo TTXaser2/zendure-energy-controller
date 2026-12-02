@@ -56,10 +56,16 @@ def test_storage_remaining_is_a_right_hand_detail_row_and_meter_stays_left():
     z_layout = html.index('<div class="zec-storage-layout zec-storage-layout-single">')
     z_meter = html.index('data-zec-row="zendure.power_meter"', z_layout)
     z_details = html.index('<div class="zec-storage-details">', z_layout)
-    z_remaining = html.index('data-zec-row="zendure.remaining"', z_layout)
+    z_remaining = html.index('data-zec-row="zendure.remaining.charge"', z_layout)
     assert z_meter < z_details < z_remaining
-    assert 'class="zec-detail-row zec-remaining-row" data-zec-row="zendure.remaining"' in html
-    assert 'class="zec-detail-row zec-remaining-row" data-zec-row="primary.remaining"' in html
+    for key in ("zendure", "primary"):
+        meter = html.index(f'data-zec-row="{key}.power_meter"')
+        details = html.index('<div class="zec-storage-details">', meter)
+        charge = html.index(f'data-zec-row="{key}.remaining.charge"', details)
+        discharge = html.index(f'data-zec-row="{key}.remaining.discharge"', charge)
+        assert meter < details < charge < discharge
+        assert html.count(f'data-zec-row="{key}.remaining.charge"') == 1
+        assert html.count(f'data-zec-row="{key}.remaining.discharge"') == 1
     assert 'class="zec-remaining-metric"' not in html
 
 
@@ -125,3 +131,28 @@ def test_mobile_settings_contract_prevents_unreachable_horizontal_content():
     assert "body.zec-settings-v2 .unit{min-width:0;width:max-content;max-width:100%" in css
     assert "body.zec-settings-v2 .field-issue" in css
     assert "overflow-wrap:anywhere" in css
+
+
+def test_status_read_does_not_create_operational_event_database(tmp_path):
+    from operational_events import read_recent_events
+    db = tmp_path / 'missing' / 'journal.sqlite3'
+    cfg = _cfg(OPERATIONAL_EVENTS_DB_PATH=str(db))
+    build_status_view_payload(cfg, _snap())
+    assert read_recent_events(cfg) == []
+    assert not db.parent.exists()
+
+
+def test_existing_operational_events_remain_readable_without_database_mutation(tmp_path):
+    import time
+    from contextlib import closing
+    from operational_events import OperationalEventJournal, read_recent_events
+    db = tmp_path / 'journal.sqlite3'
+    cfg = _cfg(OPERATIONAL_EVENTS_DB_PATH=str(db))
+    journal = OperationalEventJournal(lambda: cfg, ControllerState())
+    with closing(journal._connect()) as conn:
+        conn.execute("INSERT INTO operational_events(event_type,severity,title,detail,started_at,status) VALUES (?,?,?,?,?,?)", ('test_readonly','info','test title','test detail',time.time(),'open'))
+        conn.commit()
+    before = db.read_bytes()
+    items = read_recent_events(cfg)
+    assert len(items) == 1 and items[0]['title'] == 'test title'
+    assert db.read_bytes() == before

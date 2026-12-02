@@ -21,8 +21,26 @@
     $$(`[data-zec="${path}"]`).forEach(el => { el.hidden = !!hidden; });
   }
   function number(value) {
+    // Number(null), Number('') and Number(false) are zero, not valid telemetry.
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
     const n = Number(value);
     return Number.isFinite(n) ? n : null;
+  }
+  function validSoc(value) {
+    const n=number(value);
+    return n!==null && n>=0 && n<=100 ? n : null;
+  }
+  function uiDirection(value) {
+    const n=number(value);
+    if(n===null)return 'neutral';
+    const watts=Math.round(n);
+    return watts>30?'charge':watts< -30?'discharge':'neutral';
+  }
+  function nearNeutralText(value) {
+    const n=number(value);
+    if(n===null)return 'nicht verfügbar';
+    const watts=Math.round(n);
+    return watts===0?'neutral':Math.abs(watts)<=30?'nahe neutral':watts>0?'lädt':'entlädt';
   }
   function fmtPower(value) {
     const n = number(value);
@@ -33,6 +51,27 @@
     if (a >= 1_000_000) return `${sign}${(a / 1_000_000).toLocaleString('de-DE',{maximumFractionDigits:2})} MW`;
     if (a >= 1000) return `${sign}${(a / 1000).toLocaleString('de-DE',{minimumFractionDigits:a < 10000 ? 2 : 1,maximumFractionDigits:a < 10000 ? 2 : 1})} kW`;
     return `${sign}${Math.round(a).toLocaleString('de-DE')} W`;
+  }
+  function gridDirection(power){
+    const n=number(power);
+    return n===null?'unknown':n>50?'import':n< -50?'export':'neutral';
+  }
+  function setGridAppearance(power){
+    const el=$('.zec-grid-value');if(!el)return;
+    const state=gridDirection(power);
+    el.classList.toggle('is-import',state==='import');
+    // The former >500-W red mode was a conflicting structural-only rule.
+    el.classList.remove('is-import-high');
+    el.classList.toggle('is-neutral',state==='neutral');
+    el.classList.toggle('is-unknown',state==='unknown');
+  }
+  function gridDirectionText(power){
+    switch(gridDirection(power)){
+      case 'import':return 'Bezug aus Netz';
+      case 'export':return 'Einspeisung / Export';
+      case 'neutral':return 'ausgeglichen';
+      default:return 'Messwert nicht aktuell';
+    }
   }
   function fmtSoc(value) {
     const n = number(value);
@@ -66,7 +105,7 @@
     const errors=groups.open.filter(e=>e.severity==='error');
     const warnings=groups.open.filter(e=>e.severity==='warning');
     const footer=$('[data-lower="events"] .zec-card-footer');
-    if(footer)setDot(footer,errors.length?'bad':((warnings.length||groups.open.length||restrictions.length)?'warn':'ok'));
+    if(footer)setDot(footer,errors.length?'bad':((warnings.length||restrictions.length)?'warn':(groups.open.length?'info':'ok')));
     if(errors.length){
       text('events.footer',`${errors.length} offene Störung${errors.length===1?'':'en'} · ${errors[0].title||'Details oben'}`);
     }else if(warnings.length){
@@ -112,13 +151,13 @@
   function setRing(key, soc, tone='ok') {
     const ring = $(`[data-ring="${key}"]`);
     if (!ring) return;
-    const n = number(soc);
-    ring.style.setProperty('--soc', n === null ? 0 : Math.max(0, Math.min(100, n)));
+    const n = validSoc(soc);
+    ring.style.setProperty('--soc', n === null ? 0 : n);
     ring.classList.toggle('is-unknown', n === null);
     ring.classList.toggle('is-warn', tone === 'warn');
     ring.classList.toggle('is-bad', tone === 'bad');
     const value = $('.zec-soc-ring-inner strong', ring);
-    if (value) value.textContent = fmtSoc(soc);
+    if (value) value.textContent = fmtSoc(n);
   }
 
   function updateSystemMenu(system) {
@@ -148,25 +187,50 @@
     const d = document.createElement('div'); d.textContent = String(v ?? ''); return d.innerHTML;
   }
 
+  function remainingText(soc, limit, capacity, direction) {
+    const measured=validSoc(soc), bound=validSoc(limit);
+    if(measured===null || bound===null)return '—';
+    const points=Math.max(0,direction==='charge'?bound-measured:measured-bound);
+    const cap=number(capacity);
+    const kwh=cap!==null && cap>0 ? (points*cap/100).toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2})+' kWh' : '—';
+    return `${Math.round(points).toLocaleString('de-DE')} % · ${kwh}`;
+  }
+  function renderRemainingPair(key, soc, meta) {
+    if(!meta)return;
+    text(`${key}.remaining_charge`,remainingText(soc,meta.soc_max_percent,meta.capacity_kwh,'charge'));
+    text(`${key}.remaining_discharge`,remainingText(soc,meta.soc_min_percent,meta.capacity_kwh,'discharge'));
+  }
+  function renderPowerMeter(key, power, maxCharge, maxDischarge) {
+    const el=$(`[data-zec-row="${key}.power_meter"]`);
+    if(!el)return;
+    const chargeMax=number(maxCharge),dischargeMax=number(maxDischarge),actual=number(power);
+    const direction=uiDirection(actual);
+    const availableMax=direction==='charge'?chargeMax:direction==='discharge'?dischargeMax:(chargeMax>0?chargeMax:dischargeMax);
+    const canShow=availableMax!==null && availableMax>0;
+    // Even a stale or neutral power reading leaves the scale's track visible.
+    el.hidden=!canShow;
+    el.classList.toggle('is-charge',direction==='charge' && actual!==null);
+    el.classList.toggle('is-discharge',direction==='discharge' && actual!==null);
+    el.classList.toggle('is-neutral',direction==='neutral' || actual===null);
+    const percent=canShow && actual!==null && direction!=='neutral'?100*Math.abs(actual)/availableMax:0;
+    el.style.setProperty('--power-fill',`${Math.min(100,Math.max(0,percent))}%`);
+    text(`${key}.power_meter_label`,direction==='charge'?'Ladeleistung':direction==='discharge'?'Entladeleistung':'Leistung');
+    text(`${key}.power_meter_text`,actual===null?'—':canShow?`${fmtPower(Math.abs(actual))} / ${fmtPower(availableMax)}`:'—');
+  }
   function updateStorageMetrics(key,data){
-    const remainingRow=$(`[data-zec-row="${key}.remaining"]`);
+    // Structural snapshots provide capacities and boundaries; live samples
+    // independently supply SoC and power without extra hardware polling.
+    const pair=data?.remaining_pair||{};
+    text(`${key}.remaining_charge`,pair.charge?.text||'—');
+    text(`${key}.remaining_discharge`,pair.discharge?.text||'—');
     const limitRow=$(`[data-zec-row="${key}.soc_limit"]`);
-    const meter=$(`[data-zec-row="${key}.power_meter"]`);
-    const showRemaining=Boolean(data?.remaining_visible);
-    if(remainingRow)remainingRow.hidden=!showRemaining;
-    // SOC upper/lower boundary is always visible even when remaining kWh
-    // cannot be computed; an unknown value is rendered as an em dash.
     if(limitRow)limitRow.hidden=false;
-    if(meter){
-      const visible=Boolean(data?.power_meter_visible); meter.hidden=!visible;
-      const direction=String(data?.power_meter_direction||'neutral');
-      meter.classList.toggle('is-charge',direction==='charge');
-      meter.classList.toggle('is-discharge',direction==='discharge');
-      const percent=Math.max(0,Math.min(100,Number(data?.power_meter_percent)||0));
-      meter.style.setProperty('--power-fill',`${percent}%`);
-      text(`${key}.power_meter_label`,direction==='discharge'?'Entladeleistung':'Ladeleistung');
-      text(`${key}.power_meter_text`,data?.power_meter_text||'');
-    }
+    renderPowerMeter(key,data?.actual_raw,data?.power_meter_max_charge_w ?? data?.max_charge_w,
+                     data?.power_meter_max_discharge_w ?? data?.max_discharge_w);
+    // Older status payloads have only a direction-specific max: retain its
+    // recorded meter scale until fresh independent telemetry is received.
+    const el=$(`[data-zec-row="${key}.power_meter"]`);
+    if(el && !data?.power_meter_visible && !data?.max_charge_w && !data?.max_discharge_w)el.hidden=true;
   }
 
   function applyStatus(p) {
@@ -174,17 +238,16 @@
     updateSystemMenu(p.system);
     text('server_time', p.server_time);
 
-    text('grid.value', p.grid?.value);
-    text('grid.status', p.grid?.status);
-    text('grid.source', p.grid?.source);
-    text('grid.freshness_text', p.grid?.freshness_text);
-    const gv = $('.zec-grid-value');
-    if (gv) {
-      gv.classList.toggle('is-import', p.grid?.tone === 'warn');
-      gv.classList.toggle('is-import-high', p.grid?.tone === 'bad');
-      gv.classList.toggle('is-unknown', p.grid?.tone === 'unknown');
+    // Structural refresh must never overwrite the latest independent 1-s
+    // power/health display (including valid -> stale transitions).
+    if(!lastLiveStatus){
+      text('grid.value',p.grid?.value);
+      text('grid.status',p.grid?.status);
+      text('grid.source',p.grid?.source);
+      text('grid.freshness_text',p.grid?.freshness_text);
+      setGridAppearance(p.grid?.valid===false?null:p.grid?.value_raw);
+      const gf=$('[data-card="grid"] .zec-card-footer');if(gf)setDot(gf,p.grid?.source_tone||'unknown');
     }
-    const gf = $('[data-card="grid"] .zec-card-footer'); if (gf) setDot(gf, p.grid?.tone);
 
     text('mode.mode', p.mode?.mode);
     text('mode.text', p.mode?.text);
@@ -204,8 +267,7 @@
 
     text('zendure.actual', p.zendure?.actual);
     text('zendure.state', p.zendure?.units?.[0]?.state_text);
-    text('zendure.remaining_label', p.zendure?.remaining_label);
-    text('zendure.remaining_text', p.zendure?.remaining_text);
+    // K05a: the two independent remaining-energy lines are rendered together.
     text('zendure.soc_limit_label', p.zendure?.soc_limit_label);
     text('zendure.soc_limit_text', p.zendure?.soc_limit_text);
     text('zendure.max_soc_text', p.zendure?.max_soc_text);
@@ -218,6 +280,9 @@
       careBox.classList.add(['ok','warn','bad'].includes(care.tone)?`is-${care.tone}`:'is-unknown');
       text('zendure.care.title',`${care.tone==='warn'||care.tone==='bad'?'⚠ ':'🛡 '}${care.title==='Schutz aktiv'?'Battery Care · ':''}${care.title||''}`);
       text('zendure.care.detail',care.detail||'');
+      // B01: the age is historical evidence, not an SOC/control claim.
+      const lastFull=$('[data-zec-care-full-soc]');
+      if(lastFull){ lastFull.hidden=!care.full_soc_line; lastFull.textContent=care.full_soc_line||''; }
     }
     text('zendure.system_soc_text', p.zendure?.system_soc_text);
     text('zendure.source', p.zendure?.source);
@@ -247,7 +312,7 @@
     }
     const zf = $('[data-card="zendure"] .zec-card-footer'); if (zf) setDot(zf, p.zendure?.tone);
 
-    setRing('primary', p.primary?.soc, p.primary?.tone);
+    setRing('primary',p.primary?.soc_valid===false?null:p.primary?.soc,p.primary?.tone);
     text('primary.name', p.primary?.name || 'Primärspeicher');
     text('primary.actual', p.primary?.actual);
     text('primary.status', p.primary?.status);
@@ -258,8 +323,7 @@
     text('primary.freshness_text', p.primary?.freshness_text);
     text('primary.discharge_floor_text', p.primary?.discharge_floor_text);
     text('primary.usable_soc_text', p.primary?.usable_soc_text);
-    text('primary.remaining_label', p.primary?.remaining_label);
-    text('primary.remaining_text', p.primary?.remaining_text);
+    // K05a is shared between primary and Zendure without direction switching.
     text('primary.soc_limit_label', p.primary?.soc_limit_label);
     text('primary.soc_limit_text', p.primary?.soc_limit_text);
     updateStorageMetrics('primary', p.primary||{});
@@ -314,11 +378,21 @@
     const swapIn=number(p.resources?.swap_in_bytes_per_s),swapOut=number(p.resources?.swap_out_bytes_per_s);
     text('resources.swap_activity_text',swapIn===null||swapOut===null?'wird ermittelt …':`${fmtBytes(swapIn)}/s hinein · ${fmtBytes(swapOut)}/s hinaus`);
     text('resources.uptime_text',fmtDuration(p.resources?.system_uptime_s));
-    const th=p.resources?.throttling||{}; text('resources.throttle_text',(th.current?.length?`Aktuell: ${th.current.join(', ')}`:(th.historic?.length?`Seit Systemstart: ${th.historic.join(', ')}`:(th.available?'Nein':'Status nicht verfügbar'))));
+    const th=p.resources?.throttling||{};
+    const throttleFresh=p.resources?.throttling_fresh===true;
+    const throttleStale=p.resources?.throttling_stale===true;
+    const throttleNotes=[];
+    if(throttleFresh && th.current?.length)throttleNotes.push(`Aktuell: ${th.current.join(', ')}`);
+    else if(throttleStale && th.current?.length)throttleNotes.push(`Zuletzt gemeldet: ${th.current.join(', ')}`);
+    if(th.historic?.length)throttleNotes.push(`Seit Systemstart: ${th.historic.join(', ')}`);
+    if(!throttleFresh)throttleNotes.push(throttleStale?'Status nicht aktuell':'Status nicht verfügbar');
+    text('resources.throttle_text',throttleNotes.join(' · ') || 'Nein');
     meter('resources.cpu',p.resources?.cpu_percent,p.resources?.tone);meter('resources.ram',p.resources?.ram_used_percent,p.resources?.tone);meter('resources.temp',number(p.resources?.temperature_c)==null?0:Math.max(0,Math.min(100,(p.resources.temperature_c-30)/55*100)),p.resources?.tone);
     text('resources.status',p.resources?.status);const rf=$('[data-lower="resources"] .zec-card-footer');if(rf)setDot(rf,p.resources?.tone);
 
     ['rule','broker','mqtt','api','api_worker_text','api_request_text','api_apply_text','effect','loop_text','analysis'].forEach(k=>text(`diag.${k}`,p.diag?.[k]));
+    const manufacturer=p.diag?.manufacturer_soc_status||{};
+    text('diag.manufacturer_soc_status',manufacturer.label||'Unbekannt · Keine Beobachtung');
     text('diag.cycle_meta',p.diag?.cycle_meta_text);
     text('diag.sqlite_text',fmtMs(p.diag?.sqlite_ms));
     text('diag.slowest_text',`${p.diag?.slowest_step||'—'} · ${fmtMs(p.diag?.slowest_ms)}`);text('diag.uptime_text',fmtDuration(p.diag?.controller_uptime_s));
@@ -344,6 +418,12 @@
       if(p.diag?.timing_stats) Object.entries(labels).forEach(([key,label])=>{const st=p.diag.timing_stats[key];if(st)stats.push({label,value:`Mittel ${fmtMs(st.mean_ms)} · P95 ${fmtMs(st.p95_ms)} · Max ${fmtMs(st.max_ms)} · ${st.samples} Werte`});});
       const lastAttempt=number(p.diag?.api_last_attempt_age_s)===null?'—':`${p.diag?.api_latest_attempt_ok===true?'erfolgreich':(p.diag?.api_latest_attempt_ok===false?'fehlgeschlagen':'offen')} vor ${number(p.diag?.api_last_attempt_age_s).toLocaleString('de-DE',{maximumFractionDigits:1})} s`;
       const lastSuccess=number(p.diag?.api_last_success_age_s)===null?'noch keiner':`vor ${number(p.diag?.api_last_success_age_s).toLocaleString('de-DE',{maximumFractionDigits:1})} s`;
+      const ageText=value=>number(value)===null?'Alter unbekannt':`Alter ${number(value).toLocaleString('de-DE',{maximumFractionDigits:3})} s`;
+      const selectedText=obs=>`${obs?.source==='UNKNOWN'||!obs?.source?'Quelle unbekannt':obs.source} · ${obs?.current?'aktuell':'nicht aktuell'} · ${ageText(obs?.age_s)}`;
+      const recovery=p.diag?.mqtt_recovery||{};
+      const recoveryCount=value=>number(value)===null?'unbekannt':(value===2?'mindestens 2':String(value));
+      const readback=p.diag?.readback_evidence||{};
+      const readbackText=obs=>!obs?'keine Beobachtung':`${obs.value??'ungültig'} · ${obs.retained?'Retained, kein Live-Nachweis':(obs.fresh_observation?'aktuell':(obs.valid?'nicht aktuell':'ungültig'))} · ${ageText(obs.age_s)}${obs.identity_bound?'':' · Identität unbelegt'}`;
       const sections=[
         {title:'Aktueller Regelzyklus',rows:[
           {label:'Aktiver Durchlauf',value:fmtMs(p.diag?.loop_ms)},
@@ -360,8 +440,42 @@
           {label:'HTTP-Request',value:`${fmtMs(p.diag?.api_last_request_duration_ms)} · asynchron`},
           {label:'Snapshotübernahme',value:`${fmtMs(p.diag?.api_snapshot_apply_ms)} · synchron`},
           {label:'Fehler / Backoff',value:`${Number(p.diag?.api_consecutive_errors||0)} · ${Number(p.diag?.api_backoff_remaining_s||0).toLocaleString('de-DE',{maximumFractionDigits:1})} s · ${p.diag?.api_error_code||'NONE'}`},
-          {label:'Telemetriequelle',value:`${p.diag?.api_telemetry_source||'—'}${p.diag?.api_fallback_active?' · API-Fallback aktiv':''}`}
+          {label:'Geräteidentität',value:p.diag?.api_identity_status||'UNKNOWN'}
         ]},
+        {title:'Selektierte Telemetrie',rows:[
+          {label:'SOC',value:selectedText(p.diag?.selected_telemetry?.soc)},
+          {label:'AC-Leistung',value:selectedText(p.diag?.selected_telemetry?.ac)},
+          {label:'Brokertransport',value:p.diag?.broker||'—'},
+          {label:'MQTT-Gerätegruppen',value:p.diag?.mqtt||'—'},
+          {label:'Betriebsjournal',value:recovery.incident_text||'Kein Incidentnachweis im Journal'},
+          {label:'Commandtransport',value:`${p.diag?.command_transport?.available===true?'verfügbar':'nicht bestätigt verfügbar'} · ${p.diag?.command_transport?.fresh===true?'aktuell':'nicht bestätigt aktuell'} · ${p.diag?.command_transport?.valid===true?'gültig':'Gültigkeit nicht bestätigt'} · ${ageText(p.diag?.command_transport?.age_s)}`},
+          {label:'Physische Wirkung',value:p.diag?.effect||'nicht bewertbar'}
+        ]},
+        {title:'Stabile MQTT-Recovery',rows:[
+          {label:'Evidenzstufe',value:recovery.label||'Stabilität nicht belegt'},
+          {label:'Beobachtungsalter kritischer Gruppen',value:ageText(recovery.critical_age_s)},
+          {label:'Kontinuierlicher Live-Empfang',value:number(recovery.continuous_s)===null?'—':`${number(recovery.continuous_s).toLocaleString('de-DE',{maximumFractionDigits:1})} s`},
+          {label:'Erforderliche Dauer / Aktualitätsgrenze',value:number(recovery.required_s)===null?'—':`${recovery.required_s} s`},
+          {label:'Unabhängige SOC-Beobachtungen',value:recoveryCount(recovery.distinct_group_observations_min2?.soc)},
+          {label:'Unabhängige AC-Gruppenbeobachtungen',value:recoveryCount(recovery.distinct_group_observations_min2?.headunit_power)},
+          {label:'Diagnosegrund',value:recovery.reason_text||'Kein belastbarer Nachweis'}
+        ],notes:['Incident-Auflösung nach 6 s ist noch kein stabiler Recovery-Nachweis. Der Nachweis benötigt kontinuierlich aktuelle kritische MQTT-Gruppen und mindestens zwei unabhängige Live-Beobachtungen je Gruppe. Kein Nachweis für Command-Freigabe oder physische Gerätewirkung.']},
+        {title:'Hersteller-SOC-Status (Beobachtung)',rows:[
+          {label:'Normierter Zustand',value:manufacturer.status||'UNKNOWN'},
+          {label:'Rohwert',value:manufacturer.raw??(manufacturer.raw_redacted?'redigiert':'—')},
+          {label:'Quelle / Gültigkeit',value:`${manufacturer.source||'unbekannt'} · ${manufacturer.validity||'MISSING'}`},
+          {label:'Aktualität',value:`${manufacturer.fresh===true?'aktuell':'nicht bestätigt aktuell'} · ${ageText(manufacturer.age_s)}`},
+          {label:'Beobachtet am',value:number(manufacturer.observed_at_epoch_s)===null?'—':new Date(manufacturer.observed_at_epoch_s*1000).toLocaleString('de-DE')},
+          {label:'Mapping',value:manufacturer.mapping_provenance||'NO_VERIFIED_DEVICE_FIRMWARE_MAPPING'},
+          {label:'Rohwertprovenienz',value:manufacturer.payload_evidence||'unbekannt'},
+          {label:'Historie',value:manufacturer.history_status||'UNKNOWN_HISTORY'}
+        ],notes:['Nur Beobachtung; kein bestätigter Hersteller-Kalibrierzustand oder Nachweis einer AC-Ladung. Keine Änderung der Regelung. Das Journal enthält beobachtete Einzelereignisse, keine lückenlose Historie.']},
+        {title:'Geräte-Readback (Diagnose)',rows:[
+          {label:'Kern-Readback-Qualität',value:readback.quality||'UNKNOWN'},
+          {label:'Aktualitätsgrenze',value:number(readback.max_age_s)===null?'—':`${readback.max_age_s} s`},
+          {label:'Konflikte',value:readback.conflicts?.length?readback.conflicts.join(', '):'keine beobachtet'},
+          ...Object.entries(readback.properties||{}).map(([key,record])=>({label:key,value:`MQTT: ${readbackText(record.sources?.MQTT)} | HTTP: ${readbackText(record.sources?.HTTP)} | Auswahl: ${record.selected?.source||'UNKNOWN'} · ${{CURRENT:'aktuell',CONFLICT:'widersprüchlich',NOT_CURRENT_OR_UNBOUND:'nicht aktuell / unbelegt'}[record.selected?.qualification]||'unbelegt'} · ${ageText(record.selected?.age_s)}`}))
+        ],notes:['Rohbeobachtungen und qualifizierte Auswahl werden getrennt gezeigt. Die Anzeige allein ist keine Command-Freigabe und kein Nachweis physischer Wirkung.']},
         {title:'Produktive Instanz',rows:[
           {label:'Owner',value:p.diag?.instance_owner_active?'aktiv · exklusiv':'nicht bestätigt'},
           {label:'Prozess',value:p.diag?.instance_owner_pid?`PID ${p.diag.instance_owner_pid}`:'—'},
@@ -374,9 +488,14 @@
       ];
       diagInfo.dataset.infoStructured=JSON.stringify({sections});
       diagInfo.dataset.infoText='';
+      // Open diagnostic details must use the same snapshot as the compact
+      // status row. Refresh in place without resetting the reader's scroll.
+      if(infoPopoverController?.isCurrent(diagInfo))infoPopoverController.refresh(diagInfo,{preserveScroll:true});
     }
-    const chain={rule:p.diag?.rule_tone||'unknown',mqtt:p.diag?.broker_tone||p.diag?.mqtt_tone||'unknown',api:p.diag?.api_tone||'unknown',effect:p.diag?.effect_tone||'unknown'};Object.entries(chain).forEach(([k,v])=>{const el=$(`[data-chain="${k}"]`);if(el)el.className=v;});
-    const diagTone=p.diag?.cycle_slow_warning?'bad':(Object.values(chain).includes('bad')?'bad':(Object.values(chain).includes('warn')?'warn':'ok'));const df=$('[data-lower="diagnostics"] .zec-card-footer');if(df)setDot(df,diagTone);text('diag.footer',p.diag?.cycle_slow_warning?'Aktiver Controller-Durchlauf überschreitet die Slow-Cycle-Warnschwelle':(diagTone==='ok'?'Controller und Schnittstellen aktuell':(diagTone==='warn'?'Controller oder Schnittstelle eingeschränkt':'Controller oder Schnittstelle gestört')));
+    const summary=p.diag?.diagnostic_summary||{};
+    const chain=summary.chain||{};
+    ['rule','mqtt','api','effect'].forEach(k=>{const el=$(`[data-chain="${k}"]`);if(el)el.className=['ok','warn','bad','unknown'].includes(chain[k])?chain[k]:'unknown';});
+    const diagTone=['ok','warn','bad','unknown'].includes(summary.tone)?summary.tone:'unknown';const df=$('[data-lower="diagnostics"] .zec-card-footer');if(df)setDot(df,diagTone);text('diag.footer',summary.text||'Diagnose nicht vollständig belegt');
     renderEvents(p.events);
   }
 
@@ -426,12 +545,25 @@
       this.hoverX=Math.max(0,Math.min(rect.width,e.clientX-rect.left)); this.draw();
     }
     showTooltip(html,x,y) {
-      this.tooltip.innerHTML=html; this.tooltip.hidden=false;
-      const wrap=this.canvas.parentElement.getBoundingClientRect(); const tip=this.tooltip.getBoundingClientRect();
-      let left=x+12, top=y-tip.height-10;
-      if(left+tip.width>wrap.width-4)left=x-tip.width-12;
-      if(top<2)top=y+12;
-      this.tooltip.style.left=`${Math.max(2,left)}px`; this.tooltip.style.top=`${Math.max(2,top)}px`;
+      this.tooltip.innerHTML=html;this.tooltip.hidden=false;
+      this.tooltip.dataset.zecFloating='false';
+      const wrap=this.canvas.parentElement.getBoundingClientRect(),tip=this.tooltip.getBoundingClientRect(),gap=28,pad=4;
+      const rightFits=x+gap+tip.width<=wrap.width-pad,leftFits=x-gap-tip.width>=pad;
+      if(rightFits||leftFits){
+        const left=rightFits?x+gap:x-gap-tip.width;
+        let top=y-tip.height-10;if(top<pad)top=y+12;
+        this.tooltip.style.left=`${left}px`;this.tooltip.style.top=`${Math.max(pad,Math.min(top,wrap.height-tip.height-pad))}px`;
+        return;
+      }
+      // Mini status cards are too narrow for a side popup. Float wholly outside
+      // the plot (without adding height to a status card or crossing its cursor).
+      this.tooltip.dataset.zecFloating='true';
+      const viewportWidth=window.innerWidth,viewportHeight=window.innerHeight;
+      const left=Math.max(pad,Math.min(wrap.left+(wrap.width-tip.width)/2,viewportWidth-tip.width-pad));
+      const above=wrap.top-tip.height-8,below=wrap.bottom+8;
+      const useAbove=above>=pad||(below+tip.height>viewportHeight-pad&&above>viewportHeight-below-tip.height);
+      this.tooltip.style.left=`${left}px`;
+      this.tooltip.style.top=`${Math.max(pad,Math.min(useAbove?above:below,viewportHeight-tip.height-pad))}px`;
     }
   }
 
@@ -511,10 +643,21 @@
   }
 
   class SocDayChart extends CanvasChart {
-    constructor(canvas,tooltip){super(canvas,tooltip);this.mobileDetails=$('#storageSocMobileDetails');this.mobileQuery=window.matchMedia('(max-width:620px)');this.mobileQuery.addEventListener?.('change',()=>{if(!this.mobileQuery.matches&&this.mobileDetails)this.mobileDetails.hidden=true;this.draw();});}
+    constructor(canvas,tooltip){super(canvas,tooltip);this.mobileDetails=$('#storageSocMobileDetails');this.mobileQuery=window.matchMedia('(max-width:620px)');this.hoverY=null;this.tooltipSide='above';this.mobileQuery.addEventListener?.('change',()=>{if(!this.mobileQuery.matches&&this.mobileDetails)this.mobileDetails.hidden=true;this.draw();});}
+    // G02/D1: vertical pointer motion changes only the panel side, never the X-selected sample.
+    onMove(e){
+      if(!this.payload)return;
+      const rect=this.canvas.getBoundingClientRect();
+      this.hoverX=Math.max(0,Math.min(rect.width,e.clientX-rect.left));
+      this.hoverY=Math.max(0,Math.min(rect.height,e.clientY-rect.top));
+      const ratio=rect.height>0?this.hoverY/rect.height:.5;
+      if(this.tooltipSide==='above'&&ratio<.42)this.tooltipSide='below';
+      else if(this.tooltipSide==='below'&&ratio>.58)this.tooltipSide='above';
+      this.draw();
+    }
     setData(payload){this.payload=payload||{points:[]};this.kind='soc';this.drawLegend();this.draw();}
     clear(date=''){
-      this.hoverX=null;
+      this.hoverX=null;this.hoverY=null;
       if(this.tooltip)this.tooltip.hidden=true;
       if(this.mobileDetails){this.mobileDetails.hidden=true;this.mobileDetails.innerHTML='';}
       this.payload={date,points:[],zendure_unit_count:1,primary_storage_present:true,config_segments:[]};
@@ -523,18 +666,33 @@
     setCareDetails(enabled){this.careDetails=enabled===true;this.drawLegend();this.draw();}
     careLines(){return Array.isArray(this.payload?.care_graph_lines)?this.payload.care_graph_lines.filter(item=>(item.kind==='configured_seasonal_auto_policy'||item.kind==='configured_seasonal_night_policy')):[];}
     careMarkers(){return this.careDetails&&Array.isArray(this.payload?.care_graph_events?.items)?this.payload.care_graph_events.items:[];}
-    showSocDetails(html,x,y){
-      if(this.mobileQuery.matches&&this.mobileDetails){this.tooltip.hidden=true;this.mobileDetails.innerHTML=html;this.mobileDetails.hidden=false;return;}
-      if(this.mobileDetails)this.mobileDetails.hidden=true;
-      this.showTooltip(html,x,y);
+    showSocDetails(html,x){
+      if(this.mobileQuery.matches&&this.mobileDetails){this.tooltip.hidden=true;this.mobileDetails.classList.remove('is-graph-docked');this.mobileDetails.innerHTML=html;this.mobileDetails.hidden=false;return;}
+      if(this.mobileDetails){this.mobileDetails.hidden=true;this.mobileDetails.classList.remove('is-graph-docked');}
+      this.tooltip.innerHTML=html;this.tooltip.hidden=false;
+      const wrap=this.canvas.parentElement.getBoundingClientRect(),tip=this.tooltip.getBoundingClientRect(),gap=28,pad=3;
+      const leftMin=Math.max(pad,pad-wrap.left),leftMax=Math.min(wrap.width-tip.width-pad,window.innerWidth-wrap.left-tip.width-pad);
+      const right=x+gap,left=x-gap-tip.width;
+      const rightFits=right<=leftMax,leftFits=left>=leftMin;
+      if(!rightFits&&!leftFits&&this.mobileDetails){
+        // 621px+ intermediate viewports: no side fits; keep the selected line clear.
+        this.tooltip.hidden=true;this.mobileDetails.classList.add('is-graph-docked');this.mobileDetails.innerHTML=html;this.mobileDetails.hidden=false;return;
+      }
+      const topMin=Math.max(pad,pad-wrap.top),topMax=Math.min(wrap.height-tip.height-pad,window.innerHeight-wrap.top-tip.height-pad);
+      const preferredTop=this.tooltipSide==='above'?pad:wrap.height-tip.height-pad;
+      this.tooltip.style.left=`${rightFits?right:left}px`;
+      this.tooltip.style.top=`${Math.max(topMin,Math.min(preferredTop,Math.max(topMin,topMax)))}px`;
     }
     series(){
-      const p=this.payload||{}; const colors=[css('--zec-green'),css('--zec-blue'),'#ef5f75'];
-      const defs=[];
+      const p=this.payload||{},colors=[css('--zec-green'),css('--zec-blue'),'#ef5f75'],defs=[];
       const count=Number(p.zendure_unit_count||1);
-      if(count>1){defs.push({key:'zendure_unit_1_soc',label:p.unit_labels?.[0]||'Zendure 1',color:colors[0]});defs.push({key:'zendure_unit_2_soc',label:p.unit_labels?.[1]||'Zendure 2',color:colors[1]});}
-      else defs.push({key:'zendure_soc',label:'Zendure',color:colors[0]});
-      if(p.primary_storage_present!==false)defs.push({key:'primary_soc',label:p.primary_storage_display_name||'Primärspeicher',color:colors[2]});
+      if(count>1){
+        defs.push({key:'zendure_unit_1_soc',powerKey:'zendure_unit_1_power_w',label:p.unit_labels?.[0]||'Zendure 1',color:colors[0]});
+        defs.push({key:'zendure_unit_2_soc',powerKey:'zendure_unit_2_power_w',label:p.unit_labels?.[1]||'Zendure 2',color:colors[1]});
+      }else{
+        defs.push({key:'zendure_soc',powerKey:'zendure_power_w',label:document.querySelector('.zec-zendure-card .zec-card-title h2')?.textContent?.trim()||'Zendure',color:colors[0]});
+      }
+      if(p.primary_storage_present!==false)defs.push({key:'primary_soc',powerKey:'primary_power_w',label:p.primary_storage_display_name||document.querySelector('.zec-primary-card .zec-card-title h2')?.textContent?.trim()||'Primärspeicher',color:colors[2]});
       return defs;
     }
     configSegments(){
@@ -548,6 +706,12 @@
       const legend=$('#storageSocLegend');if(!legend)return;
       const p=this.payload||{},segments=this.configSegments();
       const entries=this.series().map(s=>`<span class="zec-legend-item"><i class="zec-legend-line" style="background:${s.color}"></i>${escapeHtml(s.label)}</span>`);
+      const qualityKinds=new Set();
+      this.series().filter(s=>s.key.startsWith('zendure_')).forEach(s=>(p.points||[]).forEach(pt=>{
+        if(validSoc(pt[s.key])!==null)qualityKinds.add(this.socQuality(pt,s.key));
+      }));
+      if(qualityKinds.has('unknown'))entries.push('<span class="zec-legend-item">○ Zendure-SoC nicht bewertet</span>');
+      if(qualityKinds.has('invalid'))entries.push('<span class="zec-legend-item">× Zendure-SoC ungültig</span>');
       const adjacentValues=values=>values.filter((value,index)=>index===0||value!==values[index-1]);
       const uniqueValues=key=>adjacentValues(segments.filter(s=>s.known!==false).map(s=>number(s[key])).filter(v=>v!==null));
       [['max_soc','Max-SOC'],['reserve_soc','Nachtreserve'],['min_soc','Min-SOC']].forEach(([key,label])=>{
@@ -571,6 +735,42 @@
       if(segments.some(s=>s.known===false))entries.push('<span class="zec-legend-item">Historische Konfiguration teilweise nicht verfügbar</span>');
       if(p.is_today)entries.push('<span class="zec-legend-item"><i class="zec-legend-line is-now"></i>Jetzt</span>');
       legend.innerHTML=entries.join('');
+    }
+    socQuality(point,key){
+      // Primary-storage evidence has a separate contract; do not borrow
+      // Zendure flags for it or change its established display semantics.
+      if(!key.startsWith('zendure_'))return 'separate';
+      const flag=point[`${key}_valid`];
+      return flag===true?'valid':flag===false?'invalid':'unknown';
+    }
+    socTooltipValue(point,key){
+      const value=fmtSoc(point[key]),quality=this.socQuality(point,key);
+      return quality==='invalid'?`${value} · ungültig`:quality==='unknown'?`${value} · nicht bewertet`:value;
+    }
+    drawSocSampleMarker(ctx,point,series,x,y,highlight=false){
+      const value=validSoc(point[series.key]),minute=number(point.minute);
+      if(value===null||minute===null)return;
+      const quality=this.socQuality(point,series.key),px=x(minute),py=y(value),r=highlight?3.5:1.8;
+      ctx.strokeStyle=series.color;ctx.fillStyle=series.color;ctx.lineWidth=1;ctx.beginPath();
+      if(quality==='invalid'){
+        ctx.moveTo(px-r,py-r);ctx.lineTo(px+r,py+r);ctx.moveTo(px-r,py+r);ctx.lineTo(px+r,py-r);ctx.stroke();
+      }else{
+        ctx.arc(px,py,r,0,Math.PI*2);
+        if(quality==='unknown')ctx.stroke();else ctx.fill();
+      }
+    }
+    drawSocSeries(ctx,points,series,x,y,protectedLevels){
+      const raw=points.map(pt=>{
+        const quality=this.socQuality(pt,series.key);
+        return {minute:number(pt.minute),value:quality==='valid'||quality==='separate'?validSoc(pt[series.key]):null};
+      });
+      this.drawQuantizedSocLine(ctx,raw,series.color,x,y,protectedLevels);
+      // Unknown/invalid readings are isolated raw markers, never interpolated
+      // or included in the visual quantization reconstruction.
+      points.forEach(pt=>{
+        const quality=this.socQuality(pt,series.key);
+        if(quality==='invalid'||quality==='unknown')this.drawSocSampleMarker(ctx,pt,series,x,y);
+      });
     }
     splitSocSegments(rawPoints){
       const segments=[];let current=[];
@@ -675,14 +875,48 @@
       }
       const series=this.series();
       const protectedLevels=configSegments.flatMap(s=>[s.min_soc,s.max_soc,s.reserve_soc]).concat([0,100]);
-      series.forEach(s=>{const raw=points.map(pt=>({minute:number(pt.minute),value:number(pt[s.key])}));this.drawQuantizedSocLine(ctx,raw,s.color,x,y,protectedLevels);});
+      series.forEach(s=>this.drawSocSeries(ctx,points,s,x,y,protectedLevels));
       if(p.is_today){const now=new Date();const minute=now.getHours()*60+now.getMinutes();ctx.strokeStyle=css('--zec-blue');ctx.setLineDash([2,4]);ctx.beginPath();ctx.moveTo(x(minute),pad.t);ctx.lineTo(x(minute),h-pad.b);ctx.stroke();ctx.setLineDash([]);}
-      if(this.hoverX!==null&&points.length){const minute=Math.max(0,Math.min(1440,Math.round((this.hoverX-pad.l)/pw*1440)));let nearest=points[0],dist=Infinity;points.forEach(pt=>{const d=Math.abs(Number(pt.minute)-minute);if(d<dist){dist=d;nearest=pt;}});const px=x(nearest.minute);ctx.strokeStyle=css('--zec-blue');ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(px,pad.t);ctx.lineTo(px,h-pad.b);ctx.stroke();series.forEach(s=>{const v=number(nearest[s.key]);if(v===null)return;ctx.fillStyle=s.color;ctx.beginPath();ctx.arc(px,y(v),3.5,0,Math.PI*2);ctx.fill();});const rows=series.map(s=>`<div class="zec-chart-tooltip-row"><span>${escapeHtml(s.label)}</span><b>${escapeHtml(fmtSoc(nearest[s.key]))}</b></div>`).join('');const reason=fmtReason(nearest.reason);const reasonRow=reason?`<div class="zec-chart-tooltip-row"><span>Grund</span><b>${escapeHtml(reason)}</b></div>`:'';const primaryName=p.primary_storage_display_name||'Primärspeicher';const primaryPowerRow=p.primary_storage_present!==false?`<div class="zec-chart-tooltip-row"><span>${escapeHtml(primaryName)}</span><b>${escapeHtml(fmtPower(nearest.primary_power_w))}</b></div>`:'';const cfgSeg=this.configAt(Number(nearest.minute));const careAt=this.careLines().find(item=>Number(nearest.minute)>=Number(item.start_minute)&&Number(nearest.minute)<Number(item.end_minute));
-        const careRow=careAt?`<div class="zec-chart-tooltip-row"><span>${careAt.kind==='configured_seasonal_night_policy'?'Care NIGHT-Untergrenze':'Care AUTO-Untergrenze'}</span><b>${escapeHtml(fmtSoc(careAt.effective_discharge_floor_soc))} (rekonstruierte Policy)</b></div>${this.careDetails?`<div class="zec-chart-tooltip-row"><span>Care Netzpflege / Notladung</span><b>${escapeHtml(fmtSoc(careAt.grid_trigger_soc))} / ${escapeHtml(fmtSoc(careAt.emergency_soc))}</b></div>`:''}`:'';
+      if(this.hoverX!==null&&points.length){
+        const minute=Math.max(0,Math.min(1440,Math.round((this.hoverX-pad.l)/pw*1440)));
+        let nearest=points[0],dist=Infinity;
+        points.forEach(pt=>{const d=Math.abs(Number(pt.minute)-minute);if(d<dist){dist=d;nearest=pt;}});
+        const px=x(nearest.minute);
+        ctx.strokeStyle=css('--zec-blue');ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(px,pad.t);ctx.lineTo(px,h-pad.b);ctx.stroke();
+        series.forEach(s=>this.drawSocSampleMarker(ctx,nearest,s,x,y,true));
+        // G01: name/SoC/power are paired per storage, without implying a Care effect.
+        const rows=series.map(s=>`<div class="zec-chart-tooltip-row"><span>${escapeHtml(s.label)}-SoC</span><b>${escapeHtml(this.socTooltipValue(nearest,s.key))}</b></div><div class="zec-chart-tooltip-row"><span>${escapeHtml(s.label)}-Leistung</span><b>${escapeHtml(fmtPower(nearest[s.powerKey]))}</b></div>`).join('');
+        const cfgSeg=this.configAt(Number(nearest.minute)),known=cfgSeg&&cfgSeg.known!==false;
+        const zendureName=Number(p.zendure_unit_count||1)>1?'Zendure-System':series[0]?.label||'Zendure';
+        const zendureLimits=known?`Min ${fmtSoc(cfgSeg.min_soc)} · Max ${fmtSoc(cfgSeg.max_soc)} · Nachtreserve ${fmtSoc(cfgSeg.reserve_soc)}`:'—';
+        const primary=series.find(s=>s.key==='primary_soc');
+        // A current primary-display maximum must never be misrepresented as a historical limit.
+        const primaryLimitText=point=>{
+          const evidence=point?.primary_limits||{},low=validSoc(evidence.minimum?.value_percent),high=validSoc(evidence.maximum?.value_percent);
+          return `Entladeboden ${low===null?'—':fmtSoc(low)} · Anzeige-Max ${high===null?'—':fmtSoc(high)}`;
+        };
+        // On the autumn DST fold two different real samples may share the
+        // same wall-clock minute. Display each evidence record with its own
+        // offset; never select one limit as the truth of both samples.
+        const matchingPrimary=points.filter(pt=>Number(pt.minute)===Number(nearest.minute)&&pt.primary_limits?.sample_epoch_ms!=null);
+        const primaryLimits=matchingPrimary.length>1?matchingPrimary.map(pt=>`${pt.primary_limit_sample_time||'Messzeit unbekannt'}: ${primaryLimitText(pt)}`).join(' | '):primaryLimitText(nearest);
+        const limits=`<div class="zec-chart-tooltip-section">SoC-Grenzen</div><div class="zec-chart-tooltip-row"><span>${escapeHtml(zendureName)}</span><b>${escapeHtml(zendureLimits)}</b></div>${primary?`<div class="zec-chart-tooltip-row"><span>${escapeHtml(primary.label)}</span><b>${escapeHtml(primaryLimits)}</b></div>`:''}`;
         const markers=this.careMarkers().filter(item=>Math.abs(Number(item.minute)-Number(nearest.minute))<=2);
-        const stageLabels={PV_PRIORITY_REQUESTED:'PV-Umlenkung angefordert',GRID_REQUESTED:'Netzpflege angefordert',EMERGENCY_REQUESTED:'Notladung angefordert',RESERVE_POLICY:'Reserve-Policy gültig',STOP_HOLD:'STOP-HOLD beobachtet',NONE:'Care-Anforderung beendet'};
-        const eventRow=markers.map(item=>`<div class="zec-chart-tooltip-row"><span>Gespeichertes Ereignis #${escapeHtml(item.event_id)}</span><b>${item.kind==='stage_transition'?`Care: ${escapeHtml(stageLabels[item.stage_from]||item.stage_from)} → ${escapeHtml(stageLabels[item.stage_to]||item.stage_to)} (keine physische Wirkungsbestätigung)`:(item.kind==='failure_confirmed'?'Notladung nicht wirksam':'Reserve wiederhergestellt')}</b></div>`).join('');
-        const cfgRow=cfgSeg&&cfgSeg.known!==false?`<div class="zec-chart-tooltip-row"><span>Grenzen</span><b>${escapeHtml(`Min ${fmtSoc(cfgSeg.min_soc)} · Max ${fmtSoc(cfgSeg.max_soc)} · Nachtreserve ${fmtSoc(cfgSeg.reserve_soc)}`)}</b></div><div class="zec-chart-tooltip-row"><span>Nachtfenster</span><b>${escapeHtml(`${cfgSeg.night_start||'—'}–${cfgSeg.night_end||'—'}`)}</b></div>`:`<div class="zec-chart-tooltip-row"><span>Historische Konfiguration</span><b>nicht verfügbar</b></div>`;this.showSocDetails(`<strong>${escapeHtml(p.date||'')} ${escapeHtml(nearest.time||'')}</strong>${rows}<div class="zec-chart-tooltip-row"><span>Zendure-Leistung</span><b>${escapeHtml(fmtPower(nearest.zendure_power_w))}</b></div>${primaryPowerRow}${cfgRow}${careRow}${eventRow}<div class="zec-chart-tooltip-row"><span>Modus</span><b>${escapeHtml(nearest.mode||'—')}</b></div>${reasonRow}`,px,pad.t+ph*.55);}
+        const careAt=this.careLines().find(item=>Number(nearest.minute)>=Number(item.start_minute)&&Number(nearest.minute)<Number(item.end_minute));
+        let careRows='';
+        if(markers.length||careAt){
+          const failures=markers.filter(item=>item.kind==='failure_confirmed').length;
+          const transitions=markers.filter(item=>item.kind==='stage_transition').length;
+          const eventSummary=failures?`${markers.length} Ereignisse · ${failures} × Ladung nicht wirksam`:
+            transitions?`${markers.length} Ereignisse · ${transitions} Anforderungswechsel, Wirkung offen`:
+            markers.length?`${markers.length} gespeicherte Care-Ereignisse`:
+            `Schutzgrenze ${fmtSoc(careAt.effective_discharge_floor_soc)} (Konfiguration)`;
+          // At most two Care lines. Historic measurements do not prove causality.
+          careRows=`<div class="zec-chart-tooltip-section">Battery Care</div><div class="zec-chart-tooltip-row${failures?' is-warning':''}"><span>Care-Ereignis</span><b>${escapeHtml(eventSummary)}</b></div><div class="zec-chart-tooltip-row"><span>Zendure-Istleistung</span><b>${escapeHtml(fmtPower(nearest.zendure_power_w))} · Ursache offen</b></div>`;
+        }
+        // Full marker and journal history remains untouched; no G03 marker grouping.
+        this.showSocDetails(`<strong>${escapeHtml(p.date||'')} · ${escapeHtml(nearest.time||'')}</strong>${rows}${limits}${careRows}` ,px);
+      }
     }
   }
 
@@ -728,7 +962,7 @@
     document.addEventListener('click',e=>{if(!e.target.closest('.zec-info-button,.zec-warning-chip')&&!e.target.closest('#zecInfoPopover'))close();});
     window.addEventListener('resize',close);
     document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!pop.hidden)close();});
-    return {close,refresh:(button)=>{if(current===button&&!pop.hidden){title.textContent=button.dataset.infoTitle||'Information';renderBody(button);}},isCurrent:(button)=>current===button&&!pop.hidden};
+    return {close,refresh:(button,{preserveScroll=false}={})=>{if(current===button&&!pop.hidden){const previousScroll=body.scrollTop;title.textContent=button.dataset.infoTitle||'Information';renderBody(button);if(preserveScroll)body.scrollTop=previousScroll;}},isCurrent:(button)=>current===button&&!pop.hidden};
   }
   function setupMenus(){
     const systemButton=$('#systemStatusButton'), systemMenu=$('#systemStatusMenu');
@@ -746,53 +980,95 @@
   }
   function startClock(){const el=$('#localClock');const update=()=>{if(el)el.textContent=new Date().toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',second:'2-digit'});};update();setInterval(update,1000);}
 
+  // Keep each channel monotonic. A delayed 3-s structure response must
+  // not overwrite a newer 1-s telemetry sample, and neither may treat a
+  // stale/missing value as fresh zero.
   let statusSequence=0;
-  const statusPoll=new PollChannel(apiUrl('/status-view-data'),3000,p=>{const seq=number(p.snapshot_epoch_ms)||Date.now();if(seq<statusSequence)return;statusSequence=seq;applyStatus(p);if(lastLiveStatus && Date.now()-Number(lastLiveStatus.server_epoch_ms||0)<3000)applyLiveStatus(lastLiveStatus);},2500);
-  // Dedicated 1-Hz read-only telemetry. Structural/controller snapshot stays 3-Hz-in-3s.
+  let liveSequence=0;
   let lastLiveStatus=null;
+  let latestStructure=null;
+  function normalStateForLive(key, record, structure) {
+    const raw=record?.power_w;
+    if(raw===null || raw===undefined || !record?.fresh)return record?.fresh?'nicht verfügbar':'nicht aktuell';
+    const watts=Math.round(Number(raw));
+    if(!Number.isFinite(watts))return 'nicht verfügbar';
+    const soc=validSoc(record?.soc_percent);
+    const boundary=number(structure?.soc_max_percent);
+    if(key==='primary'){
+      if(watts>1500)return 'lädt stark';
+      if(watts>30)return 'lädt';
+      if(watts< -30)return 'trägt Hauslast';
+      return watts===0 && record?.soc_fresh && soc===100?'voll':nearNeutralText(raw);
+    }
+    if(watts>30)return 'lädt';
+    if(watts< -30)return 'entlädt';
+    // Full is a measured 100% at actual neutral power, never just a
+    // configurable 99%/display-only threshold.
+    if(watts===0 && record?.soc_fresh && soc===100)return 'voll';
+    if(watts===0 && record?.soc_fresh && soc!==null && boundary!==null && boundary<100 && soc>=boundary)return 'Max-SoC erreicht';
+    return nearNeutralText(raw);
+  }
   function applyLiveStatus(payload){
-    if(!payload) return;
+    if(!payload)return;
+    const seq=number(payload.server_epoch_ms);
+    if(seq===null || seq<liveSequence)return;
+    liveSequence=seq;
     lastLiveStatus=payload;
-    const rows=[['grid','grid.value'],['zendure','zendure.actual'],['primary','primary.actual']];
-    for(const [key,id] of rows){
+    for(const [key,id] of [['grid','grid.value'],['zendure','zendure.actual'],['primary','primary.actual']]){
       const record=payload[key]||{};
-      if(key==='primary' && record.present===false) continue;
-      const value=record.power_w;
-      text(id,value==null?'—':fmtPower(value));
-      if(key==='zendure'||key==='primary'){
-        const meterEl=$(`[data-zec-row="${key}.power_meter"]`);
-        if(meterEl){
-          const max=value>0?number(record.max_charge_w):number(record.max_discharge_w);
-          const direction=value==null?'neutral':value>0?'charge':value<0?'discharge':'neutral';
-          const canDisplay=value!=null && max!=null && max>0;
-          meterEl.hidden=!canDisplay;
-          meterEl.classList.toggle('is-charge',direction==='charge');
-          meterEl.classList.toggle('is-discharge',direction==='discharge');
-          meterEl.style.setProperty('--power-fill',canDisplay?`${Math.min(100,Math.max(0,100*Math.abs(value)/max))}%`:'0%');
-          text(`${key}.power_meter_label`,direction==='discharge'?'Entladeleistung':'Ladeleistung');
-          text(`${key}.power_meter_text`,canDisplay?`${fmtPower(Math.abs(value))} / ${fmtPower(max)}`:'—');
-        }
-      }
+      if(key==='primary' && record.present===false)continue;
+      const power=record.fresh?number(record.power_w):null;
+      text(id,fmtPower(power));
       if(key==='grid'){
-        const gv=$('.zec-grid-value');
-        if(gv){gv.classList.toggle('is-unknown',!record.fresh);gv.classList.toggle('is-import',record.fresh&&value>50);gv.classList.toggle('is-import-high',false);}
-        const gf=$('[data-card="grid"] .zec-card-footer');if(gf)setDot(gf,record.fresh?'ok':'unknown');
+        setGridAppearance(power);
+        const gf=$('[data-card="grid"] .zec-card-footer');
+        if(gf)setDot(gf,record.fresh?'ok':(record.valid?'warn':'unknown'));
         text('grid.freshness_text',record.fresh?`aktuell · ${record.age_s??0} s · ${record.measurement_path||record.source||''}`:`nicht aktuell · ${record.age_s??'—'} s`);
-        text('grid.status',record.fresh?(value>50?'Bezug aus Netz':value< -50?'Einspeisung / Export':'ausgeglichen'):'Messwert nicht aktuell');
+        text('grid.status',gridDirectionText(power));
+        continue;
       }
+      renderPowerMeter(key,power,record.max_charge_w,record.max_discharge_w);
       if(key==='primary'){
         text('primary.freshness_text',record.fresh?`aktuell · ${record.age_s??0} s`:`nicht aktuell · ${record.age_s??'—'} s`);
-        setRing('primary',record.soc_percent,record.fresh?'ok':'unknown');
+        setRing('primary',record.soc_fresh?record.soc_percent:null,record.soc_fresh?(latestStructure?.primary?.tone||'ok'):'unknown');
+      }else{
+        // In two-unit views, structural SoC is capacity-weighted from both
+        // units. A single aggregate live SoC without per-unit freshness must
+        // never overwrite that explicitly weighted observation.
+        const unitCount=Number(latestStructure?.zendure?.unit_count||1);
+        if(unitCount<=1){
+          text('zendure.system_soc_text',fmtSoc(record.soc_fresh?record.soc_percent:null));
+          // Source attribution follows the same 1-Hz sample as power and SOC.
+          if(typeof record.source_text==='string')text('zendure.source',record.source_text);
+          setRing('zendure',record.soc_fresh?record.soc_percent:null,record.soc_fresh?(latestStructure?.zendure?.tone||'ok'):'unknown');
+        }
       }
+      const meta=latestStructure?.[key];
+      renderRemainingPair(key,record.soc_fresh?record.soc_percent:null,meta);
+      // A high-priority safety/command state from the structural channel is
+      // never replaced with a merely diagnostic normal-power label.
       if(key==='zendure'){
-        text('zendure.system_soc_text',fmtSoc(record.soc_percent));
-        // Single-device ring must follow the same 1-Hz observation age as
-        // the prominent SOC text. Multi-device rings need per-unit evidence.
-        setRing('zendure',record.soc_percent,record.soc_fresh?'ok':'unknown');
+        const declared=String(meta?.units?.[0]?.state_text||'');
+        const ordinary=['','lädt','entlädt','neutral','nahe neutral','voll','Max-SoC erreicht','nicht aktuell','nicht verfügbar'];
+        if(!meta?.command_warning && ordinary.includes(declared) && latestStructure?.mode?.mode!=='SAFE_STATE')
+          text('zendure.state',normalStateForLive(key,record,meta));
+      }else{
+        const declared=String(meta?.status||'');
+        const ordinary=['','lädt','lädt stark','trägt Hauslast','neutral','nahe neutral','voll','voll / idle','nicht aktuell','nicht verfügbar'];
+        if(ordinary.includes(declared))text('primary.status',normalStateForLive(key,record,meta));
       }
     }
   }
+  const statusPoll=new PollChannel(apiUrl('/status-view-data'),3000,p=>{
+    const seq=number(p.snapshot_epoch_ms);
+    if(seq===null || seq<statusSequence)return;
+    statusSequence=seq;
+    latestStructure=p;
+    applyStatus(p);
+    if(lastLiveStatus && liveSequence>=seq)applyLiveStatus(lastLiveStatus);
+  },2500);
   const livePoll=new PollChannel(apiUrl('/status-live-data'),1000,p=>applyLiveStatus(p),900);
+
   let miniWindowMinutes=15;
   const miniPoll=new PollChannel(apiUrl('/grid-mini-data?window_minutes=15'),3000,p=>miniChart.setData(p),2500);
   $$('[data-grid-mini-range]').forEach(button=>button.addEventListener('click',()=>{
@@ -806,19 +1082,29 @@
     miniPoll.run();
   }));
 
-  let selectedDate=new Date(); let dayController=null; let dayRequestSequence=0;
+  let selectedDate=new Date(); let dayController=null; let dayRequestSequence=0; let lastSocDayRequestedDate=null;
+  function setSocDayBusy(mode,label=''){
+    const busy=$('#storageSocLoading');if(!busy)return;
+    busy.hidden=!mode;busy.classList.toggle('is-background',mode==='background');
+    const caption=$('#storageSocLoadingText');if(caption&&mode)caption.textContent=label;
+  }
   const dateString=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  const socDayCacheKey=date=>`zec:soc-day:cp24:${date}`;
+  const socDayCacheKey=date=>`zec:soc-day:cp125-history:${date}`;
+  function historyOnlySocDay(payload){
+    // A response-local snapshot is never reusable historical evidence.
+    const points=(Array.isArray(payload?.points)?payload.points:[]).filter(point=>point&&!point.live);
+    return {...payload,points,last_point_at:points.at(-1)?.time||''};
+  }
   function readSocDayCache(date){
     try{
       const key=socDayCacheKey(date),raw=sessionStorage.getItem(key);if(!raw)return null;
       const payload=JSON.parse(raw),roleToday=String(date)===dateString(new Date());
       if(String(payload?.date||'')!==String(date)||Boolean(payload?.is_today)!==roleToday){sessionStorage.removeItem(key);return null;}
-      return payload;
+      return historyOnlySocDay(payload);
     }catch(_){return null;}
   }
   function writeSocDayCache(payload){
-    try{if(payload?.date)sessionStorage.setItem(socDayCacheKey(payload.date),JSON.stringify(payload));}catch(_){/* cache is only a UX accelerator */}
+    try{if(payload?.date)sessionStorage.setItem(socDayCacheKey(payload.date),JSON.stringify(historyOnlySocDay(payload)));}catch(_){/* cache is only a UX accelerator */}
   }
   const localDateFromString=value=>{const m=String(value||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);return m?new Date(Number(m[1]),Number(m[2])-1,Number(m[3])):null;};
   const dayLabel=d=>d.toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit',year:'numeric'});
@@ -835,13 +1121,18 @@
     const controller=new AbortController();dayController=controller;
     const timeout=setTimeout(()=>controller.abort(),30000);
     const status=$('#storageSocStatus');
+    const dateChanged=lastSocDayRequestedDate!==requestedDate;
+    lastSocDayRequestedDate=requestedDate;
     syncDateControls();
     const cached=readSocDayCache(requestedDate);
     const visibleSameDate=String(socChart.payload?.date||'')===requestedDate&&(socChart.payload?.points||[]).length>0;
+    // Initial/date switch: the established graph spinner; 60-s refresh: a quiet corner badge.
+    setSocDayBusy(dateChanged?'foreground':'background',dateChanged?'SOC-Tageskurve wird geladen…':'Aktualisierung…');
     if(cached){
       socChart.setData(cached);
       status.textContent=`Gespeicherter Stand ${cached.last_point_at||'—'} · wird aktualisiert…`;
     }else if(visibleSameDate){
+      socChart.setData(historyOnlySocDay(socChart.payload));
       status.textContent=`SOC-Tageskurve ${requestedDate} wird aktualisiert…`;
     }else{
       socChart.clear(requestedDate);
@@ -868,6 +1159,7 @@
       }
     }finally{
       clearTimeout(timeout);
+      if(requestId===dayRequestSequence)setSocDayBusy(null);
       if(dayController===controller)dayController=null;
     }
   }

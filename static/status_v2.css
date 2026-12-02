@@ -88,6 +88,8 @@ html[data-theme="dark"] .zec-wordmark{color:#f4f7fb}
 .zec-status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:0 0 auto;margin-top:3px;background:var(--zec-gray);box-shadow:0 0 0 3px color-mix(in srgb,var(--zec-gray) 14%,transparent)}
 .zec-status-dot.ok{background:var(--zec-green);box-shadow:0 0 0 3px color-mix(in srgb,var(--zec-green) 16%,transparent)}
 .zec-status-dot.warn{background:var(--zec-amber);box-shadow:0 0 0 3px color-mix(in srgb,var(--zec-amber) 18%,transparent)}
+/* An unresolved informational journal entry is not a technical warning. */
+.zec-status-dot.info{background:var(--zec-blue);box-shadow:0 0 0 3px color-mix(in srgb,var(--zec-blue) 16%,transparent)}
 .zec-status-dot.bad{background:var(--zec-red);box-shadow:0 0 0 3px color-mix(in srgb,var(--zec-red) 17%,transparent)}
 .zec-status-dot.unknown{background:var(--zec-gray)}
 .zec-card-center{text-align:center;padding-top:14px}
@@ -101,7 +103,7 @@ html[data-theme="dark"] .zec-wordmark{color:#f4f7fb}
 .zec-soc-block{text-align:center;min-width:0}.zec-soc-ring{--ring-color:var(--zec-green);width:126px;height:126px;max-width:100%;aspect-ratio:1;border-radius:50%;margin:0 auto;display:flex;align-items:center;justify-content:center;background:conic-gradient(var(--ring-color) calc(var(--soc)*1%),var(--zec-ring-track) 0);position:relative}.zec-soc-ring::after{content:"";position:absolute;inset:12px;border-radius:50%;background:var(--zec-ring-inner);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--zec-card-border) 70%,transparent)}
 .zec-soc-ring.is-warn{--ring-color:var(--zec-amber)}.zec-soc-ring.is-bad{--ring-color:var(--zec-red)}.zec-soc-ring.is-unknown{--ring-color:var(--zec-gray)}
 .zec-soc-ring-inner{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1}.zec-soc-ring-inner strong{font-size:28px;font-weight:900;letter-spacing:-1px}.zec-soc-ring-inner span{font-size:10px;color:var(--zec-muted);font-weight:700;margin-top:5px}.zec-soc-caption{font-size:10.5px;color:var(--zec-subtle);margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.zec-storage-visual{display:flex;flex-direction:column;gap:7px;min-width:0;align-items:stretch}.zec-storage-quickmetrics{display:flex;flex-direction:column;gap:7px;min-width:0}.zec-remaining-metric{display:flex;align-items:baseline;justify-content:center;gap:5px;flex-wrap:wrap;text-align:center;font-size:10px;line-height:1.2;color:var(--zec-muted)}.zec-remaining-metric strong{font-size:11px;color:var(--zec-text);white-space:nowrap}.zec-power-meter{display:flex;flex-direction:column;gap:4px;min-width:0}.zec-power-meter-head{display:flex;justify-content:space-between;gap:6px;align-items:baseline;font-size:9.5px;color:var(--zec-muted)}.zec-power-meter-head strong{font-size:9.5px;color:var(--zec-text);white-space:nowrap}.zec-power-meter-track{height:8px;border-radius:999px;background:var(--zec-ring-track);overflow:hidden;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--zec-card-border) 65%,transparent);display:flex;justify-content:flex-start}.zec-power-meter-track i{display:block;width:var(--power-fill,0%);height:100%;border-radius:inherit;background:var(--zec-green);transition:width .2s ease}.zec-power-meter.is-discharge .zec-power-meter-track{justify-content:flex-end}.zec-power-meter.is-discharge .zec-power-meter-track i{background:var(--zec-amber)}
+.zec-storage-visual{display:flex;flex-direction:column;gap:7px;min-width:0;align-items:stretch}.zec-storage-quickmetrics{display:flex;flex-direction:column;gap:7px;min-width:0}.zec-remaining-metric{display:flex;align-items:baseline;justify-content:center;gap:5px;flex-wrap:wrap;text-align:center;font-size:10px;line-height:1.2;color:var(--zec-muted)}.zec-remaining-metric strong{font-size:11px;color:var(--zec-text);white-space:nowrap}.zec-power-meter{display:flex;flex-direction:column;gap:4px;min-width:0}.zec-power-meter-head{display:flex;justify-content:space-between;gap:6px;align-items:baseline;font-size:9.5px;color:var(--zec-muted)}.zec-power-meter-head strong{font-size:9.5px;color:var(--zec-text);white-space:nowrap}.zec-power-meter-track{height:8px;border-radius:999px;background:var(--zec-ring-track);overflow:hidden;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--zec-card-border) 65%,transparent);display:flex;justify-content:flex-start}.zec-power-meter-track i{display:block;width:var(--power-fill,0%);height:100%;border-radius:inherit;background:var(--zec-green);transition:width .2s ease}.zec-power-meter.is-discharge .zec-power-meter-track{justify-content:flex-start}.zec-power-meter.is-discharge .zec-power-meter-track i{background:var(--zec-amber)}.zec-power-meter.is-neutral .zec-power-meter-track i{background:var(--zec-ring-track)}
 .zec-storage-details{display:flex;flex-direction:column;gap:6px;min-width:0}.zec-detail-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:7px;align-items:start;padding-bottom:5px;border-bottom:1px solid color-mix(in srgb,var(--zec-card-border) 60%,transparent);font-size:12px;line-height:1.22}.zec-detail-row:last-child{border-bottom:0}.zec-detail-row span{color:var(--zec-muted)}.zec-detail-row strong{text-align:right;color:var(--zec-text);overflow-wrap:break-word;word-break:normal;hyphens:none;font-weight:800}.zec-detail-row.zec-actual-row{align-items:baseline;padding-bottom:4px}.zec-detail-row.zec-actual-row span{font-size:10.5px}.zec-detail-row.zec-actual-row strong{font-size:17px;line-height:1;white-space:nowrap;letter-spacing:-.25px}.zec-harmony-row{display:block}.zec-harmony-row span{display:block}.zec-harmony-row strong{display:block;text-align:left;margin-top:3px;font-size:11.2px;color:var(--zec-blue);line-height:1.25}
 .zec-storage-expert-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 8px;margin:0 0 8px;padding:7px 8px;border:1px solid color-mix(in srgb,var(--zec-blue) 18%,var(--zec-card-border));border-radius:9px;background:color-mix(in srgb,var(--zec-blue-soft) 52%,var(--zec-card-bg));font-size:9.8px;line-height:1.2}.zec-storage-expert-details>div{min-width:0}.zec-storage-expert-details span{display:block;color:var(--zec-muted);margin-bottom:2px}.zec-storage-expert-details strong{display:block;color:var(--zec-text);font-size:10px;font-weight:750;overflow-wrap:anywhere}.zec-primary-card.has-expert-details{height:auto;min-height:300px;overflow:visible}
 .zec-dual-rings{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 0 2px}.zec-dual-rings .zec-soc-ring{width:92px;height:92px}.zec-dual-rings .zec-soc-ring::after{inset:9px}.zec-dual-rings .zec-soc-ring-inner strong{font-size:21px}.zec-dual-rings .zec-soc-caption{font-size:10px}.zec-system-summary{display:grid;grid-template-columns:1fr auto;gap:4px 10px;font-size:11px;margin:3px 0 6px}.zec-system-summary span{color:var(--zec-muted)}.zec-system-summary strong{text-align:right}.zec-unit-list{display:flex;flex-direction:column;gap:4px}.zec-unit-row{display:grid;grid-template-columns:auto 1fr;gap:7px;font-size:10.5px;line-height:1.3}.zec-unit-name{font-weight:800}.zec-unit-row span:last-child{text-align:right;color:var(--zec-muted)}
@@ -214,7 +216,7 @@ html[data-theme="dark"] .zec-wordmark{color:#f4f7fb}
 .zec-storage-quickmetrics{margin-top:1px}
 .zec-power-meter-head{flex-direction:column;align-items:flex-start;gap:1px;font-size:11px;line-height:1.25}
 .zec-power-meter-head strong{font-size:11px;line-height:1.25;white-space:normal;overflow-wrap:anywhere}
-.zec-remaining-row span,.zec-remaining-row strong{font-size:11.5px;line-height:1.25}
+.zec-dual-system-metrics{display:flex;flex-direction:column;gap:6px;margin:6px 0;min-width:0}.zec-remaining-pair{display:flex;flex-direction:column;gap:2px;min-width:0}.zec-remaining-pair .zec-remaining-row{padding-top:2px;padding-bottom:2px}.zec-remaining-row span,.zec-remaining-row strong{font-size:11.5px;line-height:1.25}
 .zec-card-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;flex:none}
 .zec-warning-chip{height:24px;max-width:132px;padding:0 9px;border:1px solid color-mix(in srgb,var(--zec-amber) 50%,var(--zec-card-border));border-radius:999px;background:var(--zec-amber-soft);color:#a56600;display:inline-flex;align-items:center;gap:6px;font:inherit;font-size:10.5px;font-weight:800;line-height:1;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .zec-warning-chip[hidden]{display:none}
@@ -285,3 +287,48 @@ html[data-theme="dark"] .zec-wordmark{color:#f4f7fb}
 .zec-legend-line.is-care-grid{background:var(--zec-amber)}
 .zec-legend-line.is-care-emergency{background:var(--zec-red)}
 #socCareGraphDetails[aria-pressed="true"]{background:var(--zec-green-soft);border-color:var(--zec-green);color:var(--zec-text)}
+
+/* V18.1.0 Block B: G01 readable compact SoC details, G02 desktop D1, G04 Graph spinner. */
+.zec-soc-day-card .zec-chart-tooltip{box-sizing:border-box;max-width:min(310px,calc(100% - 8px));max-height:calc(100% - 8px);overflow:hidden;overflow-wrap:anywhere}
+.zec-soc-day-card .zec-chart-tooltip .zec-chart-tooltip-section{font-weight:850;margin-top:5px;padding-top:4px;border-top:1px solid var(--zec-card-border)}
+.zec-soc-day-card .zec-chart-tooltip-row{gap:8px;align-items:baseline;line-height:1.35}
+.zec-soc-day-card .zec-chart-tooltip-row span{flex:0 1 44%;min-width:0;overflow-wrap:anywhere}
+.zec-soc-day-card .zec-chart-tooltip-row b{flex:1;text-align:right;overflow-wrap:anywhere}
+.zec-soc-day-card .zec-chart-tooltip-row.is-warning b{color:var(--zec-red)}
+.zec-soc-loading{position:absolute;z-index:16;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:7px;padding:7px 10px;border:1px solid var(--zec-card-border);border-radius:999px;background:var(--zec-card-bg);box-shadow:0 8px 24px rgba(15,23,42,.10);font-size:11px;font-weight:800;color:var(--zec-text);pointer-events:none;max-width:calc(100% - 12px)}
+.zec-soc-loading[hidden]{display:none}
+.zec-soc-spinner{width:13px;height:13px;border:2px solid color-mix(in srgb,var(--zec-blue) 28%,transparent);border-top-color:var(--zec-blue);border-radius:50%;display:inline-block;flex:0 0 13px;animation:zec-soc-spin .75s linear infinite}
+@keyframes zec-soc-spin{to{transform:rotate(360deg)}}
+.zec-soc-loading.is-background{left:auto;right:6px;top:6px;transform:none;padding:4px 7px;font-size:10px;box-shadow:none;opacity:.9}
+@media(prefers-reduced-motion:reduce){.zec-soc-spinner{animation:none}}
+@media(max-width:620px){.zec-soc-loading{font-size:10px}.zec-chart-mobile-details .zec-chart-tooltip-section{margin-top:7px;font-weight:850}.zec-chart-mobile-details .zec-chart-tooltip-row{gap:8px}.zec-chart-mobile-details .zec-chart-tooltip-row b{text-align:right;overflow-wrap:anywhere}}
+/* Care-policy legend is read-only; wrap its descriptive text on narrow screens. */
+.zec-soc-day-card .zec-chart-legend .zec-legend-item{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+
+/* Healthy system resources use the existing calm blue resource scale, not a warning color. */
+[data-lower="resources"] .zec-card-footer .zec-status-dot.ok{background:var(--zec-blue);box-shadow:0 0 0 3px color-mix(in srgb,var(--zec-blue) 16%,transparent)}
+
+/* V18.1.1: energy direction is not a fault; neutral grid value has neutral text. */
+.zec-grid-value.is-neutral{color:var(--zec-text)}
+
+/* V18.2.0: minimum 28px cursor separation; off-plot mini fallback does not
+   change the heights of status cards. The SoC graph retains its D1/M1 rules. */
+.zec-chart-tooltip[data-zec-floating="true"]{position:fixed;max-width:min(310px,calc(100vw - 8px));max-height:min(240px,calc(100dvh - 8px));overflow:auto}
+.zec-soc-day-card .zec-chart-mobile-details.is-graph-docked:not([hidden]){display:block;margin:8px 0 10px;padding:11px 12px;border:1px solid var(--zec-card-border);border-radius:10px;background:var(--zec-page-bg);font-size:12px;line-height:1.45;color:var(--zec-text);max-height:220px;overflow:auto;overflow-wrap:anywhere}
+
+/* V18.3.0 WP1: desktop cards take the intrinsic height of their grid row.
+   Keep existing compact minimum and mobile flow; do not clip content or
+   constrain the warning popover. The minigraph retains its own 103px height. */
+@media (min-width:1121px){
+  .zec-main-grid > .zec-card{height:auto;min-height:300px;min-width:0;overflow:visible;align-self:stretch}
+  .zec-main-grid > .zec-card > .zec-card-footer{flex:0 0 auto;min-width:0;overflow-wrap:anywhere}
+  .zec-main-grid > .zec-card > .zec-card-footer > span:last-child{min-width:0;white-space:normal;overflow-wrap:anywhere}
+}
+
+/* V18.3.0 WP1: keep both storage-card metric labels and values readable.
+   Wrap only when the actual text cannot fit side by side; no data or warning
+   semantics change and no clipping or smaller power font. */
+.zec-storage-details .zec-detail-row:not(.zec-harmony-row):not(.zec-detail-row-stacked){display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;row-gap:2px}
+.zec-storage-details .zec-detail-row>span,.zec-storage-details .zec-detail-row>strong{min-width:0;max-width:100%;overflow-wrap:anywhere}
+.zec-storage-details .zec-detail-row>strong{margin-inline-start:auto}
+.zec-storage-details .zec-actual-row>strong{white-space:normal;line-height:1.2}

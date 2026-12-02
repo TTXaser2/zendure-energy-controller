@@ -1,73 +1,21 @@
-digraph NonCharge {
-  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.38, ranksep=0.45, labelloc=t,
-         label="10 — Entlade-, Nacht- und Manual-Pfade", fontsize=20, fontname="DejaVu Sans"];
-  node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=10.5, margin="0.13,0.07"];
-  edge [fontname="DejaVu Sans", fontsize=8.7, color="#444444"];
-  s [shape=circle,width=.18,label="",fillcolor="#222222",style=filled];
-  manual [shape=diamond,label="Manual mode?"];
-  stopm [shape=diamond,label="STOP_HOLD?"];
-  stophold [label="Fast O=0\naktive 0-W-Neutralisierung\ncurrent_mode=STOP_HOLD"];
-  mf [label="FIXED_CHARGE / FIXED_DISCHARGE\nSOC frisch erforderlich"];
-  mts [shape=diamond,label="Target-SOC erreicht?"];
-  mexit [label="Neutralisieren\nFolgemodus AUTO oder STOP_HOLD\npersistieren, soweit Config gültig"];
-  mpub [label="Fixen signed Target publizieren\nmit Fixed-Mode-Powerlimit"];
+digraph G {
+graph [rankdir=TB, labelloc=t, label="10 — V18.3.0: Manual, Nacht und AUTO-Entladung", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-  night [shape=diamond,label="Night window active?"];
-  nsoc [shape=diamond,label="SOC frisch und > global MIN_SOC?"];
-  nhold [label="SOC stale -> SAFE_STATE\noder MIN_SOC/Care R -> aktive Neutralisierung + HOLD"];
-  nreserve [shape=diamond,label="Night reserve / effective stop erreicht?"];
-  npause [label="Fixe Night-Entladung aktiv auf 0 W setzen\nAUTO im selben Nachtfenster fortsetzen"];
-  nfixed [label="NIGHT_DISCHARGE\nfixe konfigurierte Entladeleistung"];
-
-  auto [label="AUTO Richtung aus Grid"];
-  imp [shape=diamond,label="Grid import > deadband?"];
-  dmin [shape=diamond,label="Zendure SOC > max(MIN_SOC, Care R)?"];
-  dhold [label="MIN_SOC/Care R -> aktive Neutralisierung + HOLD"];
-  charging [shape=diamond,label="noch Ladeleistung aktiv?"];
-  down [label="Ladeleistung zuerst Richtung 0 rampen\nkeine direkte Richtungsumkehr"];
-  calc [label="AUTO_DISCHARGE\nraw = last_output + grid_import × CONTROL_GAIN\n→ clamp MAX_DISCHARGE_POWER\n→ smoothing → power-step ramp"];
-  cc [label="Symmetrischen Cross-Charge-Guard anwenden\nTarget darf nur Richtung 0 reduziert werden"];
-  pub [label="signed Target < 0 publizieren\nDISCHARGE; bei Cross-Charge 0 -> HOLD"];
-  other [label="Deadband/Charge-Pfad\n→ Diagramm 02/03"];
-  e [shape=doublecircle,width=.2,label=""];
-
-  s->manual;
-  manual->stopm[label="ja"];
-  stopm->stophold[label="ja"];
-  stopm->mf[label="nein"];
-  mf->mts;
-  mts->mexit[label="ja"];
-  mts->mpub[label="nein"];
-  stophold->e; mexit->e; mpub->e;
-  manual->night[label="nein"];
-  night->nsoc[label="ja"];
-  nsoc->nhold[label="nein"];
-  nsoc->nreserve[label="ja"];
-  nreserve->npause[label="ja"];
-  nreserve->nfixed[label="nein"];
-  nhold->e; nfixed->e;
-  recover [shape=diamond,label="Care-R + importnah\nvorher SAFE_STATE wegen SOC stale?"];
-  recoverhold [label="Frischer SOC + frisches Grid\nHOLD nur bei bestätigtem Readback\nund gültiger 0-W-Istleistung\nsonst fail-closed SAFE_STATE"];
-  npause->recover;
-  recover->recoverhold [label="ja"];
-  recoverhold->e;
-  recover->auto [label="nein / normaler AUTO-Pfad"];
-  night->auto[label="nein"];
-  auto->imp;
-  imp->dmin[label="ja"];
-  imp->other[label="nein"];
-  dmin->dhold[label="nein"];
-  dmin->charging[label="ja"];
-  charging->down[label="ja"];
-  charging->calc[label="nein"];
-  down->e;
-  calc->cc->pub->e;
-  dhold->e; other->e;
-
-  note [shape=note, fillcolor="#f7f7f7", label="Night-Reserve ist nicht gleich globales MIN_SOC:\nReserve stoppt nur die fixe Night-Entladung.\nAUTO kann danach im Nachtfenster weiterregeln,\nbis harte globale Grenzen greifen."];
-  npause->note[style=dashed,arrowhead=none];
-
-  uml_update_note [shape=note, style="filled", fillcolor="#eef5ff", fontcolor="#162e4d", fontsize=9, label="NIGHT+MIN_SOC: feste Nachtentladung pausiert; zulässiger AUTO-Exportladepfad bleibt erreichbar.\nQuellbezug: V18.0.1 Kandidat; physische Wirkung nur episodenspezifisch"];
-
-  cp26_care_10 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nCare NIGHT-Untergrenze = max(MIN_SOC,R,ggf. höhere Nachtreserve). STOP hat Vorrang. Export-Laden bleibt bei Reservestop erlaubt.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+ start [label="Nach Config-/MQTT-Gates und Telemetrie\nNachtfenster-Exit ggf. altes fixes Outputziel neutralisieren",shape=ellipse];
+ manual [label="Manual ≠ AUTO?",shape=diamond]; stop [label="STOP_HOLD oder ungültiger Manual-Modus?",shape=diamond]; sh [label="stop_hold: neutralisieren, STOP_HOLD\nkein Grid oder SOC erforderlich"];
+ mf [label="FIXED_CHARGE/DISCHARGE: frischer SOC?",shape=diamond]; safe [label="SAFE_STATE: Neutralisierung anfordern",fillcolor="#ffe9e5"];
+ mt [label="Ziel erreicht?\nCharge: min(MAX, Manual-Target)\nDischarge: max(MIN, Manual-Target)",shape=diamond]; done [label="Folgemodus AUTO/STOP_HOLD speichern, falls möglich\nauch bei Config-Fehler neutralisieren; Auto erst nächster Zyklus"];
+ fixed [label="Fixes signed Target → Command-Owner\nMANUAL_FIXED_CHARGE/DISCHARGE\nCap-Diagnose, keine Grid-Pflicht"];
+ night [label="Nachtfenster aktiv?",shape=diamond]; ns [label="SOC frisch?",shape=diamond]; nr [label="Effektive Nachtreserve erreicht?\nmax(MIN, Nachtreserve, Care-R), falls gesetzt",shape=diamond];
+ nfixed [label="handle_night_mode: SOC > effektiver AUTO-Floor?",shape=diamond]; npub [label="Fixes −NIGHT_DISCHARGE_POWER_W\nCommand-Owner; NIGHT_DISCHARGE"];
+ nh [label="MIN / Care-R: Neutralisierung + HOLD"];
+ pause [label="MIN: neutralisieren\nNachtreserve: altes fixes Ziel einmalig neutralisieren\nAUTO im selben Fenster möglich"];
+ aut [label="AUTO: SOC/Grid-Gates, Care-Grid-Arbitration\nNacht MIN / Care-R Guard vor Harvest / CC\nExportladen weiterhin möglich"];
+ import [label="Wenn handle_discharge erreicht: SOC > max(MIN,Care-R)?",shape=diamond]; ramp [label="Altes Inputziel abbauen / MODE_CHANGE_LOCK prüfen\nDetails Blatt 12"];
+ dhold [label="Neutralisierung + HOLD\nkein normaler SOC-Limit-SAFE_STATE"];
+ start->manual;manual->stop[label="ja"];stop->sh[label="ja"];stop->mf[label="nein"];mf->safe[label="nein"];mf->mt[label="ja"];mt->done[label="ja"];mt->fixed[label="nein"];manual->night[label="nein"];night->aut[label="nein"];night->ns[label="ja"];ns->safe[label="nein"];ns->nr[label="ja"];nr->pause[label="ja"];nr->nfixed[label="nein"];nfixed->nh[label="nein"];nfixed->npub[label="ja"];pause->aut;aut->import[label="Import-Handler"];import->ramp[label="ja"];import->dhold[label="nein"];
+ note [shape=note,fillcolor="#fff4dc",label="Care-R gilt nur für validiertes, aktives Saison-Opt-in im AUTO/NIGHT-Pfad.\nNachtreserve allein verbietet nicht jede AUTO-Entladung.\nNacht-Care-R Stale-Recovery: HOLD nur nach neutralem Readback und frischer |Ist| ≤30 W (Blatt 02/22)."];
+ aut->note[style=dashed,arrowhead=none];
 }

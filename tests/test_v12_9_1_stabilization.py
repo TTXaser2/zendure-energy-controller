@@ -32,18 +32,21 @@ class V1291StabilizationTests(unittest.TestCase):
         state = ControllerState()
         cfg = {
             "MQTT_CONNECTED": True,
+            "DEVICE_ID": "synthetic-headunit",
             "ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS": 60,
             "ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS": 10,
         }
-        state.mark_zendure_mqtt_connect(0.0)
-        state.track_zendure_mqtt_topic("Zendure/soc", "50", True, "soc", now=1.0)
-        state.track_zendure_mqtt_topic("Zendure/power", "0", True, "headunit_power", now=1.0)
-        state.update_zendure_mqtt_status(cfg, now=20.0)
+        state.mark_zendure_mqtt_connect(0.0, now_monotonic=0.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/electricLevel", "50", True, "soc", now=1.0, received_monotonic=1.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/gridInputPower", "0", True, "headunit_power", now=1.0, received_monotonic=1.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/outputHomePower", "0", True, "headunit_power", now=1.0, received_monotonic=1.0)
+        state.update_zendure_mqtt_status(cfg, now=20.0, now_monotonic=20.0)
         self.assertIn(state.snapshot()["zendure_mqtt_overall_status"], {"ZENDURE_MQTT_RETAINED_ONLY", "ZENDURE_MQTT_AFTER_BROKER_RESTART_NO_LIVE_UPDATES"})
 
-        state.track_zendure_mqtt_topic("Zendure/soc", "51", False, "soc", now=21.0)
-        state.track_zendure_mqtt_topic("Zendure/power", "25", False, "headunit_power", now=21.0)
-        state.update_zendure_mqtt_status(cfg, now=22.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/electricLevel", "51", False, "soc", now=21.0, received_monotonic=21.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/gridInputPower", "25", False, "headunit_power", now=21.0, received_monotonic=21.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/outputHomePower", "0", False, "headunit_power", now=21.0, received_monotonic=21.0)
+        state.update_zendure_mqtt_status(cfg, now=22.0, now_monotonic=22.0)
         snap = state.snapshot()
         self.assertEqual(snap["zendure_mqtt_overall_status"], "ZENDURE_MQTT_OK")
         self.assertFalse(snap["zendure_mqtt_retained_only"])

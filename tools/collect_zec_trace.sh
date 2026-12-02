@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -u
+umask 077
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Collect a compact Zendure Energy Controller trace bundle as a single text file.
 # Designed for quick support/debug runs on the Raspberry Pi. No config.json is dumped.
@@ -23,7 +25,7 @@ Options:
   --log-dir DIR            Runtime log directory. Default: /opt/zendure-controller/logs
   --journal-lines N        Controller journal lines. Default: 300
   --runtime-lines N        Runtime log lines. Default: 240
-  --include-sensitive      Do not redact status JSON fields such as serial/user/token keys
+  --include-sensitive      PRIVATE ONLY: keep sensitive serial/user/token fields; never share this trace
   --pause                  Wait for Enter before exit, useful for desktop launchers
   -h, --help               Show this help
 USAGE
@@ -47,6 +49,12 @@ mkdir -p "$OUTPUT_DIR" 2>/dev/null || OUTPUT_DIR="$HOME"
 TS="$(date +%Y%m%d_%H%M%S)"
 OUT="$OUTPUT_DIR/zec_trace_$TS.txt"
 LATEST="$OUTPUT_DIR/zec_trace_latest.txt"
+if [[ $INCLUDE_SENSITIVE -eq 1 ]]; then
+  OUT="$OUTPUT_DIR/zec_trace_sensitive_$TS.txt"
+fi
+WORK="$(mktemp -d "$OUTPUT_DIR/.zec_trace_work.XXXXXX")" || exit 1
+trap 'rm -rf -- "$WORK"' EXIT
+REPORT="$WORK/trace.txt"
 DEFAULT_WEB_PORT=8080
 BASE_URL="http://127.0.0.1:${DEFAULT_WEB_PORT}"
 if [[ -f "$INSTALL_DIR/tools/deployment_contract.py" ]]; then
@@ -70,71 +78,25 @@ run_cmd() {
 
 http_timing() {
   local url="$1"
-  local tmp="/tmp/zec_trace_http_$$.out"
   echo "--- $url ---"
-  curl -o "$tmp" -sS \
+  # Timing only: never emit raw HTTP response bytes, including error bodies.
+  curl -o /dev/null --max-time 8 -sS \
     -w "http=%{http_code} time_total=%{time_total}s time_connect=%{time_connect}s time_starttransfer=%{time_starttransfer}s size=%{size_download} bytes\n" \
     "$url" 2>&1 || true
-  echo "first_bytes:"
-  if [[ -f "$tmp" ]]; then
-    head -c 500 "$tmp" || true
-    echo
-    rm -f "$tmp"
-  else
-    echo "(keine Ausgabedatei)"
-  fi
+  echo "first_bytes: <redacted> (timing only)"
 }
 
-redacted_status_json() {
-  local url="$1"
-  local include_sensitive="$2"
-  python3 - "$url" "$include_sensitive" <<'PY' 2>&1 || true
-import json
-import sys
-import urllib.request
-
-url = sys.argv[1]
-include_sensitive = sys.argv[2] == "1"
-try:
-    with urllib.request.urlopen(url, timeout=4) as r:
-        payload = r.read().decode("utf-8", errors="replace")
-except Exception as exc:
-    print(f"REQUEST_FAILED: {exc}")
-    raise SystemExit(0)
-try:
-    data = json.loads(payload)
-except Exception:
-    print(payload[:8000])
-    raise SystemExit(0)
-
-sensitive_fragments = ("password", "passwd", "secret", "token", "username", "user_name", "serial")
-
-def scrub(obj):
-    if include_sensitive:
-        return obj
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            lk = str(k).lower()
-            if any(frag in lk for frag in sensitive_fragments):
-                out[k] = "<redacted>"
-            else:
-                out[k] = scrub(v)
-        return out
-    if isinstance(obj, list):
-        return [scrub(v) for v in obj]
-    return obj
-
-print(json.dumps(scrub(data), ensure_ascii=False, indent=2, sort_keys=True)[:20000])
-PY
-}
 
 {
   echo "ZEC Trace"
   echo "Created: $(date -Is)"
   echo "Host: $(hostname 2>/dev/null || true)"
   echo "Output: $OUT"
-  echo "Sensitive redaction: $([[ $INCLUDE_SENSITIVE -eq 1 ]] && echo disabled || echo enabled)"
+  if [[ $INCLUDE_SENSITIVE -eq 1 ]]; then
+    echo "PRIVATE_SENSITIVE_CAPTURE — NICHT TEILEN"
+  else
+    echo "Sensitive redaction: enabled (configured/discovered values and structured diagnostics)"
+  fi
 
   run_cmd "SYSTEM / UNAME" uname -a
   run_cmd "SYSTEM / UPTIME" uptime
@@ -167,12 +129,6 @@ PY
 
   run_cmd "NETWORK / IP ADDR BRIEF" sh -c 'ip -brief addr 2>/dev/null || ip addr'
 
-  section "HTTP / READY"
-  redacted_status_json "${BASE_URL}/ready" "$INCLUDE_SENSITIVE"
-
-  section "HTTP / STATUS REDACTED"
-  redacted_status_json "${BASE_URL}/status" "$INCLUDE_SENSITIVE"
-
   section "HTTP / ENDPOINT TIMINGS"
   http_timing "${BASE_URL}/"
   http_timing "${BASE_URL}/status"
@@ -183,20 +139,64 @@ PY
   http_timing "${BASE_URL}/grid-mini-sparkline"
   http_timing "${BASE_URL}/measurement-db-status"
 
-  section "HTTP / MEASUREMENT DB STATUS"
-  redacted_status_json "${BASE_URL}/measurement-db-status" "$INCLUDE_SENSITIVE"
-
   section "RECENT DOWNLOAD ZIPS"
   ls -lah "$HOME/Downloads"/zendure_controller_*.zip 2>/dev/null | tail -n 20 || true
-} > "$OUT" 2>&1
+} > "$REPORT" 2>&1
 
-cp "$OUT" "$LATEST" 2>/dev/null || true
+# Use the shared bounded JSON collector and one redaction context for all
+# status sections and captured text. Do not publish a partially scrubbed file.
+if ! python3 - "$WORK" "$INSTALL_DIR/config.json" "$BASE_URL" "$INCLUDE_SENSITIVE" "$SCRIPT_DIR" <<'PYCODE'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[5]).parent))
+from tools.zec_support_bundle import (http_snapshot, sanitize_work_tree,
+                                      config_for_diagnostic_redaction, _secret_values_from_config)
+work = Path(sys.argv[1]); config = Path(sys.argv[2]); base = sys.argv[3].rstrip("/")
+private = sys.argv[4] == "1"
+sections = [("ready", "/ready", "HTTP / READY"), ("status", "/status", "HTTP / STATUS"),
+            ("measurement_db_status", "/measurement-db-status", "HTTP / MEASUREMENT DB STATUS")]
+for name, path, _ in sections:
+    http_snapshot(work, name, base + path)
+if not private:
+    sanitize_work_tree(work, _secret_values_from_config(config), config_for_diagnostic_redaction(config))
+with (work / "trace.txt").open("a", encoding="utf-8") as report:
+    for name, _, title in sections:
+        report.write("\n===== " + title + " =====\n")
+        path = work / (name + ".json")
+        err = work / (name + ".error.txt")
+        if path.is_file():
+            report.write(path.read_text(encoding="utf-8"))
+        elif err.is_file():
+            report.write("REQUEST_FAILED: " + err.read_text(encoding="utf-8"))
+        else:
+            report.write("REQUEST_FAILED: NO_CAPTURE\n")
+PYCODE
+then
+  echo "Trace collection/redaction failed; no trace published." >&2
+  exit 1
+fi
+if [[ -e "$OUT" || -L "$OUT" ]]; then
+  echo "Trace output already exists: $OUT" >&2
+  exit 1
+fi
+if ! mv -T -- "$REPORT" "$OUT"; then
+  echo "Trace publication failed." >&2
+  exit 1
+fi
+chmod 600 "$OUT" || exit 1
+# The explicit private opt-in must not replace the regular shareable alias.
+if [[ $INCLUDE_SENSITIVE -eq 0 ]]; then
+  cp --remove-destination -- "$OUT" "$LATEST" 2>/dev/null || true
+fi
 
 echo
 echo "ZEC Trace erstellt:"
 echo "$OUT"
-if [[ -f "$LATEST" ]]; then
+if [[ $INCLUDE_SENSITIVE -eq 0 && -f "$LATEST" ]]; then
   echo "Kopie/Alias: $LATEST"
+elif [[ $INCLUDE_SENSITIVE -eq 1 ]]; then
+  echo "PRIVATE_SENSITIVE_CAPTURE — NICHT TEILEN"
 fi
 echo
 

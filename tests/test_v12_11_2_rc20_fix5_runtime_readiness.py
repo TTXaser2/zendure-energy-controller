@@ -33,10 +33,7 @@ class Rc20Fix5RuntimeReadinessTests(unittest.TestCase):
         self.assertIsInstance(ready["failed_checks"], list)
 
     def test_ready_and_health_routes_accept_pristine_state(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
+        from tests.test_v18_3_wp5_development_identity import EXPECTED
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             cfg = dict(DEFAULT_CONFIG)
@@ -53,7 +50,7 @@ class Rc20Fix5RuntimeReadinessTests(unittest.TestCase):
             health = endpoint(app, "/health")()
             ready = endpoint(app, "/ready")()
             self.assertTrue(health["alive"])
-            self.assertEqual("17.1.3", health["version"])
+            self.assertEqual(EXPECTED["version"], health["version"])
             self.assertIsInstance(ready, dict)
             self.assertFalse(ready["ready"])
             self.assertIn("settings_runtime", ready)

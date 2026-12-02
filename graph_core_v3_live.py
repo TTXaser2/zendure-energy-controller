@@ -157,6 +157,17 @@ class GraphCoreV3LiveSession:
                 self._ensure_run(conn, sample)
                 if insert_system_sample(conn, sample):
                     written += 1
+                    # A5: only accepted live samples can advance history.
+                    # Duplicates/backfill never supply new observations.
+                    from graph_primary_limit_history import record_primary_limits
+                    limits = row.get("_graph_primary_limits")
+                    minimum, maximum, gap = limits if isinstance(limits, tuple) and len(limits) == 3 else (None, None, 3000)
+                    mono = sample.get("sample_monotonic_ns")
+                    if type(mono) is int and mono >= 0:
+                        record_primary_limits(conn, run_id=self.run_id, ts_ms=ts_ms,
+                                              monotonic_ns=mono, minimum=minimum, maximum=maximum, max_gap_ms=gap)
+                    else:
+                        conn.execute("UPDATE primary_limit_intervals SET continuity_open=0 WHERE run_id=? AND continuity_open=1", (self.run_id,))
                 self._last_ts_ms = ts_ms
                 entity_context = self._entities.observe(ts_ms, row, run_id=self.run_id)
                 self._sparse.observe(

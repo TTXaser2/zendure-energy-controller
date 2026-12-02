@@ -1,42 +1,16 @@
-digraph Harvest {
-  graph [rankdir=LR, bgcolor="white", pad=0.3, nodesep=0.5, ranksep=0.8, labelloc=t,
-         label="04 — Harvest / Restüberschuss: Entry–Stay–Exit State Machine", fontsize=20, fontname="DejaVu Sans"];
-  node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=11, margin="0.13,0.08"];
-  edge [fontname="DejaVu Sans", fontsize=9, color="#444444"];
+digraph G {
+graph [rankdir=TB, labelloc=t, label="04 — V18.3.0: Harvest Entry / Stay / Exit", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-  start [shape=circle, width=.18, label="", fillcolor="#222222", style=filled];
-  inactive [label="INACTIVE\nHarvest nicht aktiv"];
-  confirm [label="ENTRY_CONFIRM\nEligibility bestätigt sich über\nfrische/distinkte Beobachtungen"];
-  active [label="ACTIVE\nBaseline-Zweig aktiv\nReason = klassifizierter Branch"];
-  hold [label="EXPORT_HOLD\nEligibility kurz verloren\nHold läuft nur mit neuen Beobachtungen"];
-  band [label="PRIMARY_BAND_LIMIT / NOT_ELIGIBLE\nkein neuer Harvest-Druck\naber SOC noch oberhalb Exit"];
-  reset [shape=note, fillcolor="#f7f7f7", label="Voraussetzungen (Auszug)\nREST_SURPLUS_HARVEST_ENABLED\nPrimär-Max-Ladeleistung bekannt\nCross-Charge enabled\nPrimärdaten fresh + valid\nZendure SOC < MAX_SOC\nMQTT-Safety nicht verletzt"];
-  reasons [shape=note, fillcolor="#f7f7f7", label="Reason-Priorität\n1 SMA_FULL_OR_IDLE\n2 HIGH_SMA_SOC_SMA_NEAR_LIMIT\n3 HIGH_SMA_SOC\n4 SMA_NEAR_LIMIT"];
-  timing [shape=note, fillcolor="#f7f7f7", label="Zeitsemantik\nmonotonic elapsed time\n+ distinct grid/primary samples\nHost-Stall zählt nicht als viele Samples"];
-  orth [shape=note, fillcolor="#f7f7f7", label="Wichtig: Harvest ist KEIN current_mode.\nEs beeinflusst die Baseline-Zielwertbildung\nim AUTO-Ladepfad."];
-
-  start -> inactive;
-  inactive -> inactive [label="Prerequisite fehlt / reset(reason)"];
-  inactive -> confirm [label="eligible_now"];
-  confirm -> confirm [label="neue unabhängige Beobachtung\nentry_progress += elapsed"];
-  confirm -> active [label="entry_progress >= confirm"];
-  confirm -> inactive [label="Eligibility vor Confirm verloren"];
-  active -> active [label="eligible_now / Hold auffrischen"];
-  active -> hold [label="!eligible && SOC >= exit && hold > 0"];
-  hold -> hold [label="neue Beobachtung / Hold dekrementieren"];
-  hold -> active [label="Eligibility kehrt zurück"];
-  hold -> band [label="Hold abgelaufen"];
-  active -> band [label="!eligible && kein Hold\nSOC >= exit"];
-  band -> active [label="eligible_now"];
-  active -> inactive [label="SOC < High-SOC-Exit\nHIGH_SMA_SOC_EXIT"];
-  hold -> inactive [label="SOC < Exit"];
-  band -> inactive [label="SOC < Exit"];
-
-  {rank=same; reset; inactive}
-  reset -> inactive [style=dashed, arrowhead=none];
-  confirm -> reasons [style=dashed, arrowhead=none];
-  confirm -> timing [style=dashed, arrowhead=none];
-  active -> orth [style=dashed, arrowhead=none];
-
-  uml_update_note [shape=note, style="filled", fillcolor="#eef5ff", fontcolor="#162e4d", fontsize=9, label="S3-Profilfenster und Bestätigungszeiten kommen aus Runtime-Settings (statt nur Festwerten).\nQuellbezug: V18.0.1 Kandidat; physische Wirkung nur episodenspezifisch"];
+ reset [label="Prerequisites: enabled, Pmax > 0, Cross-Charge,\nPrimary power valid/fresh, Zendure SOC < MAX, MQTT-Safety",shape=diamond]; inactive [label="INACTIVE / reset(reason)"];
+ classify [label="Branch-Klassifizierung (Reihenfolge)\n1 FULL_OR_IDLE: high enabled + Primary SOC ≥ full + Export ≥ high_min\n2 HIGH_SOC + NEAR_LIMIT; 3 HIGH_SOC; 4 NEAR_LIMIT\nHigh-SOC braucht frischen optionalen Primary-SOC, Floor und Export oder Restart\nNear-Limit: Pprimary ≥ saturation und Export ≥ min_export"];
+ eligible [label="eligible_now?",shape=diamond]; confirm [label="Entry-Progress bei geändertem vollständigem Grid-/Primary-Token\nmonotonic Δt; initial/Gap nur nominaler Schritt\nConfirm abhängig vom Branch/Zeitprofil"];
+ active [label="ACTIVE / Reason\nProgress ≥ Confirm aktiviert; Hold wird bei Eligibility aufgefrischt"];
+ decay [label="Bereits active?",shape=diamond]; exit [label="SOC ≥ High-SOC-Exit?",shape=diamond]; hold [label="Hold > 0?",shape=diamond]; h [label="EXPORT_HOLD: bisherigen Reason behalten\nHold nur bei neuer Beobachtung abbauen\nGap → nominaler Schritt"];
+ band [label="ACTIVE bleibt gelatcht\nPRIMARY_BAND_LIMIT (high enabled)\nsonst NOT_ELIGIBLE"];
+ loss [label="HIGH_SMA_SOC_EXIT\nActive false, Progress/Hold 0"];
+ retry [label="Inactive: Entry-Progress bei neuer Beobachtung reduzieren\nGap → 0; keine künstlichen Samples"];
+ note [shape=note,fillcolor="#fff4dc",label="Jeder Zyklus prüft Voraussetzungen neu. FULL_OR_IDLE hier ist ein Harvest-Branch,\nkein Fast-FULL_IDLE-Nachweis. Hold/Active ist kein Command- oder Wirkungsbeweis.\nLow-Primary-HOLD kann Ramp-down auslösen, weitere Exit-Pfade in handle_charge/ramp_down_charge."];
+ reset->inactive[label="nein"];reset->classify[label="ja"];classify->eligible;eligible->confirm[label="ja"];pending [label="ENTRY_CONFIRM: noch nicht aktiv"];confirm->pending[label="Confirm offen / nicht active"];confirm->active[label="Confirm erreicht / bereits active"];eligible->decay[label="nein"];decay->retry[label="nein"];decay->exit[label="ja"];exit->loss[label="nein"];exit->hold[label="ja"];hold->h[label="ja"];hold->band[label="nein"];loss->inactive;active->note[style=dashed,arrowhead=none];
 }

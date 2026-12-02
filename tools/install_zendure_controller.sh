@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# ZEC V18.0.1 update installer: supported V18.0.0 upgrade + explicit clean fresh.
+# ZEC V18.3.0: release build; external technical approval required.
 # Safety contract: no product mutation before preflight, build proof, manifest,
 # platform dependency checks and verified backup; on failure support+rollback.
 set -Eeuo pipefail
@@ -10,12 +10,12 @@ PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=root_artifact_transaction.sh
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
 
-EXPECTED_VERSION_ARG="v18_0_1"
-EXPECTED_SOURCE_VERSION="18.0.0"
-EXPECTED_SOURCE_BUILD_ID="v18.0.0-20261027"
-EXPECTED_TARGET_VERSION="18.0.1"
-EXPECTED_TARGET_BUILD_ID="v18.0.1-20261102"
-SOURCE_MANIFEST="V18_0_1_SOURCE_MANIFEST.sha256"
+EXPECTED_VERSION_ARG="v18_3_0"
+EXPECTED_SOURCE_VERSION="18.2.0"
+EXPECTED_SOURCE_BUILD_ID="v18.2.0-20261112"
+EXPECTED_TARGET_VERSION="18.3.0"
+EXPECTED_TARGET_BUILD_ID="v18.3.0-20261201"
+SOURCE_MANIFEST="V18_3_0_SOURCE_MANIFEST.sha256"
 TARGET="/opt/zendure-controller"
 BOOTSTRAP="$TARGET/.zec_first_install_bootstrap.json"
 DOWNLOAD_DIR="/home/pi/Downloads"
@@ -28,13 +28,24 @@ VERSION="${1:-}"
 }
 shift || true
 
+# Hard development hold: never infer authorization from a candidate version.
+# No bypass flag. Final release change requires actual gate evidence.
+ZEC_V18_3_0_RELEASE_HOLD=0
+if [ "$ZEC_V18_3_0_RELEASE_HOLD" -eq 1 ]; then
+  echo "RELEASE_HOLD: V18.3.0 is not installable without its final package gates." >&2
+  exit 78
+fi
+
 PREFLIGHT_ONLY=0
+ALLOW_DEGRADED_TELEMETRY=0
+INSTALL_READINESS="NOT_EVALUATED"
 FRESH_ASSERT=0
 WEB_PORT="$DEFAULT_WEB_PORT"
 WEB_PORT_EXPLICIT=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --preflight-only) PREFLIGHT_ONLY=1; shift ;;
+    --allow-degraded-telemetry) ALLOW_DEGRADED_TELEMETRY=1; shift ;;
     --fresh-install) FRESH_ASSERT=1; shift ;;
     --web-port) WEB_PORT="${2:-}"; WEB_PORT_EXPLICIT=1; shift 2 ;;
     -h|--help)
@@ -43,6 +54,7 @@ Usage: $0 ${EXPECTED_VERSION_ARG} [options]
   --preflight-only       vollständige Vorprüfung, keine Produktivmutation
   --fresh-install        bei CLEAN_FRESH_INSTALL zwingend; bestätigt absichtliche Neuinstallation
   --web-port PORT        nur Fresh Install; 1024..65535, Default 8080
+  --allow-degraded-telemetry  nur Update: stabiler neutraler HTTP-Zustand ohne MQTT-Live-Evidenz
 EOF
       exit 0 ;;
     *) echo "FEHLER: Unbekannte Option: $1" >&2; exit 2 ;;
@@ -68,13 +80,14 @@ EFFECTIVE_WEB_PORT=""
 PACKAGE_SHA256=""
 INSTALLATION_STARTED=0
 BACKUP_CREATED=0
+UPDATE_TREE_MUTATED=0
 ROOT_ARTIFACTS_BACKED_UP=0
 ROLLBACK_STARTED=0
 SUPPORT_WORK=""
 SUPPORT_ZIP=""
 BACKUP="$DOWNLOAD_DIR/zendure-controller-backup-${STAMP}.tar.gz"
-CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.0.1.${STAMP}.json"
-ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.0.1-root-artifacts-${STAMP}"
+CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.3.0.${STAMP}.json"
+ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.3.0-root-artifacts-${STAMP}"
 INSTALL_REPORT="$DOWNLOAD_DIR/zec_${VERSION}_install_report_${STAMP}.json"
 INSTALL_REPORT_COMPAT="/tmp/zec_${VERSION}_install_report.json"
 BACKUP_SHA256=""
@@ -99,7 +112,7 @@ start_support_capture() {
   local tool="$SCRIPT_DIR/zec_support_bundle.py"
   [ -f "$tool" ] || return 0
   SUPPORT_WORK="$(python3 "$tool" collect \
-    --label "v18.0.1-installer-failure" --output-dir "$DOWNLOAD_DIR" \
+    --label "v18.3.0-installer-failure" --output-dir "$DOWNLOAD_DIR" \
     --target "$TARGET" --config "$TARGET/config.json" --install-log "$INSTALL_LOG" \
     --since-epoch "$INSTALL_START_EPOCH" --stage "$stage" --error-code "$code" \
     --package-sha256 "$PACKAGE_SHA256" --source-version "$EXPECTED_SOURCE_VERSION" \
@@ -108,43 +121,81 @@ start_support_capture() {
 }
 
 finalize_support_capture() {
-  local result="$1" code="$2"
+  local result="$1" code="$2" verification="${3:-}"
+  local -a rollback_code_arg=()
+  [ -z "$verification" ] || rollback_code_arg+=(--rollback-verification "$verification")
+  [ -z "$code" ] || rollback_code_arg+=(--rollback-exit-code "$code")
   [ -n "$SUPPORT_WORK" ] || return 0
   SUPPORT_ZIP="$(python3 "$SCRIPT_DIR/zec_support_bundle.py" finalize \
     --work-dir "$SUPPORT_WORK" --output-dir "$DOWNLOAD_DIR" \
-    --rollback-result "$result" --rollback-exit-code "$code" 2>/dev/null | tail -n 1 || true)"
+    --rollback-result "$result" "${rollback_code_arg[@]}" 2>/dev/null | tail -n 1 || true)"
   [ -n "$SUPPORT_ZIP" ] && echo "Automatisches Diagnosepaket: $SUPPORT_ZIP"
 }
 
+post_rollback_diagnostics() {
+  local rollback_rc="$1" since="$2" result
+  # If the pre-rollback collector failed, still try to preserve a private
+  # post-only bundle. Never archive its partially collected raw predecessor.
+  if [ -z "$SUPPORT_WORK" ]; then
+    SUPPORT_WORK="$(mktemp -d "$DOWNLOAD_DIR/zec_${VERSION}_rollback_${STAMP}_XXXXXXXX" 2>/dev/null)" || return 1
+    echo "WARNUNG: Vor-Rollback-Diagnose nicht verfügbar; Post-Rollback-Evidenz separat." >&2
+  fi
+  result="$(timeout 40s python3 "$SCRIPT_DIR/zec_support_bundle.py" post-rollback \
+    --work-dir "$SUPPORT_WORK" --target "$TARGET" --install-mode "$INSTALL_MODE" \
+    --rollback-exit-code "$rollback_rc" --source-version "$EXPECTED_SOURCE_VERSION" \
+    --source-build-id "$EXPECTED_SOURCE_BUILD_ID" --since-epoch "$since" \
+    --controller-was-active "$CONTROLLER_WAS_ACTIVE" --replay-was-active "$REPLAY_WAS_ACTIVE" \
+    --preview-was-active "$PREVIEW_WAS_ACTIVE" 2>/dev/null)" || return 1
+  case "$result" in
+    ROLLBACK_VERIFIED|ROLLBACK_COMPLETED_WITH_WARNINGS|ROLLBACK_FAILED_OR_UNVERIFIED)
+      ROLLBACK_VERIFICATION="$result" ;;
+    *) return 1 ;;
+  esac
+}
+
 restore_previous_services() {
-  [ "$CONTROLLER_WAS_ACTIVE" -eq 1 ] && sudo systemctl start zendure-controller.service || true
-  [ "$REPLAY_WAS_ACTIVE" -eq 1 ] && sudo systemctl start zendure-replay.service || true
-  [ "$PREVIEW_WAS_ACTIVE" -eq 1 ] && sudo systemctl start zendure-status-preview.service || true
+  if [ "$CONTROLLER_WAS_ACTIVE" -eq 1 ]; then sudo systemctl start zendure-controller.service || return 1; fi
+  if [ "$REPLAY_WAS_ACTIVE" -eq 1 ]; then sudo systemctl start zendure-replay.service || return 1; fi
+  if [ "$PREVIEW_WAS_ACTIVE" -eq 1 ]; then sudo systemctl start zendure-status-preview.service || return 1; fi
+  return 0
+}
+
+stop_update_services() {
+  sudo systemctl stop zendure-controller.service || return 1
+  local unit
+  for unit in zendure-replay.service zendure-status-preview.service; do
+    if [ -e "/etc/systemd/system/$unit" ] || systemctl is-active --quiet "$unit"; then
+      sudo systemctl stop "$unit" || return 1
+    fi
+  done
+  return 0
 }
 
 rollback_update() {
-  sudo systemctl stop zendure-controller.service zendure-replay.service zendure-status-preview.service >/dev/null 2>&1 || true
-  if [ "$BACKUP_CREATED" -eq 1 ] && [ -f "$BACKUP" ]; then
-    sudo rm -rf "$TARGET"
-    sudo tar -xzf "$BACKUP" -C /opt
+  stop_update_services || return 1
+  if [ "$UPDATE_TREE_MUTATED" -eq 1 ]; then
+    [ "$BACKUP_CREATED" -eq 1 ] && [ "$ROOT_ARTIFACTS_BACKED_UP" -eq 1 ] || return 1
+    zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1
+    zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1
+    sudo systemctl daemon-reload || return 1
   fi
-  if [ "$ROOT_ARTIFACTS_BACKED_UP" -eq 1 ]; then
-    zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || true
-  fi
-  sudo systemctl daemon-reload || true
-  restore_previous_services
+  restore_previous_services || return 1
+  return 0
 }
 
 rollback_fresh() {
-  sudo systemctl disable --now zendure-controller.service >/dev/null 2>&1 || true
-  sudo systemctl disable --now zendure-replay.service zendure-status-preview.service >/dev/null 2>&1 || true
-  sudo rm -rf "$TARGET"
-  if [ "$ROOT_ARTIFACTS_BACKED_UP" -eq 1 ]; then
-    zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || true
-  else
-    for p in "${ROOT_ARTIFACTS[@]}"; do sudo rm -f "$p" || true; done
-  fi
-  sudo systemctl daemon-reload || true
+  local unit
+  # A partial fresh install may not have created all unit files yet.
+  [ "$ROOT_ARTIFACTS_BACKED_UP" -eq 1 ] || return 1
+  for unit in zendure-controller.service zendure-replay.service zendure-status-preview.service; do
+    if [ -e "/etc/systemd/system/$unit" ] || systemctl is-active --quiet "$unit"; then
+      sudo systemctl disable --now "$unit" || return 1
+    fi
+  done
+  zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1
+  sudo rm -rf "$TARGET" || return 1
+  sudo systemctl daemon-reload || return 1
+  return 0
 }
 
 on_error() {
@@ -162,19 +213,44 @@ on_error() {
   trap - ERR EXIT
   set +e
   echo
-  echo "FEHLER: V18.0.1 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
+  echo "FEHLER: V18.3.0 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
   start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"
-  local rollback_result="not_required_preflight"
+  local rollback_result="not_required_preflight" rollback_rc="" rollback_epoch
+  ROLLBACK_VERIFICATION="NOT_APPLICABLE"
+  rollback_epoch="$(date +%s)"
   if [ "$INSTALLATION_STARTED" -eq 1 ]; then
     if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
-      rollback_update
-      rollback_result="update_rollback_completed"
+      if rollback_update; then
+        rollback_rc=0
+        rollback_result="update_rollback_completed"
+      else
+        rollback_rc=$?
+        rollback_result="update_rollback_failed"
+      fi
     elif [ "$INSTALL_MODE" = "CLEAN_FRESH_INSTALL" ]; then
-      rollback_fresh
-      rollback_result="fresh_install_rollback_completed"
+      if rollback_fresh; then
+        rollback_rc=0
+        rollback_result="fresh_install_rollback_completed"
+      else
+        rollback_rc=$?
+        rollback_result="fresh_install_rollback_failed"
+      fi
     fi
   fi
-  finalize_support_capture "$rollback_result" "$code"
+  if [ -n "$rollback_rc" ]; then
+    ROLLBACK_VERIFICATION="ROLLBACK_FAILED_OR_UNVERIFIED"
+    post_rollback_diagnostics "$rollback_rc" "$rollback_epoch" || echo "WARNUNG: Post-Rollback-Diagnostik unvollständig."
+    # A failed restore can never be promoted by an endpoint observation.
+    if [ "$rollback_rc" -ne 0 ]; then ROLLBACK_VERIFICATION="ROLLBACK_FAILED_OR_UNVERIFIED"; fi
+  fi
+  echo "Rollback-Ergebnis: $rollback_result"
+  echo "ROLLBACK_VERIFICATION=$ROLLBACK_VERIFICATION"
+  case "$ROLLBACK_VERIFICATION" in
+    ROLLBACK_VERIFIED) echo "Vorheriger Zustand bestätigt; keine weitere Wiederherstellungsaktion erforderlich." ;;
+    ROLLBACK_COMPLETED_WITH_WARNINGS) echo "Vorheriger Zustand wiederhergestellt; Runtime-Warnungen beachten. Kein erneuter Rollback." ;;
+    ROLLBACK_FAILED_OR_UNVERIFIED) echo "Keine erneute Installation. Diagnosepaket und Rollback-Backup erhalten und zur Analyse bereitstellen." ;;
+  esac
+  finalize_support_capture "$rollback_result" "$rollback_rc" "$ROLLBACK_VERIFICATION"
   echo "Persistentes Installerlog: $INSTALL_LOG"
   cleanup_stage
   exit "$code"
@@ -193,8 +269,16 @@ require_basic_contract() {
 verify_manifest_at() {
   local root="$1"
   [ -f "$root/$SOURCE_MANIFEST" ] || { echo "FEHLER: $SOURCE_MANIFEST fehlt."; return 1; }
+  local -a scope
+  if [ "$root" = "$STAGED_ROOT" ]; then
+    scope=(--require-complete)
+  elif [ "$root" = "$TARGET" ]; then
+    scope=(--installed-tree)
+  else
+    echo "FEHLER: Unbekannter Manifest-Prüfpfad."; return 1
+  fi
   PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/deployment_contract.py" verify-manifest \
-    --root "$root" --manifest "$SOURCE_MANIFEST" --json >/dev/null
+    --root "$root" --manifest "$SOURCE_MANIFEST" "${scope[@]}" --json >/dev/null
 }
 
 verify_release_tree_hygiene_at() {
@@ -206,10 +290,10 @@ verify_release_tree_hygiene_at() {
 verify_build_evidence_at() {
   local root="$1"
   PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/deployment_contract.py" verify-build-evidence \
-    --root "$root" --evidence "validation/V18_0_1_BUILD_EVIDENCE.json" \
-    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.0.1" \
+    --root "$root" --evidence "validation/V18_3_0_BUILD_EVIDENCE.json" \
+    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.3.0" \
     --expected-build "$EXPECTED_TARGET_BUILD_ID" --json >/dev/null
-  echo "Build-Testevidenz für V18.0.1 verifiziert."
+  echo "Build-Testevidenz für V18.3.0 verifiziert."
 }
 
 verify_js_at() {
@@ -314,6 +398,10 @@ PY
     echo "FEHLER: --fresh-install darf ausschließlich bei CLEAN_FRESH_INSTALL verwendet werden."
     return 1
   fi
+  if [ "$ALLOW_DEGRADED_TELEMETRY" -eq 1 ] && [ "$INSTALL_MODE" != "SUPPORTED_UPDATE" ]; then
+    echo "FEHLER: --allow-degraded-telemetry ist ausschließlich für SUPPORTED_UPDATE zulässig."
+    return 1
+  fi
   if [ "$WEB_PORT_EXPLICIT" -eq 1 ] && [ "$INSTALL_MODE" != "CLEAN_FRESH_INSTALL" ]; then
     echo "FEHLER: --web-port ist ausschließlich für CLEAN_FRESH_INSTALL zulässig."
     return 1
@@ -342,6 +430,7 @@ mode_specific_preflight
 echo "PREFLIGHT_RESULT=PASS"
 echo "INSTALL_MODE=$INSTALL_MODE"
 echo "WEB_PORT=$EFFECTIVE_WEB_PORT"
+echo "ALLOW_DEGRADED_TELEMETRY=$ALLOW_DEGRADED_TELEMETRY"
 echo "PRODUCTIVE_CHANGES=NONE"
 echo "SAFE_TO_INSTALL=yes"
 echo "Persistentes Installerlog: $INSTALL_LOG"
@@ -351,7 +440,6 @@ if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-INSTALLATION_STARTED=1
 if systemctl is-active --quiet zendure-controller.service; then CONTROLLER_WAS_ACTIVE=1; fi
 if systemctl is-active --quiet zendure-replay.service; then REPLAY_WAS_ACTIVE=1; fi
 if systemctl is-active --quiet zendure-status-preview.service; then PREVIEW_WAS_ACTIVE=1; fi
@@ -360,23 +448,24 @@ if systemctl is-active --quiet zendure-status-preview.service; then PREVIEW_WAS_
 # therefore records every path as absent and gives rollback an exact contract.
 zec_backup_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}"
 ROOT_ARTIFACTS_BACKED_UP=1
+INSTALLATION_STARTED=1
 
 if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   echo "Stoppe bestehende ZEC-Dienste..."
-  sudo systemctl stop zendure-controller.service || true
-  sudo systemctl stop zendure-replay.service || true
-  sudo systemctl stop zendure-status-preview.service || true
+  stop_update_services
   echo "Erstelle vollständiges Rollback-Backup..."
   (cd /opt && sudo tar -czf "$BACKUP" zendure-controller)
   sudo chown pi:pi "$BACKUP"; chmod 600 "$BACKUP"
-  BACKUP_CREATED=1
+  tar -tzf "$BACKUP" >/dev/null
   BACKUP_SHA256="$(sha256sum "$BACKUP" | awk '{print $1}')"; BACKUP_SIZE="$(stat -c %s "$BACKUP")"
+  BACKUP_CREATED=1
   cp "$TARGET/config.json" "$CONFIG_BACKUP"; chmod 600 "$CONFIG_BACKUP"
+  UPDATE_TREE_MUTATED=1
   echo "Bereinige obsolete, sicher regenerierbare Python-Caches..."
   python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
     --target "$TARGET" --staged-root "$STAGED_ROOT" --apply --json \
     >"$STAGE_BASE/obsolete_cache_cleanup.json"
-  echo "Kopiere V18.0.1-Dateien; Benutzerdaten bleiben erhalten..."
+  echo "Kopiere V18.3.0-Dateien; Benutzerdaten bleiben erhalten..."
   rsync -a --delete \
     --exclude 'config.json' --exclude 'config.json.last-good*' --exclude 'logs/' \
     --exclude 'config-states/' --exclude '*.sqlite3' --exclude 'zec_config_snapshots.json' \
@@ -387,7 +476,7 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   (cd "$TARGET" && python3 tools/migrate_config_to_current.py --config config.json --json >"$STAGE_BASE/migration_result.json")
   (cd "$TARGET" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_verify_prestart.json")
 else
-  echo "Erzeuge saubere V18.0.0-Fresh-Installation ohne config.json..."
+  echo "Erzeuge saubere V18.3.0-Fresh-Installation ohne config.json..."
   sudo install -d -o pi -g pi -m 0750 "$TARGET"
   rsync -a --exclude '__pycache__/' --exclude '.pytest_cache/' "$STAGED_ROOT/" "$TARGET/"
   sudo chown -R pi:pi "$TARGET"
@@ -465,6 +554,7 @@ PY
     sleep 1
   done
   [ "$ok" -eq 1 ] || { echo "FEHLER: Fresh-Install-Erfolgszustand innerhalb 30 s nicht erreicht."; false; }
+  INSTALL_READINESS="FIRST_INSTALL_SETUP"
   echo "Fresh-Install-Erfolgszustand bestätigt: FIRST_INSTALL_SETUP / ready=false / control_allowed=false."
 else
   echo "Update-Abnahme am tatsächlich wirksamen Webendpoint $BASE_URL (maximal 90 Sekunden)..."
@@ -475,33 +565,57 @@ else
   READY_OK=0
   TRANSITIONAL_STREAK=0
   TRANSITIONAL_ACCEPTED=0
+  DEGRADED_STREAK=0
+  DEGRADED_KEY=""
+  DEGRADED_ACCEPTED=0
+  READY_STARTED=$SECONDS
   while [ "$SECONDS" -lt "$READY_DEADLINE" ]; do
     if curl -fsS --connect-timeout 1 --max-time 2 "$BASE_URL/ready" >"$READY_BODY" 2>/dev/null \
        && python3 -m json.tool <"$READY_BODY" >"$READY_JSON" 2>/dev/null; then
       RESULT="$(cd "$TARGET" && python3 tools/evaluate_installation_readiness.py "$READY_BODY" 2>/dev/null || true)"
+      if [ "$ALLOW_DEGRADED_TELEMETRY" -eq 1 ] && [[ "$RESULT" == REJECT:UNSAFE_COMMAND_LIFECYCLE || "$RESULT" == REJECT:CRITICAL_CHECK_CROSS_CHARGE_SECOND_BATTERY ]] \
+        && curl -fsS --connect-timeout 1 --max-time 2 "$BASE_URL/status" >"$STAGE_BASE/status_for_readiness.json" 2>/dev/null; then
+        RESULT="$(cd "$TARGET" && python3 tools/evaluate_installation_readiness.py "$READY_BODY" --allow-degraded-telemetry --status-json "$STAGE_BASE/status_for_readiness.json" 2>/dev/null || true)"
+      fi
       case "$RESULT" in
         READY:*) READY_OK=1; break ;;
+        DEGRADED_TELEMETRY:*)
+          TRANSITIONAL_STREAK=0
+          if [ "$RESULT" != "$DEGRADED_KEY" ]; then DEGRADED_STREAK=0; DEGRADED_KEY="$RESULT"; fi
+          DEGRADED_STREAK=$((DEGRADED_STREAK + 1))
+          if [ "$DEGRADED_STREAK" -ge 15 ] && [ $((SECONDS - READY_STARTED)) -ge 30 ]; then
+            DEGRADED_ACCEPTED=1; break
+          fi
+          ;;
         TRANSITIONAL:*)
+          DEGRADED_STREAK=0; DEGRADED_KEY=""
           TRANSITIONAL_STREAK=$((TRANSITIONAL_STREAK + 1))
           if [ "$TRANSITIONAL_STREAK" -ge 15 ] && [ "$SECONDS" -ge 30 ]; then
             TRANSITIONAL_ACCEPTED=1
             break
           fi
           ;;
-        *) TRANSITIONAL_STREAK=0 ;;
+        *) TRANSITIONAL_STREAK=0; DEGRADED_STREAK=0; DEGRADED_KEY="" ;;
       esac
     else
-      TRANSITIONAL_STREAK=0
+      TRANSITIONAL_STREAK=0; DEGRADED_STREAK=0; DEGRADED_KEY=""
     fi
     sleep 1
   done
   if [ "$READY_OK" -eq 1 ]; then
+    INSTALL_READINESS="FULL_READY"
     echo "Controller vollständig ready=true."
+  elif [ "$DEGRADED_ACCEPTED" -eq 1 ]; then
+    INSTALL_READINESS="DEGRADED_TELEMETRY_ACCEPTED"
+    echo "WARNUNG: Explizit erlaubter, stabiler neutraler HTTP-Zustand; Runtime bleibt degraded."
+    echo "COMMAND_EFFECT_VERIFICATION=NOT_EVALUABLE"
+    [ -s "$READY_JSON" ] && cat "$READY_JSON"
   elif [ "$TRANSITIONAL_ACCEPTED" -eq 1 ]; then
+    INSTALL_READINESS="LIMIT_READBACK_CONVERGENCE"
     echo "WARNUNG: Controller ist noch nicht global ready=true, aber der Produktivstart ist sicher bestätigt."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
   else
-    echo "FEHLER: V18.0.1 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
+    echo "FEHLER: V18.3.0 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
     false
   fi
@@ -521,8 +635,14 @@ import json,os,sys,time
 from pathlib import Path
 payload={
  'format':'ZEC_V16_2_0_INSTALL_REPORT_V1','status':'ok','completed_epoch_s':time.time(),
- 'install_mode':'$INSTALL_MODE','source':{'version':'$EXPECTED_SOURCE_VERSION','build_id':'$EXPECTED_SOURCE_BUILD_ID'} if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
+ 'install_mode':'$INSTALL_MODE',
+ 'allow_degraded_telemetry':bool($ALLOW_DEGRADED_TELEMETRY),
+ 'readiness_acceptance':'$INSTALL_READINESS',
+ 'command_effect_verification':'NOT_EVALUABLE',
+ 'installation_result':'PASS_WITH_WARNINGS' if '$INSTALL_READINESS' in ('DEGRADED_TELEMETRY_ACCEPTED','LIMIT_READBACK_CONVERGENCE') else 'PASS',
+ 'source':{'version':'$EXPECTED_SOURCE_VERSION','build_id':'$EXPECTED_SOURCE_BUILD_ID'} if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
  'target':{'version':'$EXPECTED_TARGET_VERSION','build_id':'$EXPECTED_TARGET_BUILD_ID'},
+ 'package_sha256':'$PACKAGE_SHA256',
  'web_endpoint':{'host':'127.0.0.1','port':int('$EFFECTIVE_WEB_PORT')},
  'release_backup':{'path':'$BACKUP','sha256':'$BACKUP_SHA256','size':int('$BACKUP_SIZE')} if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
  'config_backup':'$CONFIG_BACKUP' if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
@@ -557,7 +677,9 @@ PY
 
 trap - ERR EXIT
 cleanup_stage
-echo "V18.0.0 erfolgreich installiert."
+echo "V${EXPECTED_TARGET_VERSION} erfolgreich installiert."
+echo "READINESS_ACCEPTANCE=$INSTALL_READINESS"
+if [ "$INSTALL_READINESS" = "DEGRADED_TELEMETRY_ACCEPTED" ]; then echo "INSTALLATION_RESULT=PASS_WITH_WARNINGS"; fi
 echo "Installationsmodus: $INSTALL_MODE"
 [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ] && echo "Backup: $BACKUP" || true
 [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ] && echo "Backup-SHA256: $BACKUP_SHA256" || true

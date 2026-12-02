@@ -1,0 +1,24 @@
+digraph G {
+ graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.28,ranksep=0.5,labelloc=t,label="24 — Gerätegebundene Readback-Qualifizierung (V18.3.0 Kandidat)",fontname="DejaVu Sans",fontsize=17];
+ node [shape=box,style="rounded,filled",fillcolor="#e8f0f7",color="#38546e",fontname="DejaVu Sans",fontsize=11,margin="0.15,0.10"];
+ edge [color="#49657b",fontname="DejaVu Sans",fontsize=9];
+ receipt [label="MQTT / HTTP: Gerät, Generation, Original-Receipt\nIdentität, Reihenfolge, endliche Zeitbasis, Wertprüfung"];
+ records [label="Quellbezogene Records\nRetained / ungültig / abgelaufen ≠ Live-Evidenz"];
+ owner [label="Bestehende Auswahl (Owner)\nkeine neue Quellenarbitration"];
+ qual [label="qualify_selected je Core-Feld\nExakter ausgewählter Wert + Epoch; monotones Alter\nZwei frische widersprüchliche Quellen → CONFLICT\nSonst CURRENT oder NOT_CURRENT_OR_UNBOUND"];
+ raw [label="Raw snapshot / Quality\nnur Diagnose, nicht Command-Freigabe"];
+ flash [shape=diamond,label="smartMode CURRENT\nund Wert = 1?"];
+ complete [shape=diamond,label="Alle 4 Core-Felder CURRENT?\nsmartMode / acMode / inputLimit / outputLimit"];
+ blocked [label="Aktive Leistungsbefehle gesperrt\nWAIT_SMART_MODE_READBACK (Retry)"];
+ active [label="Flashschutz bestätigt\nbestehender Full-State-/READY-/Retry-Vertrag"];
+ noeval [label="Readback-Match = NOT_EVALUABLE\nfalse ist hier kein bestätigter Mismatch"];
+ desired [shape=diamond,label="Desired-Sequenz > 0\nund Intent != IDLE?"];
+ cmp [label="Atomarer Vergleich aller 4 Core-Felder\nNONE / Feld / MULTIPLE"];
+ safe [shape=note,fillcolor="#fff4dc",label="Safety-Neutralisierung bleibt separat.\nReadback-Match ist weder Publish-ACK\nnoch unabhängiger physischer Wirkungsnachweis."];
+ receipt -> records; records -> raw; records -> qual; owner -> qual;
+ qual -> flash; qual -> complete;
+ flash -> blocked [label="nein"]; flash -> active [label="ja"];
+ complete -> noeval [label="nein"]; complete -> desired [label="ja"];
+ desired -> noeval [label="nein"]; desired -> cmp [label="ja"];
+ blocked -> safe [style=dashed]; active -> safe [style=dashed]; cmp -> safe [style=dashed]; noeval -> safe [style=dashed];
+}

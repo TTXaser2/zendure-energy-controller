@@ -6,7 +6,7 @@ V12.11.2-RC12 schließt den nach der RC11-Produktivprüfung erkannten Zendure-Co
 
 ## Verifizierter Gerätekontrakt
 
-Auf dem produktiven Gerät `DEMOZEC00000001` wurden per retained MQTT-Discovery bestätigt:
+Auf dem produktiven Gerät `ZECDEMO00000001` (Kennung für die Publikationsfassung synthetisch ersetzt) wurden per retained MQTT-Discovery bestätigt:
 
 ```text
 smartMode/set  → ON / OFF

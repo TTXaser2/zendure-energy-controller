@@ -1,35 +1,25 @@
 digraph G {
-graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.38, ranksep=0.48, labelloc=t, fontsize=20, fontname="DejaVu Sans"];
-node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=10.3, margin="0.14,0.08"];
-edge [fontname="DejaVu Sans", fontsize=8.5, color="#444444"];
-graph [label="13 — FULL/IDLE Deep Dive: Harvest vs. Fast Capture getrennt"];
-s [shape=circle,width=.18,label="",fillcolor="#222222",style=filled];
-subgraph cluster_h { label="Harvest-Klassifikation: SMA_FULL_OR_IDLE"; color="#bbbbbb";
-hcond [label="Harvest enabled + Primary valid + Zendure < MAX_SOC\nPrimary SOC ≥ HARVEST_SMA_FULL_SOC_PERCENT (Default 98%)\nExport ≥ HARVEST_HIGH_SMA_SOC_MIN_EXPORT_W (Default 300 W)"];
-hconfirm [label="Entry-Confirm über DISTINCT/FRESH Beobachtungen\nHigh-SOC-Zeitprofil: morgens 60 s, mittags 30 s, nachmittags 15 s\n(default/fallback konfigurierbar)"];
-hactive [label="Harvest active\nreason = SMA_FULL_OR_IDLE"];
-ref [shape=diamond,label="unabhängige physische Zendure-AC-Referenz valide?"];
-abs [label="ABSOLUTE_EXPORT_CAPTURE\nexport_capture_target = actual_zendure_charge + grid_export\nraw baseline target = export_capture_target"];
-fb [label="Referenz nicht valide → INCREMENTAL_FALLBACK\nlast_input + effective_export × CONTROL_GAIN"];
-B [label="Clamp → Smoothing → Ramp → langsame Baseline B"];
-hcond->hconfirm->hactive->ref; ref->abs[label="ja"]; ref->fb[label="nein"]; abs->B; fb->B;
-}
-subgraph cluster_f { label="Fast-Klassifikation: FULL_IDLE (eigener Vertrag)"; color="#bbbbbb";
-fcond [label="Primary SOC ≥ 99%\n|Primary power| ≤ 100 W\nExport ≥ 100 W\nalle Fast-Guards/Command-Readiness erfüllt"];
-fconfirm [label="15 s Bestätigung über eigene DISTINCT/FRESH Zeitleiste\nBeobachtungslücke >10 s bricht Kontinuität"];
-state [label="fast_capture_primary_state = FULL_IDLE\ndesired O = export"];
-head [label="O auf Zendure-Headroom begrenzen\nAttack 400 W/s, Release 100 W/s"];
-mode [shape=diamond,label="Fast mode"];
-shadow [label="shadow: B physisch\nO nur Diagnose"];
-active [label="active: command = min(ZendureLimit, B+O)"];
-fcond->fconfirm->state->head->mode; mode->shadow[label="shadow"]; mode->active[label="active"];
-}
-cc [label="Cross-Charge danach\nbei Konflikt O=0 und Schutz gegen B neu bewerten"];
-e [shape=doublecircle,width=.2,label=""];
-s->hcond; B->fcond[style=dashed,label="Fast wird nach B separat berechnet"]; shadow->cc; active->cc; cc->e;
+graph [rankdir=TB, labelloc=t, label="13 — V18.3.0: FULL_OR_IDLE und FULL_IDLE getrennt", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-warn [shape=note,fillcolor="#fff7df",label="WICHTIG: SMA_FULL_OR_IDLE ≠ Fast FULL_IDLE.\nÄhnliche Namen, aber unterschiedliche Schwellen, Bestätigungszeiten und Rollen.\nHarvest bildet B; Fast bildet nur Overlay O."];
-hactive->warn[style=dashed,arrowhead=none]; state->warn[style=dashed,arrowhead=none];
-
-  uml_update_note [shape=note, style="filled", fillcolor="#eef5ff", fontcolor="#162e4d", fontsize=9, label="High-SOC-Profil-Confirm ist konfigurierbar; genannte 60/30/15 s sind Defaultwerte.\nQuellbezug: V18.0.1 Kandidat; physische Wirkung nur episodenspezifisch"];
+ inputs [label="Unabhängig frische Messwerte / jeweilige Guards",shape=ellipse];
+ subgraph cluster_h {label="Harvest: SMA_FULL_OR_IDLE (bildet B)";color="#aeb8c2";
+ h [label="High-SOC-Harvest enabled + gültige Primary-Power\nPrimary SOC ≥ full (Default 98%)\nGrid-Export ≥ high_min (Default 300 W)\nKEIN |Primary-P|≤100-W-Kriterium"];
+ ht [label="Entry-Confirm: Grid/Primary-Token\nHigh-SOC-Zeitprofil 60/30/15 s (Defaults)"];
+ ref [label="Unabhängige AC-Referenz gültig?",shape=diamond]; cap [label="ABSOLUTE_EXPORT_CAPTURE\nB_raw = Pz_charge + raw Grid-Export"];
+ fb [label="INCREMENTAL_FALLBACK\nB_prev + effective_export × Gain"];
+ B [label="Clamp, Smoothing, Ramp → B"];
+ h->ht->ref;ref->cap[label="ja"];ref->fb[label="nein"];cap->B;fb->B;
+ }
+ subgraph cluster_f {label="Fast: FULL_IDLE (bildet O)";color="#aeb8c2";
+ f [label="Eigene Fast-Guards, SOC ≥99%\n|Primary-P| ≤100 W, effective_export ≥100 W"];
+ ft [label="15 s Confirm, eigenes vollständiges Token-Tupel\nGap >10 s: Reset; Unknown mit Export: O=0"];
+ o [label="desired O=effective_export\nHeadroom, A400/R100; Shadow nur Diagnose"];
+ f->ft->o;
+ }
+ ca [label="Care-PV größer B? Fast überspringen / O=0\nsonst Fast optional und unabhängig vom Harvest-Reason"];
+ cmd [label="CC: bei Konflikt O=0, B neu prüfen\nCommand-Owner; keine Wirkungsbehauptung",fillcolor="#e9f4eb"];
+ inputs->h;B->ca;ca->f[label="Fast zulässig"];ca->cmd[label="Care / Fast off"];o->cmd;
+ note [shape=note,fillcolor="#fff4dc",label="Fast FULL_IDLE braucht nicht zwingend Harvest ACTIVE, aber Harvest-Enable.\nBei bewiesener Fast-Episode und fehlendem Export kann R100-Release erfolgen.\nS3 sma_priority ändert den FULL_OR_IDLE-Capture-Zweig nicht."];cmd->note[style=dashed,arrowhead=none];
 }

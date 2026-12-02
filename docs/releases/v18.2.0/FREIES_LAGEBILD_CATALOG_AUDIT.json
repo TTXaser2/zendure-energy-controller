@@ -1,0 +1,356 @@
+{
+  "status": "PASS",
+  "problems": [],
+  "system_series": [
+    {
+      "series_id": "grid_power_w",
+      "label_key": "graph.series.grid_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Netzleistung",
+      "group": "grid"
+    },
+    {
+      "series_id": "raw_grid_power_w",
+      "label_key": "graph.series.raw_grid_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Netz Rohwert",
+      "group": "grid"
+    },
+    {
+      "series_id": "control_grid_power_w",
+      "label_key": "graph.series.control_grid_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Netz Regelwert",
+      "group": "control"
+    },
+    {
+      "series_id": "control_grid_power_smoothed_w",
+      "label_key": "graph.series.control_grid_power_smoothed_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Netz Regelwert geglättet",
+      "group": "control"
+    },
+    {
+      "series_id": "pv_power_w",
+      "label_key": "graph.series.pv_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "PV-Leistung",
+      "group": "grid"
+    },
+    {
+      "series_id": "house_power_w",
+      "label_key": "graph.series.house_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Hausverbrauch",
+      "group": "grid"
+    },
+    {
+      "series_id": "zendure_actual_power_w",
+      "label_key": "graph.series.zendure_actual_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Zendure Istleistung",
+      "group": "storage"
+    },
+    {
+      "series_id": "zendure_soc_percent",
+      "label_key": "graph.series.zendure_soc_percent",
+      "unit": "%",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Zendure SOC",
+      "group": "storage"
+    },
+    {
+      "series_id": "primary_power_w",
+      "label_key": "graph.series.primary_power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Primärspeicher Leistung",
+      "group": "storage"
+    },
+    {
+      "series_id": "primary_soc_percent",
+      "label_key": "graph.series.primary_soc_percent",
+      "unit": "%",
+      "temporal_type": "continuous",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Primärspeicher SOC",
+      "group": "storage"
+    },
+    {
+      "series_id": "target_raw_w",
+      "label_key": "graph.series.target_raw_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Ziel Rohwert",
+      "group": "control"
+    },
+    {
+      "series_id": "target_limited_w",
+      "label_key": "graph.series.target_limited_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Ziel nach Limits",
+      "group": "control"
+    },
+    {
+      "series_id": "target_filtered_w",
+      "label_key": "graph.series.target_filtered_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Ziel gefiltert",
+      "group": "control"
+    },
+    {
+      "series_id": "target_step_limited_w",
+      "label_key": "graph.series.target_step_limited_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Ziel nach Schrittbegrenzung",
+      "group": "control"
+    },
+    {
+      "series_id": "target_final_w",
+      "label_key": "graph.series.target_final_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Reglerziel final",
+      "group": "control"
+    },
+    {
+      "series_id": "command_desired_target_w",
+      "label_key": "graph.series.command_desired_target_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Command Sollwert",
+      "group": "command"
+    },
+    {
+      "series_id": "command_readback_target_w",
+      "label_key": "graph.series.command_readback_target_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "system",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Command Readback",
+      "group": "command"
+    }
+  ],
+  "entity_series": [
+    {
+      "series_id": "power_w",
+      "label_key": "graph.entity_series.power_w",
+      "unit": "W",
+      "temporal_type": "continuous",
+      "entity_scope": "entity",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "power",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Leistung",
+      "group": "other"
+    },
+    {
+      "series_id": "soc_percent",
+      "label_key": "graph.entity_series.soc_percent",
+      "unit": "%",
+      "temporal_type": "continuous",
+      "entity_scope": "entity",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "SOC",
+      "group": "other"
+    },
+    {
+      "series_id": "target_w",
+      "label_key": "graph.entity_series.target_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "entity",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Sollwert",
+      "group": "other"
+    },
+    {
+      "series_id": "readback_target_w",
+      "label_key": "graph.entity_series.readback_target_w",
+      "unit": "W",
+      "temporal_type": "target",
+      "entity_scope": "entity",
+      "storage_encoding": "scaled_integer_v1",
+      "storage_scale": 10,
+      "aggregation": "state_numeric",
+      "resolutions": [
+        "highres",
+        "1min"
+      ],
+      "label": "Readback Sollwert",
+      "group": "other"
+    }
+  ],
+  "max_selected_series": 18,
+  "excluded_context_or_journal_fields": [
+    "battery_care_stage_transition",
+    "care_enabled",
+    "care_grid_cap_w",
+    "care_stage",
+    "control_reason",
+    "last_full_soc_days",
+    "limiter"
+  ],
+  "catalog_is_metadata_not_coverage_proof": true,
+  "new_v3_numeric_series_added": 0
+}

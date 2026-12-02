@@ -18,10 +18,12 @@ controlled coexistence testing with further local SMA listeners.
 from __future__ import annotations
 
 import json
+import math
 import socket
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
@@ -53,6 +55,7 @@ class SmaEnergyMeterReading:
 
 @dataclass
 class SmaEnergyMeterSnapshot:
+    generation: int = 0
     enabled: bool = False
     running: bool = False
     configured_group: str = "239.12.255.254"
@@ -69,6 +72,7 @@ class SmaEnergyMeterSnapshot:
     last_consumption_power_w: Optional[float] = None
     last_feedin_power_w: Optional[float] = None
     last_received_epoch: Optional[float] = None
+    last_received_monotonic: Optional[float] = None
     last_susy_id: Optional[int] = None
     last_serial_number: Optional[int] = None
     packet_count: int = 0
@@ -97,7 +101,11 @@ class SmaEnergyMeterSnapshot:
     def age_s(self) -> Optional[int]:
         if self.last_received_epoch is None:
             return None
-        return max(0, int(time.time() - self.last_received_epoch))
+        # The live listener records its original receipt, independently of wall time.
+        stamp = self.last_received_monotonic
+        age = (time.monotonic() - stamp if stamp is not None
+               else time.time() - self.last_received_epoch)
+        return int(age) if math.isfinite(age) and age >= 0 else None
 
 
 def _read_u16_be(data: bytes, offset: int) -> Optional[int]:
@@ -299,18 +307,58 @@ class SmaEnergyMeterClient:
         self._sock: Optional[socket.socket] = None
         self._snapshot = SmaEnergyMeterSnapshot()
         self._devices: Dict[str, Dict[str, Any]] = {}
-        self._current_key: Optional[Tuple[str, int, str, str, str]] = None
+        self._current_key: Optional[Tuple[Any, ...]] = None
+        self._generation = 0
+
+    @staticmethod
+    def configuration_key(cfg: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            str(cfg.get("SMA_ENERGY_METER_GROUP", "239.12.255.254") or "239.12.255.254"),
+            int(cfg.get("SMA_ENERGY_METER_PORT", 9522) or 9522),
+            str(cfg.get("SMA_ENERGY_METER_INTERFACE", "") or ""),
+            str(cfg.get("SMA_ENERGY_METER_SUSY_ID", "") or "").strip(),
+            str(cfg.get("SMA_ENERGY_METER_SERIAL", "") or "").strip(),
+            normalize_socket_mode(cfg.get("SMA_ENERGY_METER_SOCKET_MODE", "group_bind")),
+            max(1.0, _cfg_float(cfg, "SMA_ENERGY_METER_PACKET_GAP_WARN_SECONDS", 5.0)),
+        )
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def _invalidate_reading_locked(self) -> None:
+        self._snapshot.running = False
+        self._snapshot.last_power_w = None
+        self._snapshot.last_consumption_power_w = None
+        self._snapshot.last_feedin_power_w = None
+        self._snapshot.last_received_epoch = None
+        self._snapshot.last_received_monotonic = None
+        self._snapshot.last_susy_id = None
+        self._snapshot.last_serial_number = None
+        self._snapshot.selected_device_key = ""
+        self._snapshot.selected_device_matched = False
+
+    def _stop_locked(self) -> None:
+        # Never clear an event belonging to an older listener. Each thread
+        # owns its socket; invalidating the generation precedes closing it.
+        self._stop.set()
+        self._generation += 1
+        self._snapshot.generation = self._generation
+        self._invalidate_reading_locked()
+        sock, self._sock = self._sock, None
+        self._current_key = None
+        self._thread = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def ensure_started(self, cfg: Dict[str, Any]) -> None:
         enabled = bool(cfg.get("SMA_ENERGY_METER_PASSIVE_ENABLED", False)) or str(cfg.get("GRID_METER_SOURCE", "shelly_http")) == "sma_energy_meter_udp"
-        group = str(cfg.get("SMA_ENERGY_METER_GROUP", "239.12.255.254") or "239.12.255.254")
-        port = int(cfg.get("SMA_ENERGY_METER_PORT", 9522) or 9522)
-        interface = str(cfg.get("SMA_ENERGY_METER_INTERFACE", "") or "")
-        susy_filter = str(cfg.get("SMA_ENERGY_METER_SUSY_ID", "") or "").strip()
-        serial_filter = str(cfg.get("SMA_ENERGY_METER_SERIAL", "") or "").strip()
-        socket_mode = normalize_socket_mode(cfg.get("SMA_ENERGY_METER_SOCKET_MODE", "group_bind"))
-        gap_warn_s = max(1.0, _cfg_float(cfg, "SMA_ENERGY_METER_PACKET_GAP_WARN_SECONDS", 5.0))
-        key = (group, port, interface, susy_filter, serial_filter, socket_mode, gap_warn_s)
+        key = self.configuration_key(cfg)
+        group, port, interface, susy_filter, serial_filter, socket_mode, gap_warn_s = key
         with self._lock:
             self._snapshot.enabled = enabled
             self._snapshot.configured_group = group
@@ -320,66 +368,72 @@ class SmaEnergyMeterClient:
             self._snapshot.configured_serial = serial_filter
             self._snapshot.configured_socket_mode = socket_mode
             self._snapshot.packet_gap_warn_s = gap_warn_s
-        if not enabled:
-            self.stop()
-            return
-        with self._lock:
+            if not enabled:
+                if self._current_key is not None:
+                    self._stop_locked()
+                return
             if self._thread and self._thread.is_alive() and self._current_key == key:
                 return
-        self.stop()
-        self._stop.clear()
-        with self._lock:
+            self._stop_locked()
+            self._stop = threading.Event()
             self._current_key = key
             self._devices = {}
-            self._snapshot.running = False
-            self._snapshot.last_error = "starting"
-            self._snapshot.devices_json = "{}"
-            self._snapshot.detected_device_count = 0
-            self._snapshot.packet_count = 0
-            self._snapshot.decode_count = 0
-            self._snapshot.ignored_count = 0
-            self._snapshot.error_count = 0
-            self._snapshot.packet_rate_per_min = 0.0
-            self._snapshot.last_packet_gap_s = None
-            self._snapshot.max_packet_gap_s = None
-            self._snapshot.last_large_gap_s = None
-            self._snapshot.last_large_gap_epoch = None
-        self._thread = threading.Thread(target=self._listen_loop, args=(key,), name="sma-energy-meter-listener", daemon=True)
-        self._thread.start()
+            # Reset all generation-local diagnostics, including socket fields.
+            self._snapshot = SmaEnergyMeterSnapshot(
+                generation=self._generation, enabled=True, configured_group=group,
+                configured_port=port, configured_interface=interface,
+                configured_susy_id=susy_filter, configured_serial=serial_filter,
+                configured_socket_mode=socket_mode, packet_gap_warn_s=gap_warn_s,
+                last_error="starting")
+            self._thread = threading.Thread(target=self._listen_loop,
+                args=(key, self._generation, self._stop),
+                name="sma-energy-meter-listener", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        sock = self._sock
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
         with self._lock:
-            self._sock = None
-            self._snapshot.running = False
-            self._current_key = None
+            self._stop_locked()
+
+    @contextmanager
+    def observation_guard(self, observation: SmaEnergyMeterSnapshot):
+        """Fence the controller's State commit against a listener replacement."""
+        with self._lock:
+            if (observation.generation != self._generation
+                    or self._snapshot.last_received_monotonic is None):
+                raise RuntimeError("SMA Energy Meter: überholter Empfangskontext")
+            yield
 
     def read_grid_power(self, cfg: Dict[str, Any]) -> float:
-        self.ensure_started(cfg)
+        return float(self.read_grid_observation(cfg).last_power_w)
+
+    def read_grid_observation(self, cfg: Dict[str, Any]) -> SmaEnergyMeterSnapshot:
+        """Return value and original receipt from one locked snapshot."""
         timeout_s = int(cfg.get("SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS", cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15)) or 15)
-        snap = self.snapshot()
+        with self._lock:
+            self.ensure_started(cfg)
+            snap = self.snapshot()
         if snap.last_power_w is None or snap.last_received_epoch is None:
             raise RuntimeError("SMA Energy Meter: noch kein gültiges Paket vom ausgewählten Gerät empfangen")
-        age = time.time() - snap.last_received_epoch
+        stamp = snap.last_received_monotonic
+        if stamp is None or not math.isfinite(stamp):
+            raise RuntimeError("SMA Energy Meter: keine gültige monotone Empfangszeit")
+        age = time.monotonic() - stamp
+        if not math.isfinite(age) or age < 0:
+            raise RuntimeError("SMA Energy Meter: ungültige monotone Empfangszeit")
         if age > timeout_s:
             raise RuntimeError(f"SMA Energy Meter: letzter Wert ist nicht aktuell ({int(age)} s, Timeout {timeout_s} s)")
-        return float(snap.last_power_w)
+        return snap
 
     def snapshot(self) -> SmaEnergyMeterSnapshot:
         with self._lock:
             return SmaEnergyMeterSnapshot(**self._snapshot.__dict__)
 
-    def _listen_loop(self, key: Tuple[Any, ...]) -> None:
+    def _listen_loop(self, key: Tuple[Any, ...], generation: int, stop_event: threading.Event) -> None:
         group, port, interface, susy_filter_text, serial_filter_text, socket_mode, gap_warn_s = key
-        susy_filter = int(susy_filter_text, 0) if susy_filter_text else None
-        serial_filter = int(serial_filter_text, 0) if serial_filter_text else None
+        sock = None
         try:
+            susy_filter = int(susy_filter_text, 0) if susy_filter_text else None
+            serial_filter = int(serial_filter_text, 0) if serial_filter_text else None
             iface_ip = _get_interface_ipv4(interface)
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             reuseaddr_enabled = False
@@ -425,9 +479,11 @@ class SmaEnergyMeterClient:
                 except OSError:
                     multicast_if_set = False
             sock.settimeout(1.0)
-            listener_started = time.time()
-            last_packet_epoch: Optional[float] = None
+            listener_started = time.monotonic()
+            last_packet_monotonic: Optional[float] = None
             with self._lock:
+                if generation != self._generation or stop_event.is_set():
+                    return
                 self._sock = sock
                 self._snapshot.running = True
                 self._snapshot.resolved_interface_ip = iface_ip
@@ -441,23 +497,26 @@ class SmaEnergyMeterClient:
                 self._snapshot.reuseport_enabled = reuseport_enabled
                 self._snapshot.reuseport_error = reuseport_error
                 self._snapshot.multicast_if_set = multicast_if_set
-            while not self._stop.is_set():
+            while not stop_event.is_set():
                 try:
                     packet, addr = sock.recvfrom(4096)
                 except socket.timeout:
                     continue
                 except OSError as exc:
-                    if not self._stop.is_set():
-                        self._record_error(str(exc))
+                    if not stop_event.is_set():
+                        self._record_error(str(exc), generation)
                     break
+                received_monotonic = time.monotonic()
                 now = time.time()
-                packet_gap = None if last_packet_epoch is None else max(0.0, now - last_packet_epoch)
-                last_packet_epoch = now
+                packet_gap = None if last_packet_monotonic is None else max(0.0, received_monotonic - last_packet_monotonic)
+                last_packet_monotonic = received_monotonic
                 source_ip = addr[0] if addr else ""
                 reading = parse_sma_energy_meter_packet(packet, now, source_ip=source_ip)
                 with self._lock:
+                    if generation != self._generation or stop_event.is_set():
+                        break
                     self._snapshot.packet_count += 1
-                    elapsed = max(1.0, now - listener_started)
+                    elapsed = max(1.0, received_monotonic - listener_started)
                     self._snapshot.packet_rate_per_min = round(float(self._snapshot.packet_count) * 60.0 / elapsed, 1)
                     if packet_gap is not None:
                         rounded_gap = round(float(packet_gap), 3)
@@ -477,6 +536,7 @@ class SmaEnergyMeterClient:
                             self._snapshot.last_consumption_power_w = reading.consumption_power_w
                             self._snapshot.last_feedin_power_w = reading.feedin_power_w
                             self._snapshot.last_received_epoch = reading.received_epoch
+                            self._snapshot.last_received_monotonic = received_monotonic
                             self._snapshot.last_susy_id = reading.susy_id
                             self._snapshot.last_serial_number = reading.serial_number
                         else:
@@ -487,14 +547,21 @@ class SmaEnergyMeterClient:
                         self._snapshot.error_count += 1
                         self._snapshot.last_error = "Paket empfangen, aber kein bekannter Gesamtleistungswert dekodiert"
         except Exception as exc:
-            self._record_error(str(exc))
+            self._record_error(str(exc), generation)
         finally:
             with self._lock:
-                self._snapshot.running = False
+                if generation == self._generation:
+                    stop_event.set()
+                    self._generation += 1
+                    self._snapshot.generation = self._generation
+                    self._current_key = None
+                    self._invalidate_reading_locked()
+                    if self._sock is sock:
+                        self._sock = None
             try:
-                if self._sock is not None:
-                    self._sock.close()
-            except Exception:
+                if sock is not None:
+                    sock.close()
+            except OSError:
                 pass
 
     @staticmethod
@@ -516,7 +583,9 @@ class SmaEnergyMeterClient:
         self._snapshot.detected_device_count = len(self._devices)
         self._snapshot.devices_json = json.dumps(self._devices, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
-    def _record_error(self, message: str) -> None:
+    def _record_error(self, message: str, generation: int) -> None:
         with self._lock:
+            if generation != self._generation:
+                return
             self._snapshot.error_count += 1
             self._snapshot.last_error = message

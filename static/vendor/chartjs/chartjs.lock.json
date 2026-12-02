@@ -1,0 +1,14 @@
+{
+  "schema": "ZEC_CHARTJS_VENDOR_LOCK_V1",
+  "library": "Chart.js",
+  "version": "4.6.1",
+  "format": "UMD",
+  "path": "static/vendor/chartjs/chart.umd.min.js",
+  "sha256": "87364cc2b2a76a6684929e7d6b80b18a897794db38400caff1fcf1791c6925d2",
+  "origin_url": "https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.6.1/chart.umd.min.js",
+  "license": "MIT",
+  "license_file": "static/vendor/chartjs/LICENSE.chartjs.txt",
+  "status": "BUNDLE_SUPPLIED_HASH_PINNED_PENDING_REAL_BROWSER_AND_FULL_RELEASE_GATES",
+  "size_bytes": 210082,
+  "provenance": "User-supplied chart.umd.min.js, header Chart.js 4.6.1, UMD marker, Node syntax PASS; not externally byte-compared with CDN"
+}

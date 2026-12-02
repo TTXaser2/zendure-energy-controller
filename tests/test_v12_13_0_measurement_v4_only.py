@@ -70,18 +70,9 @@ class V12130MeasurementV4OnlyTests(unittest.TestCase):
         self.assertEqual((), steps2)
 
 
-    def test_installer_accepts_v14_0_0_r2_and_targets_v14_1_3_preserving_v3(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_installer
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_installer(self, Path(__file__).resolve().parents[1])
-            return
+    def test_installer_preserves_graph_v3_without_rebuild(self):
         script = (ROOT / "tools/install_zendure_controller.sh").read_text(encoding="utf-8")
         for marker in (
-            'EXPECTED_VERSION_ARG="v17_1_3"',
-            'EXPECTED_SOURCE_VERSION="17.1.2"',
-            'EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"',
-            'EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"',
-            'SOURCE_MANIFEST="V17_1_3_SOURCE_MANIFEST.sha256"',
             'tools/v14_cutover.py verify', 'graph_core_v3_preserved',
         ):
             self.assertIn(marker, script)

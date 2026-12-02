@@ -4,8 +4,8 @@
 
 The tool is intentionally maintenance-window oriented: it creates a brand-new
 SQLite database and never mutates the legacy V2 database. Measurement V4 is the
-primary historical source. The legacy DB is optional and is used only to copy
-validated graph_config_timeline rows for comparison/rollback continuity.
+primary historical source. The optional legacy DB preserves validated config
+history, explicit retention and prospectively observed primary-limit evidence.
 """
 from __future__ import annotations
 
@@ -209,6 +209,8 @@ def rebuild(
     entity_config: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     started = time.time()
+    if legacy_db is not None and output.resolve() == legacy_db.resolve():
+        raise ValueError("REBUILD_OUTPUT_IS_LEGACY_SOURCE")
     if output.exists() and not reset:
         raise SystemExit(f"Zieldatenbank existiert bereits: {output}; --reset erforderlich")
     if reset:
@@ -373,6 +375,11 @@ def rebuild(
             presorted=True, commit=False,
         )
         legacy_config_rows = _copy_legacy_config_timeline(conn, legacy_db)
+        # A5 history is prospective and must never be reconstructed from old
+        # V4 fields or present-day configuration. Preserve only explicit
+        # already-instrumented evidence with its original provenance.
+        from graph_primary_limit_history import copy_primary_limit_history
+        legacy_primary_limit_rows = copy_primary_limit_history(legacy_db, conn) if legacy_db else 0
 
         # WP5: derive compact availability from the permanent 1-minute layer,
         # then copy and reapply any deliberate high-res retention from a prior
@@ -415,6 +422,7 @@ def rebuild(
             "invalid_numeric_fields": dict(sorted(invalid_numeric_fields.items())),
             "snapshot_count": len(snapshot_map),
             "legacy_config_rows_copied": legacy_config_rows,
+            "legacy_primary_limit_rows_copied": legacy_primary_limit_rows,
             "retention_rows_copied": retention_rows_copied,
             "retention_reapplied": retention_reapplied,
             "config_timeline": config_result,

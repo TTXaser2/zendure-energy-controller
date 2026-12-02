@@ -31,6 +31,7 @@ from cross_charge import (
     second_battery_topics,
 )
 from primary_storage_modbus import get_primary_storage_template, resolve_modbus_endpoint
+from zendure_local_api import classify_local_api_error, local_api_error_description
 
 
 @dataclass
@@ -214,7 +215,7 @@ def validate_config_semantics(
                 if not isinstance(data, dict) or ("properties" not in data and "packData" not in data):
                     issues.append(_issue(
                         "ERROR",
-                        "Die lokale Zendure-API unter {} ist erreichbar, liefert aber keine erwartete properties/report-Antwort. Speichern wurde verhindert, weil diese Datenquelle als aktive Telemetriequelle verwendet würde.".format(url),
+                        "Die konfigurierte lokale Zendure-API ist erreichbar, liefert aber keine erwartete properties/report-Antwort. Speichern wurde verhindert, weil diese Datenquelle als aktive Telemetriequelle verwendet würde.",
                         ["ZENDURE_LOCAL_IP", "ZENDURE_LOCAL_API_TIMEOUT_SECONDS"],
                         "Netzwerk",
                         "ZENDURE_LOCAL_API_INVALID_RESPONSE",
@@ -222,7 +223,7 @@ def validate_config_semantics(
             except Exception as exc:
                 issues.append(_issue(
                     "ERROR",
-                    "Die lokale Zendure-API unter {} konnte nicht erfolgreich abgefragt werden: {}. Speichern wurde verhindert, weil diese Datenquelle als aktive Telemetriequelle verwendet würde.".format(url, exc),
+                    "Die konfigurierte lokale Zendure-API konnte nicht erfolgreich abgefragt werden: {} Speichern wurde verhindert, weil diese Datenquelle als aktive Telemetriequelle verwendet würde.".format(local_api_error_description(classify_local_api_error(exc))),
                     ["ZENDURE_LOCAL_IP", "ZENDURE_LOCAL_API_TIMEOUT_SECONDS"],
                     "Netzwerk",
                     "ZENDURE_LOCAL_API_UNREACHABLE",

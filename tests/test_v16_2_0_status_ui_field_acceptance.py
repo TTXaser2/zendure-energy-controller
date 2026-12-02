@@ -53,8 +53,6 @@ def _snap(zendure_power=1200, primary_power=2300):
     }
 
 
-def test_release_identity_is_v17_1_3():
-    assert (APP_VERSION, APP_VERSION_LABEL, APP_BUILD_ID) == ("17.1.3", "V17.1.3", "v17.1.3-20261022")
 
 
 def test_directional_remaining_energy_and_power_bars_charge():
@@ -161,8 +159,9 @@ def test_status_css_top_aligns_storage_and_has_directional_power_meter():
     css = (ROOT / "static/status_v2.css").read_text(encoding="utf-8")
     assert ".zec-storage-layout{display:grid" in css
     assert "align-items:start" in css
-    assert ".zec-power-meter.is-discharge .zec-power-meter-track{justify-content:flex-end}" in css
+    assert ".zec-power-meter.is-discharge .zec-power-meter-track{justify-content:flex-start}" in css
     assert ".zec-power-meter.is-discharge .zec-power-meter-track i{background:var(--zec-amber)}" in css
+    assert ".zec-power-meter-track i{display:block;width:var(--power-fill,0%);height:100%;border-radius:inherit;background:var(--zec-green)" in css
     assert ".zec-detail-row.zec-actual-row" in css
     assert "font-size:17px" in css
 
@@ -179,7 +178,7 @@ def test_mobile_settings_commit_bar_stays_fixed_after_search_edit():
 
 def test_client_soc_day_cache_rejects_today_role_mismatch_and_now_is_conditional():
     js = (ROOT / "static/status_v2.js").read_text(encoding="utf-8")
-    assert "zec:soc-day:v16.2" in js
+    assert __import__("re").search(r"zec:soc-day:[^:]+:\$\{date\}", js)
     assert "Boolean(payload?.is_today)!==roleToday" in js
     assert "if(p.is_today)entries.push" in js
     assert "if(p.is_today){const now=new Date()" in js
@@ -239,4 +238,5 @@ def test_midnight_rebuilds_previous_day_instead_of_reusing_partial_today_cache()
 
 
 def test_field_tool_derives_supported_update_source_from_installer_contract():
-    assert _expected_update_source() == {"version": "17.1.2", "build_id": "v17.1.2-20261021"}
+    from tests.test_v18_3_wp5_development_identity import EXPECTED
+    assert _expected_update_source() == {"version": EXPECTED["update_source_version"], "build_id": EXPECTED["update_source_build_id"]}
