@@ -41,9 +41,10 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
           <button type="button" class="gf-button compact" id="gfRefresh">Aktualisieren</button>
         </div>
         <div class="gf-toolbar-status">
-          <span id="gfRuntimeBadge" class="gf-badge neutral">History wird geprüft…</span>
-          <span id="gfLoadBadge" class="gf-badge neutral">noch keine Daten</span>
-          <span id="gfBusyBadge" class="gf-busy-badge" hidden><span class="gf-spinner" aria-hidden="true"></span><span id="gfBusyText">Ansicht wird geladen…</span></span>
+          <span id="gfRuntimeBadge" class="gf-badge neutral" role="status" aria-label="Graph-Laufzeit">History wird geprüft…</span>
+          <span id="gfRangeBadge" class="gf-badge neutral" role="status" aria-label="Analysezeitraum">Zeitraum: 24h</span>
+          <span id="gfLoadBadge" class="gf-badge neutral" role="status" aria-label="Datenstatus">noch keine Daten</span>
+          <span id="gfBusyBadge" class="gf-busy-badge" role="status" aria-label="Ladevorgang" hidden><span class="gf-spinner" aria-hidden="true"></span><span id="gfBusyText">Ansicht wird geladen…</span></span>
         </div>
         <div class="gf-custom-range" id="gfCustomRange" hidden>
           <label>Von <input id="gfFrom" type="datetime-local"></label>
@@ -86,6 +87,10 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
               <strong>Freies Lagebild</strong>
               <span>Beliebige verfügbare Reihen kombinieren.</span>
             </button>
+            <button type="button" class="gf-investigation" data-gf-investigation="care">
+              <strong>Battery Care verstehen</strong>
+              <span>Historische Care-Anforderungen und ihre Beweisgrenzen untersuchen.</span>
+            </button>
           </nav>
 
           <div id="gfFreeSeries" class="gf-free-series" hidden>
@@ -113,6 +118,7 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
                 <div id="gfPowerCursorCard" class="gf-cursor-card" hidden></div>
                 <div id="gfPowerEmpty" class="gf-empty" hidden>Im gewählten Zeitraum sind für diese Ansicht keine Leistungswerte verfügbar.</div>
               </div>
+              <div id="gfPowerCursorInline" class="gf-cursor-inline" data-gf-cursor-inline hidden aria-live="off"></div>
             </div>
             <div class="gf-lane-busy" hidden><span class="gf-spinner"></span><span>Daten werden geladen…</span></div>
           </article>
@@ -128,6 +134,7 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
                 <div id="gfSocCursorCard" class="gf-cursor-card" hidden></div>
                 <div id="gfSocEmpty" class="gf-empty" hidden>Keine SOC-Daten im sichtbaren Zeitraum.</div>
               </div>
+              <div id="gfSocCursorInline" class="gf-cursor-inline" data-gf-cursor-inline hidden aria-live="off"></div>
             </div>
             <div class="gf-lane-busy" hidden><span class="gf-spinner"></span><span>Daten werden geladen…</span></div>
           </article>
@@ -220,6 +227,16 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
             </div>
             <div class="gf-lane-busy" hidden><span class="gf-spinner"></span><span>Vergleich wird geladen…</span></div>
           </section>
+
+          <section class="gf-lane gf-care-panel" id="gfCarePanel" data-gf-lane="care" aria-label="Battery-Care-Phasen und Episoden" hidden>
+            <header class="gf-lane-head"><div><span class="gf-kicker">Battery Care</span><h2>Schutz-/Ladeepisoden</h2></div><div class="gf-lane-head-right"><span class="gf-badge neutral" id="gfCareStatus" role="status">Historie laden…</span><div class="gf-lane-tools" aria-label="Battery-Care-Lane anordnen"><button type="button" data-gf-lane-move="up" aria-label="Battery Care nach oben">↑</button><button type="button" data-gf-lane-move="down" aria-label="Battery Care nach unten">↓</button><button type="button" data-gf-lane-toggle aria-controls="gfCareBody" aria-expanded="true" aria-label="Battery Care einklappen">▾</button></div></div></header>
+            <div class="gf-lane-body" id="gfCareBody">
+            <p class="gf-help">Beobachtete Care-Anforderungen, keine zugesicherte Gerätewirkung. Fehlende Historie bedeutet nicht null Eingriffe.</p>
+            <div id="gfCareContext" class="gf-care-context" aria-live="polite">Historischer Policy-Kontext wird geladen…</div>
+            <div id="gfCarePhaseTrack" class="gf-care-phase-track" aria-label="Care-Stufen auf der synchronen Zeitachse"></div>
+            <div id="gfCareEpisodeList" class="gf-care-episode-list" aria-label="Beobachtete Care-Episoden"></div>
+            </div>
+          </section>
         </section>
 
         <aside class="gf-context-panel" id="gfContextPanel" aria-label="Kontext und Inspector">
@@ -235,6 +252,10 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
 
           <section class="gf-context-body is-active" data-gf-context-body="inspector">
             <div class="gf-context-title"><span class="gf-kicker">Cursor</span><h2>Regler-Inspector</h2><span id="gfInspectorTime" class="gf-badge neutral">kein Punkt gewählt</span></div>
+            <section id="gfCareInspector" class="gf-care-inspector" aria-label="Care-Episodenbelege" hidden>
+              <h3>Care-Anlass und Evidenz</h3>
+              <div id="gfCareInspectorBody"></div>
+            </section>
             <div id="gfInspectorEmpty" class="gf-context-empty">Klicke in einen Graphen oder eine Zustandsspur. Alle Lanes bleiben dabei zeitlich synchron.</div>
             <div id="gfInspectorContent" hidden>
               <div class="gf-inspector-section gf-inspector-core"><h3>Messwerte</h3><div id="gfInspectorMeasurements" class="gf-kv-list"></div></div>
@@ -250,6 +271,11 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
             <div class="gf-context-title"><span class="gf-kicker">Ursache / Wirkung</span><h2>Command-Follow</h2><button type="button" class="gf-info" data-gf-info="command" aria-label="Info zu Command-Follow">i</button><span id="gfCommandBadge" class="gf-badge neutral">kein Command</span></div>
             <div id="gfCommandEmpty" class="gf-context-empty">Wähle im Inspector einen korrelierten Publish-Event oder einen Publish in der Ereignisspur.</div>
             <div id="gfCommandContent" hidden>
+              <div class="gf-command-navigation" role="group" aria-label="Chronologische Publish-Navigation">
+                <button type="button" id="gfCommandPrevious" class="gf-button" aria-label="Vorheriges persistiertes Publish" disabled>← Vorheriges Publish</button>
+                <span id="gfCommandPosition" role="status" aria-live="polite">Keine weitere persistierte Publish-Aufzeichnung im Zeitraum</span>
+                <button type="button" id="gfCommandNext" class="gf-button" aria-label="Nächstes persistiertes Publish" disabled>Nächstes Publish →</button>
+              </div>
               <div id="gfCommandSummary" class="gf-kv-list"></div>
               <div id="gfCommandLegend" class="gf-inline-legend gf-command-legend" aria-label="Command-Legende"></div>
               <div class="gf-chart-wrap gf-chart-context"><canvas id="gfCommandChart"></canvas></div>
@@ -269,7 +295,7 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
       <button type="button" id="gfMobileContextButton" class="gf-mobile-context-button" aria-label="Inspector öffnen">Inspector</button>
       <div id="gfInfoPopover" class="gf-info-popover" role="tooltip" hidden></div>
     </main>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="/static/vendor/chartjs/chart.umd.min.js?v=4.6.1"></script>
     <script src="/static/graph_v14_1.js?v=''' + html.escape(version_label) + r'''" defer></script>
     '''
     return page

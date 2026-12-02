@@ -6,18 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-if 'paho' not in sys.modules:
-    paho = types.ModuleType('paho')
-    pm = types.ModuleType('paho.mqtt')
-    pc = types.ModuleType('paho.mqtt.client')
-    pc.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    pc.Client = lambda *args, **kwargs: types.SimpleNamespace(
-        on_message=None,on_connect=None,on_disconnect=None,
-        username_pw_set=lambda *a,**k:None,
-        connect=lambda *a,**k:None,loop_start=lambda *a,**k:None,
-        subscribe=lambda *a,**k:None,publish=lambda *a,**k:types.SimpleNamespace(rc=0),
-    )
-    sys.modules.update({'paho':paho,'paho.mqtt':pm,'paho.mqtt.client':pc})
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from controller_logic import ZendureController
 from state import ControllerState

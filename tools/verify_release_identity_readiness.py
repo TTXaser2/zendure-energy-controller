@@ -167,7 +167,8 @@ def check(root: Path, *, version: str, build_id: str,
         except (OSError, ValueError, AttributeError):
             errors.append('UML_MANIFEST_INVALID')
 
-    field_path = root/'tools'/('v'+version.split('.')[0]+'_field_acceptance.py')
+    current_contract=bool(re.fullmatch(r'\d+\.\d+\.\d+',version)) and tuple(map(int,version.split('.'))) >= (18,3,0)
+    field_path = root/'tools'/('regular_field_acceptance.py' if current_contract else 'v'+version.split('.')[0]+'_field_acceptance.py')
     if not field_path.is_file():
         errors.append('VERSIONED_FIELD_ACCEPTANCE_TOOL_MISSING')
     checked['candidate'] = {'version': version,'label':label,'build_id':build_id}

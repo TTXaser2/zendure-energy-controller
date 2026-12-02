@@ -3,16 +3,7 @@ import time
 import types
 import unittest
 
-# Unit tests do not need a real broker client.
-if "paho" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    paho_client.Client = lambda *args, **kwargs: types.SimpleNamespace()
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from config_manager import DEFAULT_CONFIG
 from controller_logic import ZendureController

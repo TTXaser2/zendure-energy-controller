@@ -128,21 +128,17 @@ def find_csv_files(config: Dict[str, Any], log_dir: Optional[str], files: Sequen
 
 
 def sniff_dialect(path: Path) -> csv.Dialect:
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            sample = fh.read(8192)
-        if not sample:
-            return csv.excel
-        try:
-            return csv.Sniffer().sniff(sample, delimiters=";,\t,")
-        except Exception:
-            class Semi(csv.excel):
-                delimiter = ";"
-            if sample.count(";") >= sample.count(","):
-                return Semi
-            return csv.excel
-    except Exception:
-        return csv.excel
+    # Column names, not quoted diagnostic payloads, determine the delimiter.
+    # Keep the existing tab-delimited legacy input support and bound the read.
+    with path.open("r", encoding="utf-8-sig", newline="") as fh:
+        header = fh.readline(65537)
+    if len(header) > 65536:
+        raise ValueError(f"Measurement CSV header exceeds 65536 characters: {path}")
+    delimiter = max((";", ",", "\t"), key=header.count)
+    class HeaderDialect(csv.excel):
+        pass
+    HeaderDialect.delimiter = delimiter
+    return HeaderDialect
 
 
 def _row_schema_supported(row: Dict[str, Any]) -> bool:

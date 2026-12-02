@@ -32,13 +32,6 @@ class V12112Rc6UiDiagnosticsHotfixTests(unittest.TestCase):
                 return route.endpoint
         raise AssertionError(f"Route {method} {path} not found")
 
-    def test_version(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
 
     def test_wide_desktop_has_four_columns_medium_two_mobile_one(self):
         css = Path("static/status_v2.css").read_text(encoding="utf-8")
@@ -77,7 +70,11 @@ class V12112Rc6UiDiagnosticsHotfixTests(unittest.TestCase):
             snap,
             events=[],
         )
-        self.assertEqual("Aktuell", payload["diag"]["mqtt"])
+        # F06: an aggregate legacy OK string without admitted critical-group
+        # live evidence must not imply actual current reception or stability.
+        self.assertEqual("Kein aktueller Live-Nachweis", payload["diag"]["mqtt"])
+        self.assertEqual("NOT_CURRENT", payload["diag"]["mqtt_recovery"]["phase"])
+        self.assertFalse(payload["diag"]["mqtt_recovery"]["stable"])
         self.assertEqual("Noch kein relevantes Kommando", payload["diag"]["effect"])
         self.assertEqual("Sonstige, nicht einzeln erfasste Verarbeitung", payload["diag"]["slowest_step"])
         self.assertEqual("Aktiv", payload["logging"]["status"])
@@ -114,6 +111,11 @@ class V12112Rc6UiDiagnosticsHotfixTests(unittest.TestCase):
                 journal._observe(conn, base)
                 journal._observe(conn, base)
                 base["zendure_mqtt_overall_status"] = "ZENDURE_MQTT_OK"
+                base["zendure_mqtt_live_confirmed"] = True
+                base["zendure_mqtt_missing_critical_groups"] = ""
+                base["zendure_mqtt_stale_critical_groups"] = ""
+                base["zendure_mqtt_recovery"] = {"phase":"RECEIVING", "diagnostic_only":True,
+                    "required_s":90,"critical_age_s":0,"distinct_group_observations_min2":{"soc":1,"headunit_power":1}}
                 journal._observe(conn, base)
                 journal._observe(conn, base)
                 base["zendure_mqtt_overall_status"] = "ZENDURE_MQTT_PARTIAL_STALE"
@@ -161,7 +163,8 @@ class V12112Rc6UiDiagnosticsHotfixTests(unittest.TestCase):
             rows = journal.list_recent(days=2, limit=250)
             self.assertEqual(1, len(rows))
             self.assertEqual("Zendure-Telemetrie wieder aktuell", rows[0]["title"])
-            self.assertIn("Datenversorgung vollständig wiederhergestellt", rows[0]["detail"])
+            self.assertIn("stabile MQTT-Recovery nicht daraus ableitbar", rows[0]["detail"])
+            self.assertIn("Fehlende/stale kritische Gruppen: headunit_power", rows[0]["detail"])
             self.assertEqual(3, rows[0]["occurrence_count"])
 
 

@@ -6,7 +6,7 @@ from config_validator import validate_config_semantics
 from sma_energy_meter import SmaEnergyMeterClient, parse_sma_energy_meter_packet, _get_interface_ipv4
 
 
-from sma_packet_fixtures import make_packet
+from tests.sma_packet_fixtures import make_packet
 
 
 class SmaRc3ParserTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class SmaRc3ClientTests(unittest.TestCase):
     def test_filter_accepts_only_configured_serial(self):
         client = SmaEnergyMeterClient()
         selected = parse_sma_energy_meter_packet(make_packet(serial=1234567890, import_w=1000, export_w=0), 1000.0, "192.168.0.10")
-        other = parse_sma_energy_meter_packet(make_packet(serial=1000000002, import_w=3000, export_w=0), 1001.0, "192.168.0.11")
+        other = parse_sma_energy_meter_packet(make_packet(serial=2222222222, import_w=3000, export_w=0), 1001.0, "192.168.0.11")
         self.assertTrue(client._matches_filter(selected, 999, 1234567890))
         self.assertFalse(client._matches_filter(other, 999, 1234567890))
 

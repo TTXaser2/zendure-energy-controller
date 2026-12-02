@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+umask 077
 
 DURATION_MINUTES=20
 INTERVAL_SECONDS=2
@@ -44,62 +46,43 @@ TS="$(date +%Y%m%d_%H%M%S)"
 WORK="$OUTPUT_DIR/zec_resync_diag_${TS}"
 ARCHIVE="${WORK}.tar.gz"
 START_JOURNAL="$(date '+%Y-%m-%d %H:%M:%S')"
-mkdir -p "$WORK"
+mkdir "$WORK"
 
-curl -fsS --max-time 5 "${BASE_URL}/operational-events?days=2&limit=1000" \
-  > "$WORK/operational_events_before.json" 2> "$WORK/operational_events_before.err" || true
-
-python3 - "$WORK/status_samples.jsonl" "$DURATION_MINUTES" "$INTERVAL_SECONDS" "$BASE_URL" <<'PY'
+python3 - "$WORK" "$DURATION_MINUTES" "$INTERVAL_SECONDS" "$BASE_URL" "$SCRIPT_DIR" <<'PYCODE'
 import datetime as dt
 import json
+from pathlib import Path
 import sys
 import time
-import urllib.request
 
-out_path = sys.argv[1]
+sys.path.insert(0, str(Path(sys.argv[5]).parent))
+from tools.zec_support_bundle import fetch_diagnostic_json, http_snapshot, project_resync_status
+work = Path(sys.argv[1])
 duration_s = max(1.0, float(sys.argv[2]) * 60.0)
 interval_s = max(0.5, float(sys.argv[3]))
 base_url = sys.argv[4].rstrip("/")
+events_url = base_url + "/operational-events?days=2&limit=1000&include_recovery_evidence=true"
+http_snapshot(work, "operational_events_before", events_url)
 end_at = time.monotonic() + duration_s
-keys = (
-    "operating_mode", "control_reason", "zendure_target_signed_power",
-    "actual_zendure_power_w", "actual_zendure_power_valid",
-    "zendure_mqtt_overall_status", "zendure_mqtt_status_reason",
-    "zendure_mqtt_connected", "zendure_mqtt_live_confirmed",
-    "zendure_mqtt_critical_data_age_s", "zendure_mqtt_missing_critical_groups",
-    "zendure_mqtt_stale_critical_groups", "zendure_mqtt_topic_groups_json",
-    "command_uncertain_mqtt_active", "command_uncertain_mqtt_status",
-    "command_resync_count", "command_resync_last_time", "command_resync_reason",
-    "command_resync_suppressed_count", "command_resync_suppressed_last_time",
-    "command_resync_suppressed_reason", "command_effect_state_category",
-    "command_effect_state_reason", "mqtt_commands_sent_total", "loop_counter",
-)
-
-def iso_now():
-    return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 sample = 0
-with open(out_path, "w", encoding="utf-8", buffering=1) as out:
+with (work / "status_samples.jsonl").open("w", encoding="utf-8", buffering=1) as out:
     while time.monotonic() < end_at:
         started = time.monotonic()
         sample += 1
-        row = {"captured_at": iso_now(), "sample": sample}
+        row = {"captured_at": dt.datetime.now().astimezone().isoformat(timespec="milliseconds"), "sample": sample}
         try:
-            with urllib.request.urlopen(base_url + "/status", timeout=3) as response:
-                data = json.loads(response.read().decode("utf-8", errors="replace"))
-            for key in keys:
-                row[key] = data.get(key)
+            row.update(project_resync_status(fetch_diagnostic_json(base_url + "/status", timeout=3)))
             row["request_ok"] = True
         except Exception as exc:
-            row.update({"request_ok": False, "request_error": repr(exc)})
+            # Error bodies and arbitrary exception strings are not evidence.
+            row.update({"request_ok": False, "request_error": type(exc).__name__})
         out.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
         remaining = interval_s - (time.monotonic() - started)
         if remaining > 0:
             time.sleep(remaining)
-PY
-
-curl -fsS --max-time 5 "${BASE_URL}/operational-events?days=2&limit=1000" \
-  > "$WORK/operational_events_after.json" 2> "$WORK/operational_events_after.err" || true
+http_snapshot(work, "operational_events_after", events_url)
+PYCODE
 
 # Use journalctl's unambiguous local-time format. ISO strings containing T and
 # a numeric UTC offset were rejected on the target Pi in the earlier helper.
@@ -117,7 +100,18 @@ journalctl -u zendure-controller.service --since "$START_JOURNAL" \
   vmstat 1 10
 } > "$WORK/system_snapshot.txt" 2>&1 || true
 
-tar -C "$(dirname "$WORK")" -czf "$ARCHIVE" "$(basename "$WORK")"
+# Reuse the shared redactor before publishing any archive; fail closed if it fails.
+python3 - "$WORK" "$INSTALL_DIR/config.json" "$ARCHIVE" "$SCRIPT_DIR" <<'PYCODE'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[4]).parent))
+from tools.zec_support_bundle import (sanitize_work_tree, config_for_diagnostic_redaction,
+                                      _secret_values_from_config, publish_resync_archive)
+config = Path(sys.argv[2])
+work = Path(sys.argv[1])
+sanitize_work_tree(work, _secret_values_from_config(config), config_for_diagnostic_redaction(config))
+publish_resync_archive(work, Path(sys.argv[3]))
+PYCODE
 rm -rf "$WORK"
 echo "Fertig: $ARCHIVE"
 ls -lh "$ARCHIVE"

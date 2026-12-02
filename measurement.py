@@ -4,6 +4,7 @@
 # This file is part of Zendure Energy Controller.
 # See LICENSE, NOTICE and DISCLAIMER.md for license, attribution and warranty information.
 
+import math
 from typing import Any, Dict, Optional
 
 
@@ -13,6 +14,26 @@ def to_int_or_none(value: Any) -> Optional[int]:
     try:
         return int(float(value))
     except Exception:
+        return None
+
+
+def telemetry_int(value: Any, *, minimum: Optional[float] = None,
+                  maximum: Optional[float] = None) -> Optional[int]:
+    """Validate a raw numerical measurement before legacy integer conversion.
+
+    Unlike discrete command/config properties, physical measurements can be
+    fractional. Preserve existing truncation for valid measurements, but do
+    not let truncation turn an out-of-range sample into an apparently valid one.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        numeric = float(value)
+        if (not math.isfinite(numeric) or (minimum is not None and numeric < minimum)
+                or (maximum is not None and numeric > maximum)):
+            return None
+        return int(numeric)
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

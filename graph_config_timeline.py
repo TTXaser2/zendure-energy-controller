@@ -2,6 +2,7 @@
 """Historical effective-config overlay timeline for the SOC day graph."""
 from __future__ import annotations
 
+import math
 import json
 import os
 import sqlite3
@@ -11,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from csv_logger import compute_config_control_hash
 from measurement_db import resolve_measurement_db_path
 
-TIMELINE_VERSION = "1"
+TIMELINE_VERSION = "2"
 
 
 def _hhmm(params: Mapping[str, Any], prefix: str, derived: str, default: str) -> str:
@@ -24,7 +25,26 @@ def _hhmm(params: Mapping[str, Any], prefix: str, derived: str, default: str) ->
         return default
 
 
+def _historical_care_grid_cap(params: Mapping[str, Any]) -> Tuple[Optional[float], bool]:
+    """Distinguish a proven *no cap* (explicit None) from an unknown legacy key.
+
+    Historical data may only use the actual effective value serialized in the
+    hash-bound config snapshot, not today's registry defaults.  A missing key
+    does not mean that a previously deployed device had the current default.
+    """
+    key = "BATTERY_CARE_GRID_CHARGE_MAX_POWER_W"
+    if key not in params:
+        return None, False
+    value = params[key]
+    if value is None:  # Explicitly observed optional-unlimited setting.
+        return None, True
+    if type(value) in (int, float) and math.isfinite(value) and 1 <= value <= 2400:
+        return float(value), True
+    return None, False
+
+
 def overlay_from_parameters(params: Mapping[str, Any]) -> Dict[str, Any]:
+    cap_w, cap_known = _historical_care_grid_cap(params)
     return {
         "min_soc": params.get("MIN_SOC_PERCENT"),
         "max_soc": params.get("MAX_SOC_PERCENT"),
@@ -39,6 +59,8 @@ def overlay_from_parameters(params: Mapping[str, Any]) -> Dict[str, Any]:
         "care_r": params.get("BATTERY_CARE_RESERVE_SOC_PERCENT"),
         "care_n": params.get("BATTERY_CARE_GRID_TRIGGER_SOC_PERCENT"),
         "care_e": params.get("BATTERY_CARE_EMERGENCY_SOC_PERCENT"),
+        "care_grid_cap_w": cap_w,
+        "care_grid_cap_known": int(cap_known),
     }
 
 
@@ -64,7 +86,9 @@ def ensure_graph_config_schema(conn: sqlite3.Connection) -> None:
             care_end TEXT,
             care_r REAL,
             care_n REAL,
-            care_e REAL
+            care_e REAL,
+            care_grid_cap_w REAL,
+            care_grid_cap_known INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -72,6 +96,7 @@ def ensure_graph_config_schema(conn: sqlite3.Connection) -> None:
     column_types = {
         "care_enabled": "INTEGER", "care_start": "TEXT", "care_end": "TEXT",
         "care_r": "REAL", "care_n": "REAL", "care_e": "REAL",
+        "care_grid_cap_w": "REAL", "care_grid_cap_known": "INTEGER NOT NULL DEFAULT 0",
     }
     existing = {row[1] for row in conn.execute("PRAGMA table_info(graph_config_timeline)")}
     for column, sql_type in column_types.items():
@@ -89,6 +114,7 @@ def _semantic_tuple(config_hash: str, known: bool, overlay: Mapping[str, Any]) -
         overlay.get("care_enabled"), str(overlay.get("care_start") or ""),
         str(overlay.get("care_end") or ""), overlay.get("care_r"),
         overlay.get("care_n"), overlay.get("care_e"),
+        overlay.get("care_grid_cap_w"), int(bool(overlay.get("care_grid_cap_known"))),
     )
 
 
@@ -109,15 +135,15 @@ def upsert_timeline_entry(
     digest = str(config_hash or "").strip()
     if not digest:
         return False
-    ov = dict(overlay or {}) if known else {"min_soc": None, "max_soc": None, "reserve_soc": None, "night_start": "", "night_end": "", "care_enabled": None, "care_start": None, "care_end": None, "care_r": None, "care_n": None, "care_e": None}
+    ov = dict(overlay or {}) if known else {"min_soc": None, "max_soc": None, "reserve_soc": None, "night_start": "", "night_end": "", "care_enabled": None, "care_start": None, "care_end": None, "care_r": None, "care_n": None, "care_e": None, "care_grid_cap_w": None, "care_grid_cap_known": 0}
     desired = _semantic_tuple(digest, known, ov)
-    extra = ",care_enabled,care_start,care_end,care_r,care_n,care_e"
+    extra = ",care_enabled,care_start,care_end,care_r,care_n,care_e,care_grid_cap_w,care_grid_cap_known"
     columns = "config_control_hash,known,min_soc,max_soc,reserve_soc,night_start,night_end" + extra
     exact = conn.execute(
         f"SELECT {columns} FROM graph_config_timeline WHERE effective_from_ms=?", (ts,)
     ).fetchone()
     if exact is not None:
-        exact_tuple = (str(exact[0]), int(exact[1]), exact[2], exact[3], exact[4], str(exact[5] or ""), str(exact[6] or ""), exact[7], str(exact[8] or ""), str(exact[9] or ""), exact[10], exact[11], exact[12])
+        exact_tuple = (str(exact[0]), int(exact[1]), exact[2], exact[3], exact[4], str(exact[5] or ""), str(exact[6] or ""), exact[7], str(exact[8] or ""), str(exact[9] or ""), exact[10], exact[11], exact[12], exact[13], int(bool(exact[14])))
         if exact_tuple == desired:
             return False
     previous = conn.execute(
@@ -125,19 +151,20 @@ def upsert_timeline_entry(
         (ts,),
     ).fetchone()
     if previous is not None:
-        prev_tuple = (str(previous[0]), int(previous[1]), previous[2], previous[3], previous[4], str(previous[5] or ""), str(previous[6] or ""), previous[7], str(previous[8] or ""), str(previous[9] or ""), previous[10], previous[11], previous[12])
+        prev_tuple = (str(previous[0]), int(previous[1]), previous[2], previous[3], previous[4], str(previous[5] or ""), str(previous[6] or ""), previous[7], str(previous[8] or ""), str(previous[9] or ""), previous[10], previous[11], previous[12], previous[13], int(bool(previous[14])))
         existing_same_ts = conn.execute("SELECT 1 FROM graph_config_timeline WHERE effective_from_ms=?", (ts,)).fetchone()
         if prev_tuple == desired and existing_same_ts is None:
             return False
     conn.execute(
         """INSERT OR REPLACE INTO graph_config_timeline(
             effective_from_ms,config_control_hash,known,min_soc,max_soc,reserve_soc,night_start,night_end,source,
-            care_enabled,care_start,care_end,care_r,care_n,care_e
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            care_enabled,care_start,care_end,care_r,care_n,care_e,care_grid_cap_w,care_grid_cap_known
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (ts, digest, 1 if known else 0, ov.get("min_soc"), ov.get("max_soc"), ov.get("reserve_soc"),
          str(ov.get("night_start") or ""), str(ov.get("night_end") or ""), str(source or "runtime"),
          ov.get("care_enabled"), ov.get("care_start"), ov.get("care_end"),
-         ov.get("care_r"), ov.get("care_n"), ov.get("care_e")),
+         ov.get("care_r"), ov.get("care_n"), ov.get("care_e"),
+         ov.get("care_grid_cap_w"), int(bool(ov.get("care_grid_cap_known")))),
     )
     # If the following entry is semantically identical, the newly inserted boundary
     # already represents it and the duplicate can be removed.
@@ -146,7 +173,7 @@ def upsert_timeline_entry(
         (ts,),
     ).fetchone()
     if following is not None:
-        foll_tuple = (str(following[1]), int(following[2]), following[3], following[4], following[5], str(following[6] or ""), str(following[7] or ""), following[8], str(following[9] or ""), str(following[10] or ""), following[11], following[12], following[13])
+        foll_tuple = (str(following[1]), int(following[2]), following[3], following[4], following[5], str(following[6] or ""), str(following[7] or ""), following[8], str(following[9] or ""), str(following[10] or ""), following[11], following[12], following[13], following[14], int(bool(following[15])))
         if foll_tuple == desired:
             conn.execute("DELETE FROM graph_config_timeline WHERE effective_from_ms=?", (int(following[0]),))
     if commit:
@@ -227,7 +254,8 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "night_end": row["night_end"] or "",
         "source": row["source"] or "",
         **{key: row[key] if key in row.keys() else None for key in
-           ("care_enabled", "care_start", "care_end", "care_r", "care_n", "care_e")},
+           ("care_enabled", "care_start", "care_end", "care_r", "care_n", "care_e", "care_grid_cap_w")},
+        "care_grid_cap_known": bool(row["care_grid_cap_known"]) if "care_grid_cap_known" in row.keys() else False,
     }
 
 
@@ -280,7 +308,8 @@ def build_segments_from_rows(
     """
     start_ms = int(start_dt.timestamp() * 1000)
     end_ms = int(end_dt.timestamp() * 1000)
-    normalized = [dict(row) for row in rows]
+    normalized = [dict(row, care_grid_cap_w=row.get("care_grid_cap_w"),
+                       care_grid_cap_known=bool(row.get("care_grid_cap_known"))) for row in rows]
     if not normalized or int(normalized[0].get("effective_from_ms") or 0) > start_ms:
         normalized.insert(0, {
             "effective_from_ms": start_ms, "config_control_hash": "", "known": False,
@@ -288,6 +317,7 @@ def build_segments_from_rows(
             "night_start": "", "night_end": "", "source": "unknown",
             "care_enabled": None, "care_start": None, "care_end": None,
             "care_r": None, "care_n": None, "care_e": None,
+            "care_grid_cap_w": None, "care_grid_cap_known": False,
         })
     elif int(normalized[0].get("effective_from_ms") or 0) < start_ms:
         normalized[0] = dict(normalized[0], effective_from_ms=start_ms)
@@ -320,6 +350,7 @@ def build_segments_from_rows(
             row.get("reserve_soc"), row.get("night_start"), row.get("night_end"),
             row.get("care_enabled"), row.get("care_start"), row.get("care_end"),
             row.get("care_r"), row.get("care_n"), row.get("care_e"),
+            row.get("care_grid_cap_w"), bool(row.get("care_grid_cap_known")),
         )
         if compact:
             prev = compact[-1]
@@ -328,6 +359,7 @@ def build_segments_from_rows(
                 prev.get("reserve_soc"), prev.get("night_start"), prev.get("night_end"),
                 prev.get("care_enabled"), prev.get("care_start"), prev.get("care_end"),
                 prev.get("care_r"), prev.get("care_n"), prev.get("care_e"),
+                prev.get("care_grid_cap_w"), bool(prev.get("care_grid_cap_known")),
             )
             if display_tuple == prev_tuple:
                 continue

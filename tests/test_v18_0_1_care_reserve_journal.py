@@ -21,8 +21,8 @@ class CareReserveJournalTests(unittest.TestCase):
                care_effective_discharge_floor_soc=20,battery_soc=20,
                current_mode='HOLD',target_power_limit_reason='BATTERY_CARE_RESERVE',
                command_desired_signed_target_w=0,command_readback_matches_desired=False,
-               actual_zendure_power_valid=True,actual_zendure_system_signed_power=-600,
-               command_effect_category='COMMAND_NEUTRALIZATION_OBSERVING')
+               actual_zendure_power_valid=True,zendure_system_signed_power=-600,
+               command_effect_state_category='COMMAND_NEUTRALIZATION_OBSERVING')
         s.update(kwargs);return s
 
     def observe(self,**kwargs):
@@ -37,16 +37,16 @@ class CareReserveJournalTests(unittest.TestCase):
         self.assertEqual(1,len(self.rows()))
         self.assertEqual('open',self.rows()[0][0]);self.assertFalse(json.loads(self.rows()[0][2])['physical_effect_confirmed'])
         self.observe(care_completed_cycle_id=11,command_readback_matches_desired=True,
-                     actual_zendure_system_signed_power=0,command_effect_category='COMMAND_NEUTRALIZATION_CONFIRMED')
+                     zendure_system_signed_power=0,command_effect_state_category='COMMAND_NEUTRALIZATION_CONFIRMED')
         self.assertEqual('resolved',self.rows()[0][0]);self.assertTrue(json.loads(self.rows()[0][2])['physical_effect_confirmed'])
 
     def test_readback_mismatch_and_stale_physical_keep_unconfirmed(self):
         self.observe()
-        self.observe(care_completed_cycle_id=2,actual_zendure_system_signed_power=0,
-                     command_effect_category='COMMAND_NEUTRALIZATION_CONFIRMED')
+        self.observe(care_completed_cycle_id=2,zendure_system_signed_power=0,
+                     command_effect_state_category='COMMAND_NEUTRALIZATION_CONFIRMED')
         self.observe(care_completed_cycle_id=3,command_readback_matches_desired=True,
-                     actual_zendure_system_signed_power=0,actual_zendure_power_valid=False,
-                     command_effect_category='COMMAND_NEUTRALIZATION_CONFIRMED')
+                     zendure_system_signed_power=0,actual_zendure_power_valid=False,
+                     command_effect_state_category='COMMAND_NEUTRALIZATION_CONFIRMED')
         self.assertEqual('open',self.rows()[0][0])
 
     def test_recovery_second_episode_and_restart_dedupe(self):

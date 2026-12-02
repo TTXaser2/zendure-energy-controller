@@ -1,0 +1,20 @@
+digraph G {
+ graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.3,ranksep=0.45,labelloc=t,label="25 — Historische Primärspeichergrenzen (V18.3.0 Kandidat)",fontname="DejaVu Sans",fontsize=17];
+ node [shape=box,style="rounded,filled",fillcolor="#e8f0f7",color="#38546e",fontname="DejaVu Sans",fontsize=11,margin="0.15,0.10"];
+ edge [color="#49657b",fontname="DejaVu Sans",fontsize=9];
+ a [label="State-Sample unter Lock: monotone Sample-Zeit\nOriginal-Receipt aus vorhandenem Producer; kein neuer Poll"];
+ b [label="capture_primary_limit_context\nprozesslokale HMAC-Bindung (Profil / Kontext / Generation)"];
+ c [shape=diamond,label="Gleicher Sample-/Konfig-Kontext\nund Integration aktiv?"];
+ min [label="MIN unabhängig: nur gültiger Modbus-Entladeboden\nOriginal-Receipt + Deadline; 0 <= Wert < 100\nsonst NULL"];
+ max [label="MAX unabhängig: explizites effektives Anzeige-Limit\n0 <= Wert <= 100; kein impliziter Default\nkeine BMS-/Regelgrenze; sonst NULL"];
+ empty [label="MIN = NULL; MAX = NULL"];
+ accept [shape=diamond,label="Neues Live-Sample akzeptiert / eingefügt?"];
+ skip [label="Kein neuer Limit-Nachweis\nDuplikat / nicht akzeptiert"];
+ mono [shape=diamond,label="Gültige monotone Sample-Zeit?"];
+ close [label="Offene Continuity pro Run schließen"];
+ write [label="record_primary_limits (gleiche Writer-Transaktion)\nJe Run und MIN/MAX: Bindung, Wert, Receipt, Zeitlücke, Ablauf\nidentische belegte Coverage erweitern; sonst schließen / neu"];
+ query [label="Read-only lookup: echte persistierte Sample-Zeitpunkte\n48 h / 5000 Punkte / 5000 Zeilen je Grenze\nkeine Schemaevidenz, Überlappung oder Limitbudget: NULL"];
+ ui [label="Status-Day-Tooltip / Graph-Cursor / Inspector\nMIN und MAX unabhängig nullable; historische Sample-Zeit\nkeine aktuelle Konfiguration rückwirkend"];
+ rebuild [shape=note,fillcolor="#fff4dc",label="Rebuild übernimmt nur vorhandene prospektive Evidenz\nread-only Quelle, Continuity geschlossen.\nKein Backfill aus heutiger Config, keine Regelentscheidung."];
+ a->b->c; c->min [label="ja"];c->max [label="ja"];c->empty [label="nein"];min->accept;max->accept;empty->accept;accept->skip [label="nein"];accept->mono [label="ja"];mono->close [label="nein"];mono->write [label="ja"];write->query;close->query;query->ui;write->rebuild [style=dashed];
+}

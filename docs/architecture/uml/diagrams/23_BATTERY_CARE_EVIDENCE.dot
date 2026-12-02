@@ -1,0 +1,29 @@
+digraph Atlas {
+graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.25,ranksep=0.4,labelloc=t,fontname="DejaVu Sans",fontsize=17];
+node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=10,margin="0.12,0.08"];
+edge [fontname="DejaVu Sans",fontsize=9,color="#455a64"];
+label="23 — V18.3.0 historische Battery-Care-Evidenz";
+anchor [label="Betriebsjournal: Stage-Transition\n2 unterschiedliche abgeschlossene Zyklen\nReserve-/Notladevorfälle separat als Zusatzereignisse"];
+graphdb [label="Graph Core V3: raw / LIVE+OBSERVED Runs\nConfig / Commands / Coverage / Retention"];
+{rank=same;anchor;graphdb}
+query [label="GET /api/graph/v1/battery-care-episodes\nmax. 48 h / 500 Events; bestehende DBs mode=ro\nkeine DB-Erstellung, Migration oder Hardwareabfrage"];
+anchor->query;graphdb->query;
+cor [label="Cross-DB: exakt gleicher cycle_index und eindeutiger LIVE-Run\nZeitfenster dient nur Kandidatensuche\nRun unbewiesen: Journal-Fragment ohne Run-/Kontinuitätsbeleg möglich\nPUBLISHED im selben Run/Zyklus ≠ Kausalität"];
+query->cor;
+policy [shape=diamond,label="Belegter Stage-Anker +\nhistorische Policy aktiv?"];
+cor->policy;
+unknown [label="Unverified / ancillary / UNKNOWN_HISTORY\nkeine Episodenfreiheit aus fehlender Evidenz",fillcolor="#fff3d5"];
+policy->unknown [label="nein"];
+chain [label="Stage-Kette: gleicher Run und Control-Hash\nsteigende Zyklen, stage_from → stage_to\nkein GAP / PURGE / Config-Wechsel / Nicht-Care-Segment"];
+policy->chain [label="ja"];
+retry [shape=diamond,label="PV → HOLD/NONE → PV\nund bounded SoC-Trace?"];
+chain->retry [label="Sonderfall Pause"];
+proof [label="Gültige Raw-SoC-Werte unter historischer Reserve\ngleicher Run, Pause vollständig geklammert, Abstand ≤10 s\nmax. 32 Probes / 512 Samples je Probe\nursprüngliche Quellenfrische nicht bewiesen"];
+retry->proof [label="ja"];
+split [label="Unvollständige Kontinuität / separate Fragmente\nkein Merge allein durch Zeitnähe",fillcolor="#fff3d5"];
+retry->split [label="nein"];chain->split [label="Kette nicht belegt"];
+result [label="Episodenfragmente + Phasen + Grenzen + Coverage\nPV / GRID / EMERGENCY / HOLD\nStage-Anker belegt ggf. Request, nicht Publish / Readback / Istleistung"];
+chain->result [label="belegte Kette"];proof->result;split->result;unknown->result;
+ui [label="5. Untersuchung / Inspector\nCommand-Follow auf gezielte Auswahl\nkeine Care-Kausalität, physischer Erfolg oder Zusatzenergie"];
+result->ui;
+}

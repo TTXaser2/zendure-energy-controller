@@ -45,8 +45,8 @@ def test_large_chart_tooltip_preserves_horizontal_flip_and_adds_smooth_vertical_
     assert "Number.isFinite(state.hoverYRatio)" in js
     assert "center=chart.chartArea.top+state.hoverYRatio*(chart.chartArea.bottom-chart.chartArea.top)" in js
     # Preserve the established X-axis side flip contract.
-    assert "let left=x+gap,side='right'" in js
-    assert "left=x-gap-width;side='left'" in js
+    assert "rightFits||!leftFits?'right':'left'" in js
+    assert "left=side==='right'?x+gap:x-gap-width" in js
     assert "top .10s ease-out" in css
 
 

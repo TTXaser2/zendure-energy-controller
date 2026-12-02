@@ -6,7 +6,6 @@ from unittest.mock import Mock, patch
 
 import version
 import web_ui
-# Installs the paho-mqtt test stub before importing controller_logic.
 from tests import test_operation_priority as op
 from state import ControllerState
 from web_ui import build_status_view_payload, replay_service_available
@@ -16,13 +15,6 @@ class V12112Rc9UiSemanticsTests(unittest.TestCase):
     def setUp(self):
         web_ui._replay_health_cache.update({"port": None, "available": False, "checked_epoch": 0.0, "refreshing": False})
 
-    def test_version(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
 
     def test_replay_probe_is_non_blocking_and_schedules_refresh(self):
         thread = Mock()

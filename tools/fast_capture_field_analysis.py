@@ -22,7 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 FORMAT = "ZEC_FAST_CAPTURE_FIELD_ANALYSIS_V1"
 EXPECTED_SCHEMA_VERSION = "4"
 EXPECTED_CONTROLLER_VERSION = "17.1.3"
-SUPPORTED_CONTROLLER_VERSIONS = frozenset({"17.0.2", "17.1.0", "17.1.1", "17.1.2", "17.1.3", "18.0.0", "18.0.1"})
+SUPPORTED_CONTROLLER_VERSIONS = frozenset({"17.0.2", "17.1.0", "17.1.1", "17.1.2", "17.1.3", "18.0.0", "18.0.1", "18.1.0", "18.1.1", "18.2.0", "18.3.0"})
 ATTACK_W_PER_S = 400.0
 RELEASE_W_PER_S = 100.0
 FULL_IDLE_CONFIRM_S = 15.0

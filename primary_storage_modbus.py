@@ -389,6 +389,9 @@ class PrimaryStorageModbusWorker:
         self._wall_time = wall_time_fn
         self._client: Optional[ModbusTcpReadOnlyClient] = None
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._generation = 0
         self._thread: Optional[threading.Thread] = None
         self._archived_connect_count = 0
         self._archived_request_count = 0
@@ -396,8 +399,58 @@ class PrimaryStorageModbusWorker:
         self._last_capability_attempt_monotonic: Optional[float] = None
         self._publish_starting_state()
 
+    def _is_active_locked(self) -> bool:
+        return (not self._stop.is_set()
+                and self.state._primary_modbus_generation == self._generation
+                and self.state.primary_storage_source_type == SOURCE_TYPE_MODBUS_TCP)
+
+    def _is_active(self) -> bool:
+        with self.state.lock:
+            return self._is_active_locked()
+
+    def _invalidate_observations_locked(self) -> None:
+        # Missing measurements are not zero-watt measurements. Keep the raw
+        # last power for diagnostics, but remove all its active validity evidence.
+        self.state.last_sma_battery_update_epoch = None
+        self.state.last_sma_battery_update_monotonic = None
+        self.state.last_sma_battery_update_time = "-"
+        self.state.primary_storage_last_success_epoch = None
+        self.state.primary_storage_last_success_monotonic = None
+        self.state.primary_storage_last_attempt_epoch = None
+        self.state.primary_storage_last_attempt_monotonic = None
+        self.state.primary_storage_data_available = False
+        self.state.evcc_data_available = False
+        self.state.second_battery_data_available = False
+        self.state.second_battery_data_fresh = False
+        self.state.second_battery_data_valid = False
+        self.state.second_battery_data_used_for_control = False
+        self.state.second_battery_data_age_seconds = None
+        self.state.second_battery_validity_reason = "SECOND_BATTERY_MISSING"
+        self.state.sma_battery_soc = None
+        self.state.sma_battery_capacity_kwh = None
+        self.state.primary_storage_current_discharge_floor_soc_percent = None
+        self.state.primary_storage_current_discharge_floor_last_update_epoch = None
+        self.state.primary_storage_current_discharge_floor_last_update_monotonic = None
+        self.state.primary_storage_current_discharge_floor_age_seconds = None
+        self.state.primary_storage_current_discharge_floor_last_poll_ok = None
+        self.state.primary_storage_current_discharge_floor_last_error_code = ""
+        self.state.primary_storage_current_discharge_floor_fresh = False
+        self.state.primary_storage_current_discharge_floor_valid = False
+        self.state.primary_storage_usable_soc_percent = None
+        self.state.primary_storage_usable_soc_valid = False
+
     def _publish_starting_state(self) -> None:
         with self.state.lock:
+            self.state._primary_modbus_generation += 1
+            self._generation = self.state._primary_modbus_generation
+            self._invalidate_observations_locked()
+            self.state._primary_mqtt_receipts.clear()
+            self.state._primary_mqtt_context = None
+            self.state.primary_storage_consecutive_failures = 0
+            self.state.primary_storage_connect_count = 0
+            self.state.primary_storage_request_count = 0
+            self.state.primary_storage_error_count = 0
+            self.state.primary_storage_request_duration_ms = None
             self.state.primary_storage_source_profile = SOURCE_PROFILE_MODBUS_TEMPLATE
             self.state.primary_storage_source_type = SOURCE_TYPE_MODBUS_TCP
             self.state.primary_storage_template_id = self.template.template_id
@@ -423,22 +476,52 @@ class PrimaryStorageModbusWorker:
             self.state.primary_storage_usable_soc_valid = False
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="primary-storage-modbus", daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                if self._stop.is_set():
+                    raise RuntimeError("MODBUS_PREVIOUS_WORKER_STILL_STOPPING")
+                return
+            if not self._poll_lock.acquire(blocking=False):
+                raise RuntimeError("MODBUS_PREVIOUS_POLL_STILL_RUNNING")
+            try:
+                with self.state.lock:
+                    if (self.state._primary_modbus_generation != self._generation
+                            or self.state.primary_storage_source_type != SOURCE_TYPE_MODBUS_TCP):
+                        raise RuntimeError("MODBUS_GENERATION_SUPERSEDED")
+                    if self._stop.is_set():
+                        self._stop = threading.Event()
+                        self._last_capability_attempt_monotonic = None
+                        self._archived_connect_count = 0
+                        self._archived_request_count = 0
+                        self._archived_error_count = 0
+                        self._publish_starting_state()
+                self._thread = threading.Thread(target=self._run, name="primary-storage-modbus", daemon=True)
+                self._thread.start()
+            finally:
+                self._poll_lock.release()
 
     def stop(self, timeout_s: float = 3.0) -> None:
-        self._stop.set()
-        client = self._client
-        if client is not None:
-            client.close()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(max(0.0, float(timeout_s)))
-        self._thread = None
-        self._client = None
+        with self._lifecycle_lock:
+            with self.state.lock:
+                owned = self._is_active_locked()
+                self._stop.set()
+                if owned:
+                    self._invalidate_observations_locked()
+                    self.state.primary_storage_source_health = SOURCE_HEALTH_STARTING
+                    self.state.primary_storage_last_poll_ok = None
+            client = self._client
+            if client is not None:
+                client.close()
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                thread.join(max(0.0, float(timeout_s)))
+            # Never clear the thread reference or reuse its stop event while
+            # the old poll is still running (including a blocked connect).
+            if self._poll_lock.acquire(blocking=False):
+                try:
+                    self._discard_client()
+                finally:
+                    self._poll_lock.release()
 
     def _client_stats(self) -> Tuple[int, int, int]:
         client = self._client
@@ -458,26 +541,37 @@ class PrimaryStorageModbusWorker:
         client.close()
 
     def poll_once(self) -> PrimaryStoragePoll:
+        with self._poll_lock:
+            try:
+                return self._poll_once_locked()
+            finally:
+                if not self._is_active():
+                    self._discard_client()
+
+    def _poll_once_locked(self) -> PrimaryStoragePoll:
+        with self.state.lock:
+            if not self._is_active_locked():
+                raise ModbusReadError("MODBUS_GENERATION_SUPERSEDED")
+            self.state.primary_storage_last_attempt_monotonic = self._monotonic()
+            self.state.primary_storage_last_attempt_epoch = self._wall_time()
         if self._client is None:
             self._client = self._client_factory(self.host, self.port, self.unit_id, timeout_s=1.0)
-        attempt_mono = self._monotonic()
-        attempt_wall = self._wall_time()
-        with self.state.lock:
-            self.state.primary_storage_last_attempt_monotonic = attempt_mono
-            self.state.primary_storage_last_attempt_epoch = attempt_wall
+        if not self._is_active():
+            raise ModbusReadError("MODBUS_GENERATION_SUPERSEDED")
         try:
             poll = read_primary_storage_once(self._client, self.template, monotonic_fn=self._monotonic)
         except Exception as exc:
             code = exc.code if isinstance(exc, ModbusReadError) else exc.__class__.__name__.upper()
             self._publish_failure(code)
             raise
-        self._publish_success(poll)
+        if not self._publish_success(poll):
+            raise ModbusReadError("MODBUS_GENERATION_SUPERSEDED")
         self._poll_optional_capabilities_if_due()
         return poll
 
     def _poll_optional_capabilities_if_due(self) -> None:
         definition = self.template.current_discharge_floor_soc
-        if definition is None or self._client is None:
+        if definition is None or self._client is None or not self._is_active():
             return
         now_mono = self._monotonic()
         interval = max(1.0, float(self.template.capability_poll_interval_s))
@@ -488,6 +582,8 @@ class PrimaryStorageModbusWorker:
         now_wall = self._wall_time()
         result = read_current_discharge_floor_soc(self._client, self.template)
         with self.state.lock:
+            if not self._is_active_locked():
+                return
             self.state.primary_storage_current_discharge_floor_supported = result.supported
             self.state.primary_storage_current_discharge_floor_source = result.source
             self.state.primary_storage_current_discharge_floor_last_poll_ok = result.ok
@@ -497,11 +593,13 @@ class PrimaryStorageModbusWorker:
                 self.state.primary_storage_current_discharge_floor_last_update_epoch = now_wall
                 self.state.primary_storage_current_discharge_floor_last_update_monotonic = now_mono
 
-    def _publish_success(self, poll: PrimaryStoragePoll) -> None:
+    def _publish_success(self, poll: PrimaryStoragePoll) -> bool:
         now_mono = self._monotonic()
         now_wall = self._wall_time()
         connect_count, request_count, error_count = self._client_stats()
         with self.state.lock:
+            if not self._is_active_locked():
+                return False
             self.state.sma_battery_power = float(poll.power_w)
             self.state.sma_battery_soc = float(poll.soc_percent)
             self.state.sma_battery_capacity_kwh = poll.capacity_kwh
@@ -524,12 +622,15 @@ class PrimaryStorageModbusWorker:
             self.state.primary_storage_request_count = request_count
             self.state.primary_storage_error_count = error_count
             self.state.primary_storage_data_available = True
+            return True
 
     def _publish_failure(self, error_code: str) -> None:
         now_mono = self._monotonic()
         connect_count, request_count, error_count = self._client_stats()
         timeout_s = float(self.config.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", 30) or 30)
         with self.state.lock:
+            if not self._is_active_locked():
+                return
             self.state.primary_storage_last_poll_ok = False
             self.state.primary_storage_consecutive_failures += 1
             self.state.primary_storage_last_error_code = str(error_code or "MODBUS_ERROR")
@@ -548,6 +649,8 @@ class PrimaryStorageModbusWorker:
         now_mono = self._monotonic()
         timeout_s = float(self.config.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", 30) or 30)
         with self.state.lock:
+            if not self._is_active_locked():
+                return self.state.primary_storage_source_health
             last_success = self.state.primary_storage_last_success_monotonic
             if last_success is None:
                 health = SOURCE_HEALTH_STARTING
@@ -563,16 +666,19 @@ class PrimaryStorageModbusWorker:
     def _run(self) -> None:
         interval = max(0.1, float(self.template.poll_interval_s))
         next_poll = self._monotonic()
-        while not self._stop.is_set():
+        while self._is_active():
             now = self._monotonic()
             if now < next_poll:
                 self.refresh_health()
                 self._stop.wait(min(0.25, next_poll - now))
                 continue
             try:
-                self.poll_once()
-            except Exception:
-                self._discard_client()
+                with self._poll_lock:
+                    try:
+                        self._poll_once_locked()
+                    except Exception:
+                        self._discard_client()
             finally:
                 next_poll = max(next_poll + interval, self._monotonic())
-        self._discard_client()
+        with self._poll_lock:
+            self._discard_client()

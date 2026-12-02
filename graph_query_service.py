@@ -29,13 +29,18 @@ from graph_core_v3 import (
     ENTITY_BINDING_SYSTEM_ZENDURE,
     ENTITY_SERIES,
     ENTITY_SERIES_BY_ID,
+    ENTITY_QUALITY_SOC_VALID,
     SYSTEM_ENTITY_BINDINGS,
     SYSTEM_SERIES,
     SYSTEM_SERIES_BY_ID,
     EntitySeriesSpec,
+    QUALITY_ZENDURE_POWER_VALID,
+    QUALITY_ZENDURE_SOC_VALID,
     SeriesSpec,
     decode_scaled,
+    recorded_bool_code,
 )
+from measurement_db import historical_soc_validity, historical_soc_status
 from graph_evidence import (
     EVIDENCE_AVAILABLE, EVIDENCE_GAP, EVIDENCE_NO_SOURCE,
     EVIDENCE_NOT_APPLICABLE, EVIDENCE_NOT_INSTRUMENTED, EVIDENCE_PURGED,
@@ -220,6 +225,7 @@ def _query_numeric(
     end_ms: int,
     series_ids: Sequence[str],
     plan: QueryPlan,
+    *, raw_run_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     specs = [SYSTEM_SERIES_BY_ID[sid] for sid in series_ids]
     data: Dict[str, List[Optional[float]]] = {spec.series_id: [] for spec in specs}
@@ -230,10 +236,12 @@ def _query_numeric(
 
     if plan.source == "raw":
         columns = ["ts_ms", "quality_flags"] + [spec.column for spec in specs]
+        run_clause = " AND run_id=?" if raw_run_id is not None else ""
+        params = (int(start_ms), int(end_ms)) + ((int(raw_run_id),) if raw_run_id is not None else ())
         rows = conn.execute(
             f"SELECT {','.join(columns)} FROM measurement_raw "
-            "WHERE ts_ms>=? AND ts_ms<=? ORDER BY ts_ms",
-            (int(start_ms), int(end_ms)),
+            "WHERE ts_ms>=? AND ts_ms<=?" + run_clause + " ORDER BY ts_ms",
+            params,
         ).fetchall()
         for row in rows:
             timestamps.append(int(row["ts_ms"]))
@@ -273,6 +281,66 @@ def _query_numeric(
     }
 
 
+
+def _sample_soc_quality(conn: sqlite3.Connection, numeric: Mapping[str, Any]) -> List[Optional[bool]]:
+    """Qualify the represented SOC, never the minute-wide OR of all signals.
+
+    Minute aggregates keep the last non-null value, not necessarily the value
+    of the last cycle. Only an exact retained raw sample (or a single-sample
+    minute with positive SOC-specific evidence) can confirm that value. A
+    persisted INVALID interval distinguishes explicit invalidity from gaps.
+    The bounded interval query fails closed on truncation; no historical writes.
+    """
+    timestamps = list(numeric.get("sample_timestamps_ms") or [])
+    if not timestamps:
+        return []
+    values = (numeric.get("series") or {}).get("zendure_soc_percent") or []
+    counts = numeric.get("sample_counts") or []
+    flags = numeric.get("quality_flags") or []
+    spec = SYSTEM_SERIES_BY_ID["zendure_soc_percent"]
+    raw: Dict[int, Tuple[int, Optional[float]]] = {}
+    # At most 2881 minute samples for the service's existing 48-hour window.
+    # Chunk indexed primary-key lookups below older SQLite's variable limit.
+    for offset in range(0, len(timestamps), 400):
+        batch = timestamps[offset:offset+400]
+        placeholders = ','.join('?' for _ in batch)
+        for row in conn.execute(
+            f"SELECT ts_ms,quality_flags,{spec.column} FROM measurement_raw WHERE ts_ms IN ({placeholders})", batch
+        ):
+            raw[int(row["ts_ms"])] = (int(row["quality_flags"] or 0), decode_scaled(row[spec.column], scale=spec.scale))
+    rows = conn.execute(
+        """SELECT start_ms,end_ms,value_code,interval_id FROM graph_intervals
+           WHERE kind='ZENDURE_SOC_DATA' AND (entity_id IS NULL OR entity_id=(SELECT entity_id FROM graph_entities WHERE stable_id='storage:controlled'))
+             AND start_ms<=? AND (end_ms IS NULL OR end_ms>?)
+           ORDER BY start_ms,interval_id LIMIT 12001""", (max(timestamps), min(timestamps))
+    ).fetchall()
+    if len(rows) > 12000:
+        # Unknown, rather than guessing from an incomplete conflict history.
+        return [None] * len(timestamps)
+    active: List[Tuple[int, int, Optional[int], str]] = []
+    cursor = 0
+    result: List[Optional[bool]] = []
+    for i, ts in enumerate(timestamps):
+        while cursor < len(rows) and int(rows[cursor]["start_ms"]) <= ts:
+            item = rows[cursor]
+            heapq.heappush(active, (-int(item["start_ms"]), -int(item["interval_id"]), item["end_ms"], str(item["value_code"] or "")))
+            cursor += 1
+        while active and active[0][2] is not None and ts >= int(active[0][2]):
+            heapq.heappop(active)
+        interval = active[0][3] if active else ""
+        value = values[i] if i < len(values) else None
+        if ts in raw:
+            raw_flags, raw_value = raw[ts]
+            positive = bool(raw_flags & QUALITY_ZENDURE_SOC_VALID) and raw_value == value and historical_soc_validity(True, value) is True
+        else:
+            positive = i < len(counts) and counts[i] == 1 and i < len(flags) and bool(flags[i] & QUALITY_ZENDURE_SOC_VALID) and historical_soc_validity(True, value) is True
+        if interval == "INVALID":
+            result.append(None if positive else False)
+        else:
+            result.append(True if positive else None)
+    return result
+
+
 def _query_intervals(conn: sqlite3.Connection, start_ms: int, end_ms: int, *, limit: int) -> Dict[str, Any]:
     # Include the interval already active at the left edge by overlap semantics.
     rows = conn.execute(
@@ -293,6 +361,58 @@ def _query_intervals(conn: sqlite3.Connection, start_ms: int, end_ms: int, *, li
         "truncated": truncated,
         "limit": int(limit),
     }
+
+
+def _recorded_readback_snapshot(conn, event, timestamps, values, desired, start_ms, end_ms):
+    """Recorded snapshot flags, not independent property reception or causality."""
+    result = {"status": "UNKNOWN", "reason": "RECORDED_FLAGS_UNAVAILABLE",
+              "evidence_kind": "PERSISTED_SNAPSHOT_FLAGS_ONLY", "matched_ms": None,
+              "recorded_source": None, "recorded_complete": None, "recorded_match": None,
+              "receipt_after_publish_confirmed": False, "physical_effect_confirmed": False}
+    if desired is None or event.get("run_id") is None:
+        return result
+    kinds = ("COMMAND_READBACK_COMPLETENESS", "COMMAND_READBACK_MATCH", "COMMAND_READBACK_SOURCE")
+    rows = conn.execute(
+        "SELECT kind,start_ms,end_ms,value_code FROM graph_intervals "
+        "WHERE run_id=? AND entity_id IS ? AND kind IN (?,?,?) "
+        "AND start_ms<=? AND (end_ms IS NULL OR end_ms>?) ORDER BY start_ms LIMIT 2001",
+        (event["run_id"], event.get("entity_id"), *kinds, end_ms, start_ms)).fetchall()
+    if len(rows) > 2000:
+        result["reason"] = "RECORDED_FLAGS_TRUNCATED"
+        return result
+    by_kind = {kind: [r for r in rows if r["kind"] == kind] for kind in kinds}
+    own_samples = {r[0] for r in conn.execute(
+        "SELECT ts_ms FROM measurement_raw WHERE run_id=? AND ts_ms BETWEEN ? AND ?",
+        (event["run_id"], start_ms, end_ms))}
+    def at(kind, ts):
+        codes = {recorded_bool_code(r["value_code"]) if kind != kinds[2] else str(r["value_code"] or "")
+                 for r in by_kind[kind] if r["start_ms"] <= ts and (r["end_ms"] is None or ts < r["end_ms"])}
+        return next(iter(codes)) if len(codes) == 1 else ""
+    def snapshot(i):
+        ts = timestamps[i]
+        c, m, source = (at(kind, ts) for kind in kinds)
+        return {"recorded_complete": None if not c else c == "1",
+                "recorded_match": None if not m else m == "1", "recorded_source": source or None}
+    event_ts = event["ts_ms"]
+    def matches(i):
+        return i < len(values) and values[i] is not None and abs(float(values[i]) - desired) < 1e-9
+    baseline = next((i for i in range(len(timestamps)-1, -1, -1) if timestamps[i] < event_ts), None)
+    if baseline is not None and timestamps[baseline] in own_samples and matches(baseline):
+        flags = snapshot(baseline)
+        if flags["recorded_complete"] is True and flags["recorded_match"] is True:
+            return dict(result, **flags, status="PREEXISTING_COMPLETE_MATCH", reason="RECORDED_BEFORE_PUBLISH", matched_ms=timestamps[baseline])
+    negative = None
+    for i, ts in enumerate(timestamps):
+        if ts < event_ts or ts not in own_samples:
+            continue
+        flags = snapshot(i)
+        if matches(i) and flags["recorded_complete"] is True and flags["recorded_match"] is True:
+            return dict(result, **flags, status="RECORDED_COMPLETE_MATCH", reason="RECORDED_SNAPSHOT_EQUALS_TARGET", matched_ms=ts)
+        if flags["recorded_complete"] is False or flags["recorded_match"] is False:
+            negative = flags
+    if negative is not None:
+        return dict(result, **negative, status="RECORDED_INCOMPLETE_OR_MISMATCH", reason="EXPLICIT_NEGATIVE_SNAPSHOT_FLAG")
+    return result
 
 
 def _command_event_to_dict(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -803,11 +923,14 @@ def _query_entity_table_numeric(
     end_ms: int,
     series_ids: Sequence[str],
     plan: QueryPlan,
+    *, include_soc_quality: bool = False,
 ) -> Dict[str, Any]:
     specs = [ENTITY_SERIES_BY_ID[sid] for sid in series_ids]
     data: Dict[str, List[Optional[float]]] = {spec.series_id: [] for spec in specs}
     timestamps: List[int] = []
     quality: List[int] = []
+    include_soc_quality = include_soc_quality and "soc_percent" in series_ids
+    soc_validity: List[Optional[bool]] = []
     if plan.source == "raw":
         columns = ["ts_ms", "quality_flags"] + [spec.column for spec in specs]
         rows = conn.execute(
@@ -823,6 +946,8 @@ def _query_entity_table_numeric(
     else:
         query_start = (int(start_ms) // 60_000) * 60_000
         needed = ["bucket_start_ms", "quality_or"]
+        if include_soc_quality:
+            needed.extend(("sample_count", "last_ts_ms"))
         for spec in specs:
             suffixes = ("_sum", "_count") if spec.aggregation == "power" else ("_last",)
             for suffix in suffixes:
@@ -839,12 +964,43 @@ def _query_entity_table_numeric(
             quality.append(int(row["quality_or"] or 0))
             for spec in specs:
                 data[spec.series_id].append(_entity_minute_value(row, spec))
-    return {
+    if include_soc_quality:
+        values = data["soc_percent"]
+        if plan.source == "raw":
+            soc_validity = [True if flags & ENTITY_QUALITY_SOC_VALID and historical_soc_validity(True, value) is True else None
+                            for flags, value in zip(quality, values)]
+        else:
+            # The entity mask has no distinct explicit-invalid bit. Absence
+            # is UNKNOWN, never a fabricated negative or positive flag.
+            # Only the same entity's representative raw sample can prove a
+            # multisample minute; a retained single sample is unambiguous.
+            last_times = [int(row["last_ts_ms"]) for row in rows]
+            raw: Dict[int, Tuple[int, Optional[float]]] = {}
+            for offset in range(0, len(last_times), 400):
+                batch = last_times[offset:offset+400]
+                placeholders = ','.join('?' for _ in batch)
+                for record in conn.execute(
+                    f"SELECT ts_ms,quality_flags,soc_tenths_percent FROM measurement_entity_raw WHERE entity_id=? AND ts_ms IN ({placeholders})",
+                    (int(entity_id), *batch),
+                ):
+                    raw[int(record["ts_ms"])] = (int(record["quality_flags"] or 0), decode_scaled(record["soc_tenths_percent"], scale=ENTITY_SERIES_BY_ID["soc_percent"].scale))
+            for index, ts in enumerate(last_times):
+                value = values[index]
+                if ts in raw:
+                    flags, raw_value = raw[ts]
+                    positive = bool(flags & ENTITY_QUALITY_SOC_VALID) and raw_value == value
+                else:
+                    positive = int(rows[index]["sample_count"]) == 1 and bool(quality[index] & ENTITY_QUALITY_SOC_VALID)
+                soc_validity.append(True if positive and historical_soc_validity(True, value) is True else None)
+    payload = {
         "format": FORMAT_COLUMNAR_V1,
         "timestamps_ms": timestamps,
         "quality_flags": quality,
         "series": data,
     }
+    if include_soc_quality:
+        payload["sample_soc_validity"] = soc_validity
+    return payload
 
 
 def _query_system_bound_entity(
@@ -931,6 +1087,34 @@ def _system_bound_entity_coverage(conn: sqlite3.Connection, binding: str, series
             payload["source_series_id"] = system_sid
             result[sid] = payload
     return result
+
+
+def _primary_limit_payload(conn, sample_times, *, start_ms, end_ms):
+    """A5 evidence is keyed to actual persisted samples, not bucket starts."""
+    from graph_primary_limit_history import MAX_POINTS, query_primary_limits
+    times = list(sample_times)
+    if len(times) > MAX_POINTS:
+        return {"status": "LIMIT_EXCEEDED", "sample_timestamps_ms": [], "limits": {"MIN": [], "MAX": []}}
+    indices = [i for i,t in enumerate(times) if type(t) is int and start_ms <= t <= end_ms]
+    found = query_primary_limits(conn, [times[i] for i in indices])
+    aligned = {"MIN": [None]*len(times), "MAX": [None]*len(times)}
+    for kind in aligned:
+        for i,value in zip(indices,found["limits"][kind]):
+            aligned[kind][i] = value
+    return {"status": found["status"], "sample_timestamps_ms": times,
+            "limited_kinds": found.get("limited_kinds", []), "limits": aligned}
+
+
+def _primary_limit_point(payload, index):
+    times = payload.get("sample_timestamps_ms") or []
+    limits = payload.get("limits") or {}
+    if index >= len(times):
+        return None
+    def at(kind):
+        values = limits.get(kind) or []
+        return values[index] if index < len(values) else None
+    return {"sample_epoch_ms": times[index], "minimum": at("MIN"), "maximum": at("MAX"),
+            "history_status": payload.get("status") or "UNKNOWN_HISTORY"}
 
 
 class GraphQueryService:
@@ -1075,6 +1259,7 @@ class GraphQueryService:
         stable_ids: Optional[Sequence[str]] = None,
         series_ids: Optional[Sequence[str]] = None,
         resolution: str = "auto",
+        include_storage_soc_quality: bool = False,
     ) -> Dict[str, Any]:
         start_ms, end_ms = int(start_ms), int(end_ms)
         if end_ms <= start_ms:
@@ -1086,7 +1271,7 @@ class GraphQueryService:
         plan = plan_query(start_ms, end_ms, resolution=resolution, purpose="overview")
         key = (
             "entity_overview", _db_fingerprint(path), start_ms, end_ms,
-            entity_keys, entity_series, plan.source,
+            entity_keys, entity_series, plan.source, bool(include_storage_soc_quality),
         )
         cached = self._cache_get(key)
         if cached is not None:
@@ -1096,6 +1281,13 @@ class GraphQueryService:
         try:
             rows = _query_entity_rows(conn, entity_keys or None)
             entity_ids = {int(row["entity_id"]) for row in rows}
+            # Match the two displayed storage-day unit slots, not all historical
+            # entities. No added raw lookups on ordinary entity overview calls.
+            quality_ids = set()
+            if include_storage_soc_quality:
+                physical = sorted((row for row in rows if row["entity_type"] == "ZENDURE_UNIT"),
+                                  key=lambda row: (str(row["source_identity"] or ""), str(row["stable_id"] or "")))[:2]
+                quality_ids = {int(row["entity_id"]) for row in physical}
             topology_by_entity: Dict[int, List[Dict[str, Any]]] = {entity_id: [] for entity_id in entity_ids}
             for item in _query_topology(conn, start_ms, end_ms):
                 entity_id = item.get("entity_id")
@@ -1113,6 +1305,7 @@ class GraphQueryService:
                 else:
                     numeric = _query_entity_table_numeric(
                         conn, int(row["entity_id"]), start_ms, end_ms, entity_series, plan,
+                        include_soc_quality=int(row["entity_id"]) in quality_ids,
                     )
                     numeric["not_applicable_series"] = []
                 total_rows += len(numeric["timestamps_ms"])
@@ -1243,7 +1436,11 @@ class GraphQueryService:
             if include_sample_metadata:
                 payload["sample_timestamps_ms"] = numeric["sample_timestamps_ms"]
                 payload["sample_counts"] = numeric["sample_counts"]
+                if plan.source != "raw" and "zendure_soc_percent" in ids:
+                    payload["sample_soc_validity"] = _sample_soc_quality(conn, numeric)
             if include_context:
+                if "primary_soc_percent" in ids or "primary_power_w" in ids:
+                    payload["primary_limits"] = _primary_limit_payload(conn, numeric["sample_timestamps_ms"], start_ms=start_ms, end_ms=end_ms)
                 payload.update({
                     "intervals": _query_intervals(conn, start_ms, end_ms, limit=event_limit),
                     "command_events": _query_events(conn, start_ms, end_ms, limit=event_limit),
@@ -1320,42 +1517,73 @@ class GraphQueryService:
         sample_timestamps = list(payload.get("sample_timestamps_ms") or [])[: max(0, int(limit))]
         sample_counts = list(payload.get("sample_counts") or [])[: max(0, int(limit))]
         series = dict(payload.get("series") or {})
-        quality_flags = list(payload.get("quality_flags") or [])
+        soc_validity = list(payload.get("sample_soc_validity") or [])
         intervals = list((payload.get("intervals") or {}).get("items") or [])
         by_kind: Dict[str, List[Dict[str, Any]]] = {}
         for item in intervals:
             by_kind.setdefault(str(item.get("kind") or ""), []).append(item)
 
-        def value_at(kind: str, ts_ms: int) -> str:
-            value = ""
-            for item in by_kind.get(kind, []):
-                if int(item["start_ms"]) > ts_ms:
-                    break
-                finish = item.get("end_ms")
-                if finish is None or ts_ms < int(finish):
-                    value = str(item.get("value_code") or "")
-            return value
+        # Keep the columnar arrays bound once and sweep the sparse contexts
+        # over representative sample times. Preserve the previous last-active
+        # interval precedence (including equal starts and overlapping legacy
+        # intervals), half-open ends, and distinct limiter codes.
+        sample_times = [int(sample_timestamps[i]) if i < len(sample_timestamps) else int(ts)
+                        for i, ts in enumerate(timestamps)]
+        ordered_times = sorted(set(sample_times))
+
+        def values_at(kind: str) -> Dict[int, str]:
+            items = by_kind.get(kind, [])
+            active: List[Tuple[int, Optional[int], str]] = []
+            cursor = 0
+            values = {}
+            for ts in ordered_times:
+                while cursor < len(items) and int(items[cursor]["start_ms"]) <= ts:
+                    item = items[cursor]
+                    finish = item.get("end_ms")
+                    heapq.heappush(active, (-cursor, None if finish is None else int(finish),
+                                            str(item.get("value_code") or "")))
+                    cursor += 1
+                while active and active[0][1] is not None and ts >= active[0][1]:
+                    heapq.heappop(active)
+                values[ts] = active[0][2] if active else ""
+            return values
+
+        modes = values_at("OPERATING_MODE")
+        reasons = values_at("CONTROL_REASON")
+        limiter_items = by_kind.get("LIMITER", [])
+        expiring: List[Tuple[int, int, str]] = []
+        active_counts: Dict[str, int] = {}
+        limiter_values: Dict[int, Tuple[str, ...]] = {}
+        cursor = 0
+        for ts in ordered_times:
+            while cursor < len(limiter_items) and int(limiter_items[cursor]["start_ms"]) <= ts:
+                item = limiter_items[cursor]
+                code = str(item.get("value_code") or "")
+                active_counts[code] = active_counts.get(code, 0) + 1
+                if item.get("end_ms") is not None:
+                    heapq.heappush(expiring, (int(item["end_ms"]), cursor, code))
+                cursor += 1
+            while expiring and expiring[0][0] <= ts:
+                _, _, code = heapq.heappop(expiring)
+                active_counts[code] -= 1
+                if not active_counts[code]:
+                    del active_counts[code]
+            limiter_values[ts] = tuple(sorted(active_counts))
 
         def series_value(series_id: str, index: int) -> Optional[float]:
-            values = list(series.get(series_id) or [])
+            values = series.get(series_id) or []
             return values[index] if index < len(values) else None
 
         points: List[Dict[str, Any]] = []
-        for index, ts_value in enumerate(timestamps):
-            bucket_ms = int(ts_value)
-            ts_ms = int(sample_timestamps[index]) if index < len(sample_timestamps) else bucket_ms
-            mode = value_at("OPERATING_MODE", ts_ms)
-            reason = value_at("CONTROL_REASON", ts_ms)
-            active_limiters = {
-                str(item.get("value_code") or "")
-                for item in by_kind.get("LIMITER", [])
-                if int(item["start_ms"]) <= ts_ms
-                and (item.get("end_ms") is None or ts_ms < int(item["end_ms"]))
-            }
+        for index, ts_ms in enumerate(sample_times):
+            mode = modes[ts_ms]
+            reason = reasons[ts_ms]
+            active_limiters = limiter_values[ts_ms]
             grid = series_value("grid_power_w", index)
-            quality = int(quality_flags[index] or 0) if index < len(quality_flags) else 0
+            soc_valid = soc_validity[index] if index < len(soc_validity) else None
             points.append({
                 "epoch_ms": ts_ms,
+                "primary_limits": _primary_limit_point(payload.get("primary_limits") or {}, index),
                 "grid_power_w": grid,
                 # The V13 UI never consumes minute min/max today. Keep the
                 # compatibility keys without reintroducing a parallel SQL path.
@@ -1372,8 +1600,9 @@ class GraphQueryService:
                 "mode": mode,
                 "mode_label": mode,
                 "control_reason": reason,
-                "limit_reason": ", ".join(sorted(active_limiters)),
-                "data_status": "gültig" if quality else "nicht bewertet",
+                "limit_reason": ", ".join(active_limiters),
+                "data_status": historical_soc_status(soc_valid),
+                "soc_valid": soc_valid,
                 "cross_charge_limited": "CROSS_CHARGE" in active_limiters,
                 "safe_state_active": mode == "SAFE_STATE" or "SAFE_STATE" in active_limiters,
                 "night_window_active": mode == "NIGHT_DISCHARGE",
@@ -1430,7 +1659,11 @@ class GraphQueryService:
         conn = self._open_v3(path)
         try:
             numeric = _query_numeric(conn, start_ms, end_ms, ids, plan)
+            soc_validity = _sample_soc_quality(conn, numeric)
             timestamps = list(numeric.get("timestamps_ms") or [])[: max(0, int(limit))]
+            # A legacy/mocked numeric response may omit the actual sample clock.
+            # Never substitute minute bucket timestamps for missing evidence.
+            primary_limits = _primary_limit_payload(conn, (numeric.get("sample_timestamps_ms") or [])[:len(timestamps)], start_ms=start_ms, end_ms=end_ms)
             series = dict(numeric.get("series") or {})
             # Status SOC needs only two sparse contexts. Query them directly
             # instead of materializing every limiter/quality/command state in
@@ -1503,8 +1736,12 @@ class GraphQueryService:
         points: List[Dict[str, Any]] = []
         for index, ts_ms in enumerate(timestamp_values):
             mode = mode_values[index] if index < len(mode_values) else ""
+            soc_valid = soc_validity[index] if index < len(soc_validity) else None
             points.append({
+                "soc_valid": soc_valid,
+                "data_status": historical_soc_status(soc_valid),
                 "epoch_ms": ts_ms,
+                "primary_limits": _primary_limit_point(primary_limits, index),
                 "zendure_actual_power_w": series_value("zendure_actual_power_w", index),
                 "soc": series_value("zendure_soc_percent", index),
                 "primary_soc": series_value("primary_soc_percent", index),
@@ -1726,6 +1963,7 @@ class GraphQueryService:
                 "active_states": active_states,
                 "command_events": events,
                 "config": config[-1] if config else None,
+                "primary_limits": (_primary_limit_point(_primary_limit_payload(conn, [actual_ms], start_ms=actual_ms, end_ms=actual_ms), 0) if actual_ms is not None else None),
                 "entities": historical_entities,
                 "topology": topology,
                 "runs": runs,
@@ -1736,6 +1974,78 @@ class GraphQueryService:
                     "entity_count": len(historical_entities),
                     "read_only": True,
                 },
+            }
+        finally:
+            conn.close()
+
+    def command_publish_neighbors(
+        self,
+        path: str,
+        *,
+        event_id: int,
+        start_ms: int,
+        end_ms: int,
+    ) -> Dict[str, Any]:
+        """Bounded, read-only navigation among *persisted* PUBLISHED events.
+
+        Preserve the active controller run, entity (including a real NULL
+        identity), and the selected <=48h window.  Event ids are identity
+        anchors, not presumed contiguous or chronologically allocated.
+        This endpoint conveys no command-effect or physical-care evidence.
+        """
+        start_ms, end_ms = int(start_ms), int(end_ms)
+        if start_ms < 0 or end_ms <= start_ms:
+            raise GraphQueryError("INVALID_TIME_RANGE")
+        if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:
+            raise GraphQueryError("WINDOW_EXCEEDS_48H")
+        conn = self._open_v3(path)
+        try:
+            anchor = conn.execute(
+                "SELECT event_id,ts_ms,run_id,entity_id,event_type FROM graph_command_events WHERE event_id=?",
+                (int(event_id),),
+            ).fetchone()
+            if anchor is None:
+                raise GraphQueryError("UNKNOWN_COMMAND_EVENT")
+            if str(anchor["event_type"] or "").upper() != "PUBLISHED":
+                raise GraphQueryError("COMMAND_EVENT_NOT_PUBLISHED")
+            ts = int(anchor["ts_ms"])
+            if not start_ms <= ts <= end_ms:
+                raise GraphQueryError("COMMAND_EVENT_OUTSIDE_SELECTED_WINDOW")
+            run_id = anchor["run_id"]
+            if run_id is None:
+                # Do not merge run-less legacy rows from unrelated sessions.
+                raise GraphQueryError("COMMAND_RUN_UNKNOWN")
+            entity_id = anchor["entity_id"]
+            identity_clause = "entity_id IS NULL" if entity_id is None else "entity_id=?"
+            identity_args = () if entity_id is None else (int(entity_id),)
+            common = (
+                " FROM graph_command_events WHERE event_type='PUBLISHED' "
+                "AND run_id=? AND " + identity_clause + " AND ts_ms>=? AND ts_ms<=? "
+            )
+            params = (int(run_id),) + identity_args + (start_ms, end_ms)
+            previous = conn.execute(
+                "SELECT event_id,ts_ms" + common +
+                "AND (ts_ms<? OR (ts_ms=? AND event_id<?)) "
+                "ORDER BY ts_ms DESC,event_id DESC LIMIT 1",
+                params + (ts, ts, int(event_id)),
+            ).fetchone()
+            following = conn.execute(
+                "SELECT event_id,ts_ms" + common +
+                "AND (ts_ms>? OR (ts_ms=? AND event_id>?)) "
+                "ORDER BY ts_ms,event_id LIMIT 1",
+                params + (ts, ts, int(event_id)),
+            ).fetchone()
+            return {
+                "contract_version": 1, "event_id": int(event_id), "ts_ms": ts,
+                "run_id": int(run_id), "entity_id": int(entity_id) if entity_id is not None else None,
+                "from_ms": start_ms, "to_ms": end_ms,
+                "previous": dict(previous) if previous is not None else None,
+                "next": dict(following) if following is not None else None,
+                "boundary_message": "Keine weitere persistierte Publish-Aufzeichnung im Zeitraum",
+                "meta": {"read_only": True, "event_type": "PUBLISHED",
+                         "sort": ["ts_ms", "event_id"],
+                         "effectiveness_from_publish_alone": False,
+                         "causal_attribution": "NOT_PROVEN"},
             }
         finally:
             conn.close()
@@ -1817,12 +2127,36 @@ class GraphQueryService:
                 end_ms = event_ts
             else:
                 end_ms = requested_end_ms
+            # A process/run transition is a second hard boundary, independent
+            # of the next publish. Never correlate a different run's samples
+            # or extend a pre-publish baseline across a restart. Persisted run
+            # starts also cover boundaries whose raw samples were retained out.
+            requested_start_ms = start_ms
+            run_row = conn.execute("SELECT start_ms FROM graph_runs WHERE run_id=?", (run_id,)).fetchone()
+            run_start_ms = int(run_row[0]) if run_row is not None and run_row[0] is not None else None
+            if run_start_ms is not None and run_start_ms <= event_ts:
+                start_ms = max(start_ms, run_start_ms)
+            foreign_before = conn.execute(
+                "SELECT MAX(ts_ms) FROM measurement_raw WHERE ts_ms>=? AND ts_ms<? AND run_id IS NOT ?",
+                (start_ms, event_ts, run_id)).fetchone()[0]
+            if foreign_before is not None:
+                start_ms = max(start_ms, int(foreign_before) + 1)
+            foreign_after = conn.execute(
+                "SELECT MIN(ts_ms) FROM measurement_raw WHERE ts_ms>=? AND ts_ms<=? AND run_id IS NOT ?",
+                (event_ts, end_ms, run_id)).fetchone()[0]
+            next_run = conn.execute(
+                "SELECT MIN(start_ms) FROM graph_runs WHERE run_id<>? AND start_ms>? AND start_ms<=?",
+                (run_id, event_ts, end_ms)).fetchone()[0]
+            boundaries = [int(x) for x in (foreign_after, next_run) if x is not None]
+            run_boundary_ms = min(boundaries) if boundaries else None
+            if run_boundary_ms is not None:
+                end_ms = max(event_ts, min(end_ms, run_boundary_ms - 1))
             follow_ids = (
                 "grid_power_w", "control_grid_power_w", "zendure_actual_power_w",
                 "target_final_w", "command_desired_target_w", "command_readback_target_w",
                 "zendure_soc_percent", "primary_power_w", "primary_soc_percent",
             )
-            numeric = _query_numeric(conn, start_ms, end_ms, follow_ids, QueryPlan("raw", 0, "command_follow_requires_highres"))
+            numeric = _query_numeric(conn, start_ms, end_ms, follow_ids, QueryPlan("raw", 0, "command_follow_requires_highres"), raw_run_id=run_id)
             timestamps = list(numeric.get("timestamps_ms") or [])
             series = dict(numeric.get("series") or {})
 
@@ -1834,7 +2168,14 @@ class GraphQueryService:
                     desired_target = post_pairs[0][1]
             desired_target = None if desired_target is None else float(desired_target)
 
-            actual_values = list(series.get("zendure_actual_power_w") or [])
+            raw_actual_values = list(series.get("zendure_actual_power_w") or [])
+            quality_flags = list(numeric.get("quality_flags") or [])
+            # Keep the timeline raw, but only qualify a physical observation
+            # with the positive sample-specific power-quality bit. Missing
+            # legacy quality is not proof, and an invalid nearest baseline
+            # must not resurrect an earlier observation.
+            actual_values = [value if i < len(quality_flags) and quality_flags[i] & QUALITY_ZENDURE_POWER_VALID else None
+                             for i, value in enumerate(raw_actual_values)]
             readback_values = list(series.get("command_readback_target_w") or [])
             grid_values = list(series.get("grid_power_w") or [])
 
@@ -1848,7 +2189,10 @@ class GraphQueryService:
                         return int(ts), float(values[i])
                 return None, None
 
-            baseline_actual_ms, baseline_actual = last_before(actual_values)
+            baseline_index = next((i for i in range(len(timestamps) - 1, -1, -1)
+                                   if timestamps[i] < event_ts), None)
+            baseline_actual = (actual_values[baseline_index]
+                               if baseline_index is not None and baseline_index < len(actual_values) else None)
             first_actual_ms, first_actual = first_after(actual_values)
             baseline_grid_ms, baseline_grid = last_before(grid_values)
             _first_grid_ms, first_grid = first_after(grid_values)
@@ -1894,6 +2238,15 @@ class GraphQueryService:
                         "first_observed_w": first_match[1],
                         "causal_attribution": "NOT_PROVEN",
                     }
+                elif first_actual_ms is None:
+                    direction_payload = {
+                        "status": "NOT_EVALUABLE",
+                        "reason": "NO_VALID_ACTUAL_POWER_OBSERVATION",
+                        "latency_ms": None,
+                        "first_observed_ms": None,
+                        "first_observed_w": None,
+                        "causal_attribution": "NOT_PROVEN",
+                    }
                 else:
                     direction_payload = {
                         "status": "NO_OBSERVATION",
@@ -1934,6 +2287,9 @@ class GraphQueryService:
                         "latency_ms": None, "matched_ms": None, "readback_w": None,
                     }
 
+            readback_payload["evidence_kind"] = "NUMERIC_REGISTER_EQUALITY_ONLY"
+            recorded_readback = _recorded_readback_snapshot(conn, event, timestamps, readback_values, desired_target, start_ms, end_ms)
+
             tracking_errors: List[Tuple[int, float]] = []
             if desired_target is not None:
                 for i, ts in enumerate(timestamps):
@@ -1944,7 +2300,7 @@ class GraphQueryService:
                         tracking_errors.append((int(ts), abs(float(value) - desired_target)))
             tracking_payload: Dict[str, Any] = {
                 "status": "OBSERVATION_ONLY" if tracking_errors else "UNKNOWN",
-                "reason": "NO_HISTORICAL_TOLERANCE_ASSUMED" if tracking_errors else "NO_ACTUAL_POWER_OBSERVATION",
+                "reason": "NO_HISTORICAL_TOLERANCE_ASSUMED" if tracking_errors else "NO_VALID_ACTUAL_POWER_OBSERVATION",
                 "first_abs_error_w": tracking_errors[0][1] if tracking_errors else None,
                 "best_abs_error_w": min((x[1] for x in tracking_errors), default=None),
                 "last_abs_error_w": tracking_errors[-1][1] if tracking_errors else None,
@@ -1952,7 +2308,8 @@ class GraphQueryService:
             }
 
             interval_payload = _query_intervals(conn, start_ms, end_ms, limit=2000)
-            interval_items = list(interval_payload.get("items") or [])
+            interval_items = [item for item in interval_payload.get("items") or []
+                              if item.get("run_id") == run_id and item.get("entity_id") == entity_id]
             effect_history = [dict(item) for item in interval_items if str(item.get("kind") or "") == "COMMAND_EFFECT"]
             lifecycle_history = [dict(item) for item in interval_items if str(item.get("kind") or "") == "COMMAND_LIFECYCLE"]
             readback_state_history = [dict(item) for item in interval_items if str(item.get("kind") or "") == "COMMAND_READBACK_MATCH"]
@@ -2014,7 +2371,11 @@ class GraphQueryService:
                 "event": event,
                 "window": {
                     "from_ms": start_ms,
+                    "requested_from_ms": requested_start_ms,
                     "event_ms": event_ts,
+                    "censored_by_run_boundary": run_boundary_ms is not None or start_ms > requested_start_ms,
+                    "run_boundary_ms": run_boundary_ms,
+                    "run_start_ms": run_start_ms,
                     "to_ms": end_ms,
                     "requested_to_ms": requested_end_ms,
                     "before_ms": before,
@@ -2034,6 +2395,7 @@ class GraphQueryService:
                     "publish": {"status": "OBSERVED", "event_id": int(event["event_id"]), "event_ms": event_ts},
                     "direction_reaction": direction_payload,
                     "readback": readback_payload,
+                    "recorded_readback": recorded_readback,
                     "tracking": tracking_payload,
                     "controller_assessment": controller_assessment,
                     "system_effect": system_observation,

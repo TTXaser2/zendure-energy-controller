@@ -14,13 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Rc20ReleaseIntegrationTests(unittest.TestCase):
-    def test_version_is_rc20_without_measurement_schema_change(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual("17.1.3", version.APP_VERSION)
-        self.assertEqual("V17.1.3", version.APP_VERSION_LABEL)
+    def test_measurement_schema_is_not_release_version_alias(self):
         self.assertFalse(hasattr(version, "CSV_SCHEMA"))
 
     def test_migration_cli_check_apply_and_idempotence(self):
@@ -102,23 +96,13 @@ class Rc20ReleaseIntegrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "ZENDURE_BATTERY_CAPACITY_KWH_INVALID"):
                     migrate_rc19_to_rc20({"ZENDURE_BATTERY_CAPACITY_KWH": legacy})
 
-    def test_updater_is_exact_sequential_atomic_and_rollback_capable(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_installer
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_installer(self, Path(__file__).resolve().parents[1])
-            return
+    def test_installer_sequential_atomic_rollback_contract(self):
         script = (ROOT / "tools/install_zendure_controller.sh").read_text(encoding="utf-8")
         for marker in (
-            'EXPECTED_VERSION_ARG="v17_1_3"',
-            'EXPECTED_SOURCE_VERSION="17.1.2"',
-            'EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"',
-            'EXPECTED_TARGET_VERSION="17.1.3"',
-            'EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"',
-            'SOURCE_MANIFEST="V17_1_3_SOURCE_MANIFEST.sha256"',
             'SUPPORTED_UPDATE', 'CLEAN_FRESH_INSTALL', 'AMBIGUOUS_OR_PARTIAL_INSTALL',
             'migrate_config_to_current.py', 'tools/v14_cutover.py verify',
             'start_support_capture "pre_rollback"', 'finalize_support_capture',
-            'rollback_update', 'sudo tar -xzf "$BACKUP" -C /opt',
+            'rollback_update', 'zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1',
             'evaluate_installation_readiness.py',
             'weder ready=true noch einen stabilen sicheren Übergangszustand',
             'zendure-controller-restart', 'visudo -cf', 'config-states/',

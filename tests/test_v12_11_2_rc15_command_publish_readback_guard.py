@@ -18,7 +18,6 @@ from tests.test_operation_priority import (
     fresh_state,
 )
 
-# Import after test_operation_priority has installed the paho-mqtt stub.
 from controller_logic import ZendureController
 from measurement_v4 import build_v4_row
 from mqtt_bridge import MqttBridge

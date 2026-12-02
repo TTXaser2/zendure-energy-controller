@@ -1,37 +1,18 @@
 digraph G {
-graph [bgcolor="white", pad=0.28, nodesep=0.42, ranksep=0.52, labelloc=t, fontsize=20, fontname="DejaVu Sans"];
-node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=10.2, margin="0.14,0.08"];
-edge [fontname="DejaVu Sans", fontsize=8.5, color="#444444"];
-graph [rankdir=LR, label="16 — Timing, Hysterese & frische Beobachtungen"];
-subgraph cluster_h { label="Harvest / High-SOC"; color="#aeb8c2";
-h0 [label="Observation token\n(grid sample epoch, primary sample epoch)"];
-h1 [shape=diamond,label="distinct + complete?"];
-h2 [label="Entry progress zählt nur frische, unabhängige Beobachtungen\nHost-Stall wird nicht als viele Zyklen gutgeschrieben"];
-h3 [label="Basis-Entry-Confirm\nREST_SURPLUS_ENTRY_CONFIRM_SECONDS\nconfig.example: 30 s"];
-hp [label="High-SOC-Zeitprofil (konfigurierbare Zeitfenster; folgende Beispielwerte) Entry-Confirm\n09:30–11:30: 60 s\n11:30–14:30: 30 s\n14:30–18:00: 15 s\nsonst konfigurierbarer Default"];
-ha [label="ACTIVE"];
-hhold [label="Eligibility fällt weg, SOC bleibt ≥ Exit-Schwelle:\nHigh-SOC Hold (config.example 180 s)\nHold sinkt nur bei frischen Beobachtungen"];
-hexit [label="SOC < High-SOC Exit (config.example 70%)\n→ HIGH_SMA_SOC_EXIT"];
-h0->h1; h1->h2[label="ja"]; h2->h3; h2->hp; h3->ha; hp->ha; ha->hhold; hhold->hexit;
-}
-subgraph cluster_f { label="Fast Capture — eigene Zeitleiste"; color="#aeb8c2";
-f0 [label="Observation token\nGrid + Primary + SOC + unabhängige Zendure-Power"];
-f1 [shape=diamond,label="distinct + complete?"];
-gap [label="dt ≤ 0 oder dt > 10 s\n→ Kontinuität gebrochen, O=0 / Full-Confirm reset"];
-full [label="FULL_IDLE candidate:\nSOC ≥99%, |Pprimary|≤100W, Export≥100W"];
-confirm [label="FULL_IDLE Confirm = 15 s\nnur distinct/fresh"];
-attack [label="desired O steigt → Attack ≤ 400 W/s × dt"];
-release [label="desired O fällt → Release ≤ 100 W/s × dt"];
-rez [label="RESERVE_UNKNOWN während Export\n→ O sofort 0 (kein langsames Release)"];
-noexp [label="Export <100 W nach proven FULL_IDLE/NEAR_LIMIT\n→ kontrolliertes R100-Release möglich"];
-import [label="Grid Import >100 W / harte Guard-Verletzung\n→ O sofort 0"];
-f0->f1; f1->gap[label="gap"]; f1->full[label="frisch"]; full->confirm->attack->release; release->noexp; full->rez[label="nicht klassifizierbar",style=dashed]; attack->import[style=dashed];
-}
+graph [rankdir=TB, labelloc=t, label="16 — V18.3.0: Zeitachsen und Bestätigungen", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-note [shape=note,fillcolor="#fff7df",label="Harvest und Fast haben getrennte Persistenz-/Timingzustände.\nGleiche Regelzyklusfrequenz bedeutet nicht gleiche Bestätigungssemantik."];
-h0->note[style=dashed,arrowhead=none]; f0->note[style=dashed,arrowhead=none];
-
-  uml_update_note [shape=note, style="filled", fillcolor="#eef5ff", fontcolor="#162e4d", fontsize=9, label="Zeitgrenzen: vier HARVEST_HIGH_SMA_SOC_PROFILE_*-TIME-Settings; 09:30/11:30/14:30/18:00 nur Defaults.\nQuellbezug: V18.0.1 Kandidat; physische Wirkung nur episodenspezifisch"];
-
-  cp26_care_16 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nPersistierte Care-Stufenmarker erst nach ZWEI unterschiedlichen abgeschlossenen Controllerzyklen. Ein einzelnes Statuspoll/SOC-Rauschen erzeugt kein Ereignis.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+ cycle [label="Regelzyklus: Config / Worker-Generation → run_once → finish_cycle\nperf_counter misst Aufwand; sleep INTERVAL_SECONDS nach Arbeit\nMode-Dauer: Wall-Clock-Epoch (keine Harvest-/Fast-Zeitbasis)",fillcolor="#e9f4eb"];
+ h [label="Harvest: vollständiges Grid/Primary-Token-Tupel\nÄnderung eines Tokens genügt; identische Tupel zählen nicht"];
+ ht [label="Distinct: monotone Zeit seit letzter Beobachtung\nErstwert / zu große Lücke: nominaler Schritt, kein Stall-Bonus\nGap-Grenze: Minimum der konfig. Grid-/Primary-Timeouts"];
+ hc [label="Entry: Eligibility baut Progress auf; inaktiv/ineligible baut ab\nHigh-SOC: konfig. Zeitfenster 60/30/15 s (Beispieldefaults)\nActive Hold: Countdown nur bei neuen Beobachtungen\nExit-SOC bei fehlender Eligibility, siehe Blatt 04"];
+ f [label="Fast: vollständiges Grid/Primary/SOC/AC-Token-Tupel\nOriginale monotone Receipts; AC konservativ älterer Paarwert"];
+ ft [label="Distinct: dt=0 beim Erstwert; dt≤0 oder >10 s: Reset\nWiederholung: kein Fortschritt; FULL_IDLE Confirm 15 s"];
+ fc [label="A400/R100 × dt nur bei distinct\nExport weg nach bewiesener Episode: kontrollierter Release\nUnbekannte Reserve bei Export oder harte Guards: sofort O=0"];
+ c [label="Care-Stufenjournal: abgeschlossene Controllerzyklen\nZwei verschiedene steigende Zyklus-IDs, gleiche Stufe + Floor\nDuplikat ignorieren; Rücksprung startet Kandidat neu"];
+ ce [label="Persistierter Cursor / Event in DB-Transaktion\nphysical_effect_confirmed=false; keine Statuspoll-Ereignisse"];
+ cycle->h;h->ht->hc;cycle->f;f->ft->fc;cycle->c;c->ce;
+ note [shape=note,fillcolor="#fff4dc",label="S3: lokale Kalendergrenzen und Zeitprofile, keine monotone Persistenzuhr.\nUnabhängige Frische und Wall-Clock-Historie nicht verwechseln.\nKeine Hardwarewirkung aus einer Zeitbestätigung ableiten."];
+ hc->note[style=dashed,arrowhead=none];fc->note[style=dashed,arrowhead=none];ce->note[style=dashed,arrowhead=none];
 }

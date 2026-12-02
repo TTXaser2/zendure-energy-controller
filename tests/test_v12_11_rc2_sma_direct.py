@@ -7,7 +7,7 @@ from sma_energy_meter import parse_sma_energy_meter_packet, SmaEnergyMeterClient
 
 class SmaEnergyMeterParserTests(unittest.TestCase):
     def test_parser_decodes_signed_grid_power_from_obis_values(self):
-        from sma_packet_fixtures import make_packet
+        from tests.sma_packet_fixtures import make_packet
         packet = make_packet(import_w=1234.5, export_w=234.5)
         reading = parse_sma_energy_meter_packet(packet, received_epoch=1000.0)
         self.assertIsNotNone(reading)

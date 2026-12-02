@@ -120,6 +120,9 @@ class Rc20Fix6EventReconciliationTests(unittest.TestCase):
                 "current_mode": "HOLD",
                 "mqtt_connected": True,
                 "zendure_mqtt_overall_status": "ZENDURE_MQTT_OK",
+                "zendure_mqtt_live_confirmed": True,
+                "zendure_mqtt_recovery": {"phase":"RECEIVING", "diagnostic_only":True,
+                    "required_s":90,"critical_age_s":0,"distinct_group_observations_min2":{"soc":1,"headunit_power":1}},
                 "measurement_log_status": "active",
                 "command_effect_category": "COMMAND_EFFECTIVE",
             }

@@ -13,11 +13,13 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import socket
 import subprocess
+import stat
+import unicodedata
 import sys
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
@@ -135,7 +137,128 @@ def _read_source_manifest(root: Path, manifest_name: str) -> tuple[list[tuple[st
     return entries, errors
 
 
-def verify_source_manifest(*, root: str | os.PathLike[str], manifest_name: str) -> Dict[str, Any]:
+def _complete_manifest_required(manifest_name: str) -> bool:
+    match = re.fullmatch(r"V([0-9]+)_([0-9]+)_([0-9]+)_SOURCE_MANIFEST\.sha256", manifest_name)
+    return bool(match and tuple(map(int, match.groups())) >= (18, 3, 0))
+
+
+def _strict_relative_path(value: str) -> bool:
+    p = PurePosixPath(value)
+    return bool(p.parts and not p.is_absolute() and p.as_posix() == value
+                and '..' not in p.parts and '.' not in p.parts and '\\' not in value and ':' not in value
+                and all(ord(c) >= 32 and ord(c) != 127 for c in value)
+                and unicodedata.normalize('NFC', value) == value
+                and not any(part.endswith((' ', '.')) for part in p.parts))
+
+
+def _verify_strict_source_manifest(*, root: str | os.PathLike[str], manifest_name: str,
+                                   complete_inventory: bool) -> Dict[str, Any]:
+    """Exact package or installed immutable-file verification (distinct scopes).
+
+    Installed scope intentionally does not enumerate/read unlisted runtime data.
+    Both scopes verify listed bytes and reject symlink ancestors. The external
+    release ZIP/manifest SHA remains a separate trust anchor.
+    """
+    root_path = Path(root); errors = []; inventory = set(); spellings = {}; entries = {}; checked = 0
+    def error(path, reason):
+        errors.append({'path': str(path), 'reason': reason})
+    def record_path(rel):
+        if not _strict_relative_path(rel):
+            error(rel, 'UNSAFE_PATH'); return False
+        for parent in (*reversed(PurePosixPath(rel).parents), PurePosixPath(rel)):
+            spelling = parent.as_posix()
+            key = spelling.casefold()
+            if key in spellings and spellings[key] != spelling:
+                error(rel, 'CASE_COLLISION'); return False
+            spellings[key] = spelling
+        reason = _release_path_reason(rel)
+        if reason:
+            error(rel, reason); return False
+        return True
+    def regular_file(rel):
+        # lstat every component before reading bytes; never follow a listed
+        # path through a symlink, including intermediate directories.
+        p = root_path
+        parts = PurePosixPath(rel).parts
+        try:
+            for index, part in enumerate(parts):
+                p = p / part
+                mode = p.lstat().st_mode
+                if index == len(parts)-1:
+                    if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o7000:
+                        error(rel, 'NON_REGULAR_OR_UNSAFE_MODE'); return False
+                elif not stat.S_ISDIR(mode):
+                    error(rel, 'NON_DIRECTORY_OR_SYMLINK_ANCESTOR'); return False
+        except OSError:
+            error(rel, 'MANIFEST_FILE_MISSING_OR_NOT_REGULAR'); return False
+        return True
+    if not root_path.is_dir() or root_path.is_symlink():
+        error(root_path, 'ROOT_MISSING_OR_SYMLINK')
+    elif not _strict_relative_path(manifest_name) or '/' in manifest_name:
+        error(manifest_name, 'UNSAFE_MANIFEST_NAME')
+    else:
+        try:
+            if complete_inventory:
+                def walk_error(exc):
+                    raise exc
+                for directory, dirs, files in os.walk(root_path, followlinks=False, onerror=walk_error):
+                    for name in sorted(dirs + files):
+                        p = Path(directory)/name; rel = p.relative_to(root_path).as_posix()
+                        st = p.lstat()
+                        if not record_path(rel):
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            if stat.S_IMODE(st.st_mode) & 0o7000:
+                                error(rel, 'UNSAFE_MODE')
+                            inventory.add(rel)
+                        elif not stat.S_ISDIR(st.st_mode):
+                            error(rel, 'NON_REGULAR_OR_SYMLINK')
+            if record_path(manifest_name) and regular_file(manifest_name) and not errors:
+                manifest = root_path / manifest_name
+                for line_no, line in enumerate(manifest.read_text(encoding='utf-8').splitlines(),1):
+                    match = re.fullmatch(r'([0-9a-f]{64})  (?:\./)?(.+)', line)
+                    if not match:
+                        error(manifest_name, f'MALFORMED_LINE:{line_no}'); continue
+                    digest, rel = match.groups()
+                    if not record_path(rel):
+                        error(rel, 'UNSAFE_OR_FORBIDDEN_MANIFEST_ENTRY'); continue
+                    if rel in entries or rel == manifest_name:
+                        error(rel, 'DUPLICATE_OR_SELF_MANIFEST_ENTRY'); continue
+                    entries[rel] = digest
+                if complete_inventory:
+                    expected = inventory - {manifest_name}
+                    for rel in sorted(expected - set(entries)):
+                        error(rel, 'UNLISTED_PACKAGE_FILE')
+                    for rel in sorted(set(entries) - expected):
+                        error(rel, 'MANIFEST_FILE_MISSING_OR_NOT_REGULAR')
+                if not errors:
+                    for rel, digest in entries.items():
+                        if not regular_file(rel):
+                            continue
+                        if _sha256_file(root_path/rel) != digest:
+                            error(rel, 'SHA256_MISMATCH')
+                        else:
+                            checked += 1
+        except (OSError, UnicodeError) as exc:
+            error(manifest_name, 'MANIFEST_OR_INVENTORY_READ_ERROR:' + type(exc).__name__)
+    return {'ok': bool(entries) and not errors and checked == len(entries), 'root': str(root_path),
+            'manifest': manifest_name, 'entry_count': len(entries), 'checked_count': checked,
+            'scope': 'COMPLETE_PACKAGE' if complete_inventory else 'INSTALLED_IMMUTABLE_FILES',
+            'complete_inventory_required': complete_inventory, 'errors': errors}
+
+
+def verify_complete_source_manifest(*, root: str | os.PathLike[str], manifest_name: str) -> Dict[str, Any]:
+    return _verify_strict_source_manifest(root=root, manifest_name=manifest_name, complete_inventory=True)
+
+
+def verify_source_manifest(*, root: str | os.PathLike[str], manifest_name: str,
+                           require_complete: bool = False, installed_tree: bool = False) -> Dict[str, Any]:
+    if require_complete and installed_tree:
+        raise ValueError('CONFLICTING_MANIFEST_SCOPES')
+    if installed_tree:
+        return _verify_strict_source_manifest(root=root, manifest_name=manifest_name, complete_inventory=False)
+    if require_complete or _complete_manifest_required(manifest_name):
+        return verify_complete_source_manifest(root=root, manifest_name=manifest_name)
     root_path = Path(root)
     entries, errors = _read_source_manifest(root_path, manifest_name)
     checked = 0
@@ -615,6 +738,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_verify_manifest.add_argument("--root", required=True)
     p_verify_manifest.add_argument("--manifest", required=True)
     p_verify_manifest.add_argument("--json", action="store_true")
+    manifest_scope = p_verify_manifest.add_mutually_exclusive_group()
+    manifest_scope.add_argument("--require-complete", action="store_true")
+    manifest_scope.add_argument("--installed-tree", action="store_true")
     p_release_hygiene = sub.add_parser("release-hygiene")
     p_release_hygiene.add_argument("--root", required=True)
     p_release_hygiene.add_argument("--manifest", default="")
@@ -660,7 +786,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             target=args.target, staged_root=args.staged_root, apply=args.apply,
         )
     elif args.command == "verify-manifest":
-        result = verify_source_manifest(root=args.root, manifest_name=args.manifest)
+        result = verify_source_manifest(root=args.root, manifest_name=args.manifest, require_complete=args.require_complete, installed_tree=args.installed_tree)
     elif args.command == "release-hygiene":
         result = release_tree_hygiene(root=args.root, manifest_name=args.manifest)
     elif args.command == "manifest-build":

@@ -6,6 +6,7 @@
 # regulation must never wait for SQLite writes.
 
 import os
+import math
 import queue
 import sqlite3
 import threading
@@ -51,6 +52,56 @@ def _first(row: Dict[str, Any], *names: str) -> Any:
     return ""
 
 
+
+def historical_soc_validity(raw: Any, soc: Optional[float]) -> Optional[bool]:
+    """Preserve explicitly invalid versus unassessed historical observations.
+
+    Numeric SOC alone is not validity evidence. A known true flag requires a
+    usable numeric value; missing/unrecognized flags remain unassessed.
+    """
+    token = str(raw).strip().lower() if raw is not None else ""
+    if token in {"0", "0.0", "false", "no", "nein", "off", "invalid", "ungültig"}:
+        return False
+    if token in {"1", "1.0", "true", "yes", "ja", "on", "ok", "valid", "gültig"}:
+        return True if soc is not None and math.isfinite(soc) and 0 <= soc <= 100 else None
+    return None
+
+
+def historical_zendure_source(value: Any) -> Optional[str]:
+    """Only a recorded field-specific source is historical provenance."""
+    token = str(value).strip().upper() if value is not None else ""
+    return token if token in {"ZENDURE_MQTT", "ZENDURE_HTTP", "ZENDURE_MIXED", "UNKNOWN"} else None
+
+
+def historical_zendure_power_validity(flag: Any, value: Any) -> Optional[bool]:
+    from graph_core_v3 import zendure_measurement_validity
+    return zendure_measurement_validity(flag, value)
+
+
+def _legacy_column(row: sqlite3.Row, name: str) -> Any:
+    return row[name] if name in row.keys() else None
+
+
+def historical_soc_status(valid: Optional[bool]) -> str:
+    return "gültig" if valid is True else "ungültig" if valid is False else "nicht bewertet"
+
+
+def _legacy_persisted_soc_validity(row: sqlite3.Row) -> Optional[bool]:
+    """Read legacy stored evidence without silently repairing historical rows.
+
+    Old V2 import wrote zero for missing flags without a numeric SOC. Those
+    rows cannot establish explicit invalidity; keep their unassessed status.
+    An existing positive historical flag is retained, not newly inferred.
+    """
+    status = row["data_status_last"]
+    if status == "ungültig":
+        return False
+    raw = row["soc_valid_last"] if "soc_valid_last" in row.keys() else None
+    if raw == 0 and status == "nicht bewertet":
+        return None
+    return historical_soc_validity(raw, row["soc_last_percent"])
+
+
 def _parse_epoch_ms(row: Dict[str, Any]) -> Optional[int]:
     epoch = _safe_float(_first(row, "epoch_s", "epoch"))
     if epoch is not None:
@@ -88,8 +139,8 @@ def extract_measurement_point(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     primary_power = _safe_float(_first(row, "second_battery_power_w", "sma_battery_power_w", "sma_battery_power"))
     pv = _safe_float(_first(row, "pv_power_w")) if _boolish(_first(row, "pv_power_valid", "pv_valid")) else None
     house = _safe_float(_first(row, "house_power_w")) if _boolish(_first(row, "house_power_valid", "house_valid")) else None
-    soc_valid_raw = _first(row, "soc_valid", "zendure_soc_valid")
-    soc_valid = _boolish(soc_valid_raw) if soc_valid_raw not in (None, "") else soc is not None
+    soc_valid_raw = _first(row, "zendure_soc_valid", "soc_valid")
+    soc_valid = historical_soc_validity(soc_valid_raw, soc)
     mode = str(_first(row, "mode", "operating_mode") or "")
     control_reason = str(_first(
         row,
@@ -99,13 +150,17 @@ def extract_measurement_point(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "rest_surplus_harvest_reason",
         "command_effect_reason",
     ) or "").strip()
-    data_status = "gültig" if (soc_valid or soc is not None) else "nicht bewertet"
+    data_status = historical_soc_status(soc_valid)
     return {
         "ts_ms": int(ts_ms),
         "grid_power_w": grid,
         "raw_grid_power_w": raw_grid,
         "zendure_target_power_w": target,
         "zendure_actual_power_w": actual,
+        "zendure_actual_power_source": historical_zendure_source(row.get("zendure_actual_power_source")),
+        "zendure_soc_source": historical_zendure_source(row.get("zendure_soc_source")),
+        "zendure_actual_power_valid": historical_zendure_power_validity(
+            _first(row, "zendure_actual_power_valid", "actual_zendure_power_valid"), actual),
         "pv_power_w": pv,
         "house_power_w": house,
         "soc_percent": soc,
@@ -115,7 +170,7 @@ def extract_measurement_point(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "control_reason": control_reason,
         "data_status": data_status,
         "source": str(_first(row, "raw_grid_source", "grid_meter_source") or ""),
-        "soc_valid": 1 if soc_valid else 0,
+        "soc_valid": None if soc_valid is None else int(soc_valid),
         "grid_valid": 1 if _boolish(_first(row, "grid_power_valid", "grid_valid")) else 0,
         "safe_state_active": 1 if (_boolish(row.get("safe_state_active")) or mode == "SAFE_STATE") else 0,
         "cross_charge_limited": 1 if _boolish(_first(row, "cross_charge_guard_limited", "control_cross_charge_limited")) else 0,
@@ -202,6 +257,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             "primary_soc_percent": "REAL",
             "primary_power_w": "REAL",
             "control_reason": "TEXT",
+            "zendure_actual_power_source": "TEXT",
+            "zendure_soc_source": "TEXT",
+            "zendure_actual_power_valid": "INTEGER",
         },
     }.items():
         existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -245,6 +303,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         "primary_soc_last_percent": "REAL",
         "primary_power_last_w": "REAL",
         "control_reason_last": "TEXT",
+        "zendure_actual_power_source_last": "TEXT",
+        "zendure_soc_source_last": "TEXT",
+        "zendure_actual_power_valid_last": "INTEGER",
     }.items():
         if col not in existing_1min:
             conn.execute(f"ALTER TABLE measurement_1min ADD COLUMN {col} {typ}")
@@ -258,7 +319,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("INSERT OR REPLACE INTO measurement_meta(key,value) VALUES('schema_version','2')")
     # V13 graph overlay history is a separate, lightweight schema extension;
-    # Measurement V4 and the 1-minute measurement schema remain unchanged.
+    # V2 provenance columns above are nullable, with no historical backfill.
     from graph_config_timeline import ensure_graph_config_schema
     ensure_graph_config_schema(conn)
     conn.commit()
@@ -297,20 +358,27 @@ def write_points(conn: sqlite3.Connection, points: List[Dict[str, Any]]) -> int:
     last_timeline_hash = str(latest_timeline[0]) if latest_timeline and latest_timeline[0] else ""
     written = 0
     for p in points:
+        provenance = (
+            historical_zendure_source(p.get("zendure_actual_power_source")),
+            historical_zendure_source(p.get("zendure_soc_source")),
+            historical_zendure_power_validity(p.get("zendure_actual_power_valid"), p.get("zendure_actual_power_w")),
+        )
         conn.execute(
             """
             INSERT OR REPLACE INTO measurement_raw(
                 ts_ms, grid_power_w, raw_grid_power_w, zendure_target_power_w,
                 zendure_actual_power_w, pv_power_w, house_power_w, soc_percent,
                 primary_soc_percent, primary_power_w, mode, control_reason, data_status, source, soc_valid, grid_valid, safe_state_active,
-                cross_charge_limited, night_window_active, night_reserve_active
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                cross_charge_limited, night_window_active, night_reserve_active,
+                zendure_actual_power_source, zendure_soc_source, zendure_actual_power_valid
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 p["ts_ms"], p.get("grid_power_w"), p.get("raw_grid_power_w"), p.get("zendure_target_power_w"),
                 p.get("zendure_actual_power_w"), p.get("pv_power_w"), p.get("house_power_w"), p.get("soc_percent"),
                 p.get("primary_soc_percent"), p.get("primary_power_w"), p.get("mode"), p.get("control_reason"), p.get("data_status"), p.get("source"), p.get("soc_valid"), p.get("grid_valid"),
                 p.get("safe_state_active"), p.get("cross_charge_limited"), p.get("night_window_active"), p.get("night_reserve_active"),
+                *provenance,
             ),
         )
         bucket = int(p["ts_ms"] // 60000) * 60000
@@ -324,8 +392,9 @@ def write_points(conn: sqlite3.Connection, points: List[Dict[str, Any]]) -> int:
                     grid_min_w, grid_max_w, raw_grid_last_w, zendure_target_last_w,
                     zendure_actual_last_w, pv_avg_w, house_avg_w, soc_last_percent,
                     primary_soc_last_percent, primary_power_last_w, mode_last, control_reason_last, data_status_last, source_last, soc_valid_last, grid_valid_last,
-                    safe_state_active, cross_charge_limited, night_window_active, night_reserve_active
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    safe_state_active, cross_charge_limited, night_window_active, night_reserve_active,
+                    zendure_actual_power_source_last, zendure_soc_source_last, zendure_actual_power_valid_last
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     bucket, 1, p["ts_ms"], p["ts_ms"], p.get("grid_power_w"), p.get("grid_power_w"), p.get("grid_power_w"),
@@ -334,19 +403,26 @@ def write_points(conn: sqlite3.Connection, points: List[Dict[str, Any]]) -> int:
                     p.get("primary_soc_percent"), p.get("primary_power_w"), p.get("mode"), p.get("control_reason"), p.get("data_status"),
                     p.get("source"), p.get("soc_valid"), p.get("grid_valid"), p.get("safe_state_active"),
                     p.get("cross_charge_limited"), p.get("night_window_active"), p.get("night_reserve_active"),
+                    *provenance,
                 ),
             )
         else:
             cols = [d[0] for d in cur.description]
             old = dict(zip(cols, row))
             count = int(old.get("sample_count") or 0)
+            # Preserve the legacy last-written value semantics. If an older
+            # sample is inserted after a newer one, the displayed timestamp
+            # no longer establishes this value's provenance: stay unknown.
+            if p["ts_ms"] < int(old.get("last_ts_ms") or p["ts_ms"]):
+                provenance = (None, None, None)
             conn.execute(
                 """
                 UPDATE measurement_1min SET
                     sample_count=?, first_ts_ms=?, last_ts_ms=?, grid_avg_w=?, grid_min_w=?, grid_max_w=?,
                     raw_grid_last_w=?, zendure_target_last_w=?, zendure_actual_last_w=?, pv_avg_w=?, house_avg_w=?,
                     soc_last_percent=?, primary_soc_last_percent=?, primary_power_last_w=?, mode_last=?, control_reason_last=?, data_status_last=?, source_last=?, soc_valid_last=?, grid_valid_last=?,
-                    safe_state_active=?, cross_charge_limited=?, night_window_active=?, night_reserve_active=?
+                    safe_state_active=?, cross_charge_limited=?, night_window_active=?, night_reserve_active=?,
+                    zendure_actual_power_source_last=?, zendure_soc_source_last=?, zendure_actual_power_valid_last=?
                 WHERE bucket_start_ms=?
                 """,
                 (
@@ -365,6 +441,7 @@ def write_points(conn: sqlite3.Connection, points: List[Dict[str, Any]]) -> int:
                     1 if int(old.get("cross_charge_limited") or 0) or int(p.get("cross_charge_limited") or 0) else 0,
                     1 if int(old.get("night_window_active") or 0) or int(p.get("night_window_active") or 0) else 0,
                     1 if int(old.get("night_reserve_active") or 0) or int(p.get("night_reserve_active") or 0) else 0,
+                    *provenance,
                     bucket,
                 ),
             )
@@ -510,6 +587,11 @@ class MeasurementDbWriter:
             }
         except Exception:
             pass
+        # Prospective A5 evidence belongs to the queued sample, not to the
+        # effective configuration when the background worker later runs.
+        from primary_limit_capture import qualify_primary_limit_context
+        payload["_graph_primary_limits"] = qualify_primary_limit_context(config, payload)
+        payload.pop("_primary_limit_capture", None)
         if payload.get("measurement_monotonic_ns") in (None, ""):
             payload["measurement_monotonic_ns"] = time.monotonic_ns()
         path = resolve_measurement_db_path(config)
@@ -875,16 +957,21 @@ def query_graph_points(config: Dict[str, Any], start_dt: datetime, end_dt: datet
         ts_ms = int(row["last_ts_ms"] or row["bucket_start_ms"])
         dt = datetime.fromtimestamp(ts_ms / 1000.0)
         mode = row["mode_last"] or ""
+        soc_valid = _legacy_persisted_soc_validity(row)
         points.append({
             "time": dt.strftime("%H:%M:%S"), "datetime_local": dt.isoformat(sep=" ", timespec="seconds"), "epoch_ms": ts_ms,
             "grid_power_w": row["grid_avg_w"], "grid_power_min_w": row["grid_min_w"], "grid_power_max_w": row["grid_max_w"],
             "grid_power_raw_w": row["raw_grid_last_w"], "zendure_target_power_w": row["zendure_target_last_w"],
             "zendure_actual_power_w": row["zendure_actual_last_w"], "pv_power_w": row["pv_avg_w"], "house_power_w": row["house_avg_w"],
+            "zendure_actual_power_source": historical_zendure_source(_legacy_column(row, "zendure_actual_power_source_last")),
+            "zendure_soc_source": historical_zendure_source(_legacy_column(row, "zendure_soc_source_last")),
+            "zendure_actual_power_valid": historical_zendure_power_validity(
+                _legacy_column(row, "zendure_actual_power_valid_last"), row["zendure_actual_last_w"]),
             "soc": row["soc_last_percent"], "primary_soc": row["primary_soc_last_percent"] if "primary_soc_last_percent" in row.keys() else None,
             "primary_power_w": row["primary_power_last_w"] if "primary_power_last_w" in row.keys() else None,
             "mode": mode, "mode_label": mode,
             "control_reason": (row["control_reason_last"] if "control_reason_last" in row.keys() else "") or "", "limit_reason": "",
-            "data_status": row["data_status_last"] or "gültig", "cross_charge_limited": bool(row["cross_charge_limited"]),
+            "data_status": historical_soc_status(soc_valid), "soc_valid": soc_valid, "cross_charge_limited": bool(row["cross_charge_limited"]),
             "safe_state_active": bool(row["safe_state_active"]), "night_window_active": bool(row["night_window_active"]),
             "night_reserve_active": bool(row["night_reserve_active"]), "sample_count": row["sample_count"],
         })

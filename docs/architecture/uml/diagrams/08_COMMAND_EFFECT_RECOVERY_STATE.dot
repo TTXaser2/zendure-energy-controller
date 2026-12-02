@@ -1,60 +1,30 @@
 digraph Effect {
-  graph [rankdir=LR, bgcolor="white", pad=0.3, nodesep=0.38, ranksep=0.7, labelloc=t,
-         label="08 — Command Effect & Recovery: reale Diagnose-/Lifecycle-Kategorien", fontsize=20, fontname="DejaVu Sans"];
-  node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=9.8, margin="0.13,0.07"];
-  edge [fontname="DejaVu Sans", fontsize=8.2, color="#444444"];
-
-  idle [label="COMMAND_IDLE"];
-  below [label="COMMAND_BELOW_DIAGNOSTIC_THRESHOLD\n|target| < COMMAND_EFFECT_MIN_TARGET_W\nWirkung nicht belastbar bewertbar"];
-  uncertain [label="COMMAND_TELEMETRY_UNCERTAIN\nReadback / physische Richtungsbeobachtung\nnicht belastbar"];
-  pending [label="COMMAND_PENDING / ACTIVE_OBSERVING\nneuer evaluierbarer CHARGE/DISCHARGE-Intent"];
-  partial [label="COMMAND_PARTIALLY_EFFECTIVE\nRichtung reagiert, Target-Tracking\nnoch außerhalb Toleranz"];
-  tracking [label="COMMAND_TARGET_TRACKING_EFFECTIVE\nSoll und unabhängige Istbeobachtung\ninnerhalb Toleranz"];
-  accept [label="COMMAND_CHARGE_ACCEPTANCE_LIMITED\nHigh-SOC/BMS-Ladeannahme unabhängig belegt;\nnicht als Command-Mismatch behandeln"];
-  mismatch [label="COMMAND_MISMATCH_CONFIRMED\nRichtungs- oder Trackingfehler\nüber Timeout bestätigt"];
-  resync [label="FULL-STATE RESYNC / FORCE RESEND\nSmartMode + AC-Mode + beide Limits"];
-  verify [label="COMMAND_RECOVERY_VERIFYING\nResync gesendet; physische Wirkung\nnoch separat zu bestätigen"];
-  recovered [label="RECOVERED\nfrische unabhängige physische Wirkung\nhebt vorherigen Mismatch auf"];
-
-  neutral [shape=note, fillcolor="#f7f7f7", label="Separater NEUTRALIZE-Pfad:\n0 W ist ein aktives Kommando.\nCOMMAND_NEUTRALIZATION_PENDING\n→ CONFIRMED oder MISMATCH → Resync."];
-  intent [shape=note, fillcolor="#f7f7f7", label="Intent-Kontinuität:\n+1200 → +1350 → +1290 W bleibt CHARGE.\nDynamische Targets dürfen den Effect-Timer\nnicht permanent zurücksetzen."];
-  late [shape=note, fillcolor="#f7f7f7", label="Late-Effect-Guard:\nbei bestätigtem alten Mismatch + angeforderter\nNeutralität/Gegenrichtung kann zuerst belastbare\nphysische Neutralität erforderlich sein."];
-
-  idle -> below [label="kleines aktives Target"];
-  idle -> uncertain [label="Evidenz unzureichend"];
-  idle -> pending [label="neuer evaluierbarer Intent"];
-  below -> pending [label="Target >= Diagnosegrenze"];
-  uncertain -> pending [label="frische belastbare Evidenz"];
-  pending -> tracking [label="Richtung + Tracking passen"];
-  pending -> partial [label="Richtung passt, Tracking nicht"];
-  partial -> tracking [label="Tracking erholt"];
-  pending -> mismatch [label="Timeout ohne Richtungsreaktion"];
-  partial -> mismatch [label="Trackingfehler persistiert"];
-  pending -> accept [label="High-SOC acceptance belegt"];
-  partial -> accept [label="reklassifiziert"];
-  mismatch -> resync [label="Resend threshold/cooldown + guards"];
-  resync -> verify [label="Full-State gesendet"];
-  verify -> tracking [label="physische Recovery"];
-  mismatch -> recovered [label="spätere unabhängige Recovery"];
-  tracking -> recovered [label="wenn vorher Mismatch aktiv"];
-  recovered -> pending [label="neuer Intent"];
-  tracking -> pending [label="gleiches Intent, neues dynamisches Target"];
-  pending -> uncertain [label="Telemetrie wird unsicher"];
-
-  idle -> neutral [style=dashed, arrowhead=none];
-  pending -> intent [style=dashed, arrowhead=none];
-  mismatch -> late [style=dashed, arrowhead=none];
-  careEdge [shape=diamond, fillcolor="#fff4dc", label="Battery Care Stufe 3?\nCHARGE + bestätigter Mismatch\n+ unveränderte Reserve R"];
-  careWrite [fillcolor="#fff4dc", label="Notladevorfall Write-through\nkurzer SQLite-Commit, WAL + FULL\nEvent-ID + ursprüngliche Reserve R"];
-  careWarn [fillcolor="#fff4dc", label="Persistenter Vorfall OPEN\nauch nach Prozessneustart / STOP / Care-Off"];
-  careRetry [shape=note, fillcolor="#fff4dc", label="DB gesperrt/Fehler: persisted=false\nStatus meldet Fehler; gleiche ID erneut\nbei nächster bestätigter Nichtwirkung"];
-  careRecover [shape=note, fillcolor="#f7f7f7", label="Auflösung nur bei >= R:\n2 unterschiedliche frische SOC-Proben\n>=3 s monotonic; normaler Eventthread"];
-  mismatch -> careEdge [style=dashed, label="nur reales Notlade-Intent"];
-  careEdge -> careWrite [label="ja"];
-  careWrite -> careWarn [label="Commit verifiziert"];
-  careWrite -> careRetry [label="DB-Fehler / unbestätigt"];
-  careRetry -> careWrite [style=dashed, label="retry gleiche Event-ID"];
-  careWarn -> careRecover [style=dashed, label="unabhängige SOC-Recovery"];
-
-  cp26_care_08 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nCare-Notlade-Command-Mismatch: synchroner SQLite-Commit pro eindeutiger Failure-ID und ursprünglicher Reserve R; parallele offene Vorfälle unabhängig recoverbar.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+ graph [rankdir=TB,bgcolor=white,pad=.25,nodesep=.26,ranksep=.35,labelloc=t,label="08 — Command Effect & Recovery | V18.3.0",fontname="DejaVu Sans",fontsize=20];
+ node [shape=box,style="rounded,filled",fillcolor=white,fontname="DejaVu Sans",fontsize=10.5,margin=".13,.07"];
+ edge [fontname="DejaVu Sans",fontsize=9,color="#444444"];
+ entry [group="main",label="Effect Monitor: aktueller Desired-Intent + Live-Evidenz"];
+ gate [group="main",shape=diamond,label="Aktiver Intent: Flashschutz\nund vollständiger Readback?"];
+ verify [label="COMMAND_STATE_VERIFYING\nKeine Wirkungsbestätigung"];
+ live [group="main",shape=diamond,label="MQTT OK + live bestätigt +\nvalide Leistungsbeobachtung?"];
+ uncertain [label="COMMAND_TELEMETRY_UNCERTAIN\nTimer pausieren; Guard-Bestätigung zurücksetzen"];
+ late [label="Late-Effect-Guard zuerst (falls aktiv)\n0/0 + smartMode=1 + complete + physisch neutral\n≥2 unterschiedliche Beobachtungen, ≥6 s monoton\nsonst weiter neutralisieren / Resync nur über Gate"];
+ neutral [label="Separater Neutralisierungspfad\n0 W aktiv: Betrag innerhalb Toleranz → CONFIRMED\nsonst PENDING, nach Timeout MISMATCH → Resync"];
+ amb [label="COMMAND_POWER_DIRECTION_AMBIGUOUS / CONFLICT\nBetrag sichtbar, Richtung unklar: keine Sollrichtung als Beweis\nWirkung pausieren; Mismatch nicht als Recovery auflösen"];
+ active [group="main",label="COMMAND_IDLE / COMMAND_BELOW_DIAGNOSTIC_THRESHOLD\nkein aktiver Watch bzw. Target unter Mindestgrenze\nsonst aktiver Watch; Intent-Kontinuität (Wattänderung ≠ Intentwechsel)"];
+ tracking [group="main",shape=diamond,label="Richtung + Tracking\ninnerhalb Toleranz?"];
+ effective [label="COMMAND_TARGET_TRACKING_EFFECTIVE\nRECOVERED nur bei vorherigem Mismatch\nund unabhängiger Wirkung"];
+ accept [group="main",shape=diamond,label="High-SOC-Acceptance\nqualifiziert?"];
+ limited [label="COMMAND_CHARGE_ACCEPTANCE_LIMITED\nStatischer Lade-Readback + physische Indizien;\nLIMITED / NOT_ACCEPTING (0 W: ≥3 Zyklen / ≥6 s)\nVor Bestätigung ggf. COMMAND_PENDING\nReklassifikation ≠ physische Recovery"];
+ timeout [group="main",shape=diamond,label="Persistenz / Timeout\nfür Richtung bzw. Tracking?"];
+ pending [label="COMMAND_PENDING oder\nCOMMAND_PARTIALLY_EFFECTIVE\nWirkung noch nicht bestätigt"];
+ mismatch [group="main",label="COMMAND_MISMATCH_CONFIRMED\nRichtung oder Tracking nach Timeout unzureichend"];
+ retry [group="main",label="Resend threshold/cooldown + Guards\nResync erneut über Batch-Gates (07/24)\naktiv kein smartMode-Rewrite nach Flashschutz"];
+ recovery [group="main",label="COMMAND_RECOVERY_VERIFYING\nResync-Pfad ausgeführt; kein Versand-/ACK-/Wirkungsbeweis\nWeiter im nächsten Zyklus unabhängig beobachten"];
+ resolution [shape=note,fillcolor="#f7f7f7",label="Intentwechsel / Safety-Übergabe kann alten Mismatch\nbeenden, ohne dessen physische Recovery zu beweisen."];
+ care [shape=note,fillcolor="#fff4dc",label="Battery Care: nur positives BATTERY_CARE_EMERGENCY,\npassender Batch/aktiver Grid-Owner Stufe 3 + Reserve R.\nWrite-through: SQLite-Commit, WAL+FULL; Failure-ID + R.\nBei Fehler persisted=false; gleicher ID-Retry bei Mismatch.\nOPEN bleibt nach Restart / STOP / Care-Off erhalten.\nAuflösung je Incident: ≥ R, 2 frische unterschiedliche SoC-Proben,\n≥3 s monoton; normaler Eventthread.\nHistorische Feldlage: 2x Reserve-Nullneutralisierung; PV teilbelegt;\nNetzpflege/Notladung nicht evaluiert; kein Release-PASS."];
+ guardq [group="main",shape=diamond,label="Late-Effect-Guard aktiv?"];
+ neutralq [group="main",shape=diamond,label="Neutralisierung aktiv?"];
+ ambq [group="main",shape=diamond,label="Richtung unklar/konfliktär\nbei relevantem Betrag?"];
+ entry -> gate [weight=60]; gate -> verify [label="nein (aktiv)"]; gate -> live [weight=60,label="ja / nicht aktiv"]; live -> uncertain [label="nein"]; live -> guardq [weight=60,label="ja"]; guardq -> late [label="ja"]; guardq -> neutralq [weight=60,label="nein"]; neutralq -> neutral [label="ja"]; neutralq -> ambq [weight=60,label="nein"]; ambq -> amb [label="ja"]; ambq -> active [weight=60,label="nein"];
+ active -> tracking [weight=60,label="aktiver Watch"]; tracking -> effective [label="ja"]; tracking -> accept [weight=60,label="nein"]; accept -> limited [label="ja"]; accept -> timeout [weight=60,label="nein"]; timeout -> pending [label="nein"]; timeout -> mismatch [weight=60,label="ja"]; mismatch -> retry [weight=60,label="Resync erlaubt"]; retry -> recovery [weight=60]; mismatch -> care [style=dashed,label="nur Notlade-Intent"]; mismatch -> resolution [style=dashed,arrowhead=none]; 
 }

@@ -2,7 +2,6 @@ import time
 import unittest
 
 # Import the shared test doubles first; that module installs the lightweight
-# paho stub required by controller_logic in the test environment.
 from tests.test_operation_priority import RecordingMqtt, OkShelly, NoopCsv, NoopZendureApi, NoopLogger, base_cfg
 from controller_logic import ZendureController
 from state import ControllerState

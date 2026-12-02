@@ -1,0 +1,470 @@
+{
+  "release": "18.2.0",
+  "status": "TECHNICAL_SOURCE_DEPENDENCY_PASS_WITH_FIELD_PENDING",
+  "semantics": "read-only data truth, no causal Care effect claim",
+  "edges": [
+    {
+      "id": "J01",
+      "producer": "ControllerState.snapshot",
+      "consumer": "OperationalEventJournal reserve power",
+      "semantics": "signed W actual, valid+fresh",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "state.py",
+        "operational_events.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_journal_snapshot_contract.py"
+      ]
+    },
+    {
+      "id": "J02",
+      "producer": "ControllerState.snapshot",
+      "consumer": "OperationalEventJournal command effect",
+      "semantics": "command_effect_state_category; readback separate",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "state.py",
+        "operational_events.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_journal_snapshot_contract.py"
+      ]
+    },
+    {
+      "id": "J03",
+      "producer": "Reserve event journal",
+      "consumer": "Status info/warning marker",
+      "semantics": "informative open events must not imply warning",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "operational_events.py",
+        "static/status_v2.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_journal_snapshot_contract.py"
+      ]
+    },
+    {
+      "id": "C01",
+      "producer": "SettingsRegistry effective Care Cap",
+      "consumer": "Graph config timeline store",
+      "semantics": "nullable cap with separate known flag, historic not default",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "settings_registry.py",
+        "graph_config_timeline.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_cap_timeline.py"
+      ]
+    },
+    {
+      "id": "C02",
+      "producer": "Config hash and original parameter snapshot",
+      "consumer": "Graph config timeline backfill",
+      "semantics": "hash provenance, no fallback to current settings",
+      "disposition": "ALREADY_COMPATIBLE",
+      "source_refs": [
+        "csv_logger.py",
+        "graph_config_timeline.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_cap_timeline.py"
+      ]
+    },
+    {
+      "id": "D01",
+      "producer": "Care completed cycle journal",
+      "consumer": "Read-only cross-DB anchor inventory",
+      "semantics": "request stage is not physical effect, stable identity",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "battery_care_stage_events.py",
+        "operational_events.py",
+        "graph_battery_care_crossdb.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_crossdb_block0.py"
+      ]
+    },
+    {
+      "id": "D02",
+      "producer": "Graph V3 LIVE cycles and run ids",
+      "consumer": "Read-only journal cycle correlation",
+      "semantics": "exact cycle + unique OBSERVED LIVE run; no time-only attribution",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_core_v3_live.py",
+        "graph_core_v3.py",
+        "graph_battery_care_crossdb.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_crossdb_block0.py"
+      ]
+    },
+    {
+      "id": "D03",
+      "producer": "Graph command PUBLISHED events",
+      "consumer": "Care query candidate evidence",
+      "semantics": "same cycle publish not a Care-caused effect",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_query_service.py",
+        "graph_battery_care_crossdb.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_crossdb_block0.py"
+      ]
+    },
+    {
+      "id": "D04",
+      "producer": "Graph/journal WAL stores",
+      "consumer": "Bounded read-only inspection",
+      "semantics": "mode ro 48h 500 events max, unknown if missing, no Pi writes",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "operational_events.py",
+        "graph_battery_care_crossdb.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_crossdb_block0.py"
+      ]
+    },
+    {
+      "id": "D05",
+      "producer": "Graph retention/GAP/coverage",
+      "consumer": "Care episode continuity",
+      "semantics": "time-gap and retention not evidence of continuity",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_evidence.py",
+        "graph_battery_care_crossdb.py",
+        "graph_battery_care_episodes.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_episode_assembly.py"
+      ],
+      "reason": "Bounded explicit Graph GAP/retention barriers split stage chains; no temporal stitching or success inference."
+    },
+    {
+      "id": "D06",
+      "producer": "Historical Care Config + Season",
+      "consumer": "Care Inspector",
+      "semantics": "historical nullable Care enabled/season/R/N/E + cap with field-specific provenance, original inspector rows retained",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_config_timeline.py",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_block2_config_command_catalog.py",
+        "tools/v18_2_0_block2_browser_smoke.py"
+      ],
+      "reason": "Block2 CP07 source and browser tests"
+    },
+    {
+      "id": "D07",
+      "producer": "Historical Care Stages",
+      "consumer": "Fifth Battery Care investigation",
+      "semantics": "episode container with subphases and proven outcomes",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "battery_care_stage_events.py",
+        "graph_battery_care_episodes.py",
+        "graph_ui/page.py",
+        "static/graph_v14_1.js",
+        "static/graph_v14_1.css"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_episode_assembly.py",
+        "tools/v18_2_0_block3_care_browser_smoke.py",
+        "docs/releases/v18.2.0/CP11_CARE_INDEPENDENT_POWER_OBSERVATION_20261111.md",
+        "docs/releases/v18.2.0/CP12_CARE_OBSERVATION_VALIDITY_BOUNDARY_20261111.md",
+        "tests/test_v18_2_0_care_pv_hold_retry.py",
+        "tests/test_v18_2_0_care_stage_chain_integrity.py",
+        "tests/test_v18_2_0_real_chartjs_acceptance_gate.py",
+        "docs/releases/v18.2.0/CP18_STAGE_PROVENANCE_CHAIN_GUARD_20261111.md"
+      ],
+      "ledger_id": "ZEC-BL-GRAPH-BATCARE-EPISODES-001",
+      "reason": "CP50: Technischer read-only Graph-/Care-Episodenvertrag (Stage-/Run-/Policy-Eindeutigkeit, PV-HOLD-Retry, Gap/Retention, getrennte five-step Evidence, Fail-Closed-Unknown) durch sourcegebundene Tests und reale CP41-Offlinesicht gestützt. Physische Care-Wirkung und natuerliche Episoden sind NICHT Bestandteil dieses technischen UI-Kanten-PASS, bleiben als getrennte Realfeldbeobachtung unter derselben Ledger-ID offen."
+    },
+    {
+      "id": "D11",
+      "producer": "Graph V3 command_follow persisted publish/readback/effect/censored window",
+      "consumer": "Care Inspector on-demand per-candidate independent command evidence",
+      "semantics": "single bounded user-initiated query; exact event identity, readback and direction before/after, next-publish censor; no Care causal claim",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_query_service.py",
+        "static/graph_v14_1.js",
+        "static/graph_v14_1.css"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_block2_config_command_catalog.py",
+        "tools/v18_2_0_block3_care_browser_smoke.py"
+      ],
+      "reason": "CP10 browser verifies no automatic scan, readback preexistence, source identity, event-staleness and effect bound; end-to-end physical Care outcome remains D07 OPEN_FINDING."
+    },
+    {
+      "id": "D08",
+      "producer": "Core V3 catalog and numeric columns",
+      "consumer": "Freies Lagebild",
+      "semantics": "17 persisted numeric system series+4 entity series; Care/stages/reasons/config categorical, no pseudo metric, 18-series limit",
+      "disposition": "ALREADY_COMPATIBLE",
+      "source_refs": [
+        "graph_core_v3.py",
+        "graph_query_service.py",
+        "graph_workspace.py",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_block2_config_command_catalog.py",
+        "tools/v18_2_0_block2_catalog_audit.py"
+      ],
+      "reason": "Katalog-Audit proves no new legitimate numeric V3 series"
+    },
+    {
+      "id": "U01",
+      "producer": "Graph viewport hover/selection",
+      "consumer": "Four preserved investigation layouts",
+      "semantics": "no hover card while selecting; stable dimensions",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_ui/page.py",
+        "static/graph_v14_1.css",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tools/v18_2_0_block1_graph_browser_smoke.py"
+      ],
+      "ledger_id": "ZEC-BL-GRAPH-SELECTION-OVERLAY-001",
+      "reason": "V18.2.0 Block1: real Chromium DOM/CSS geometry tests; 1,000 hover events, pointercancel/Escape, mobile inline and status minigraph off-plot; chart time scale mocked, physical field QA pending"
+    },
+    {
+      "id": "U02",
+      "producer": "Graph/state hover text",
+      "consumer": "State magnifier fixed geometry",
+      "semantics": "full text accessible, no page jump",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_ui/page.py",
+        "static/graph_v14_1.css",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tools/v18_2_0_block1_graph_browser_smoke.py"
+      ],
+      "ledger_id": "ZEC-BL-GRAPH-TOOLTIP-LAYOUT-001",
+      "reason": "V18.2.0 Block1: real Chromium DOM/CSS geometry tests; 1,000 hover events, pointercancel/Escape, mobile inline and status minigraph off-plot; chart time scale mocked, physical field QA pending"
+    },
+    {
+      "id": "U03",
+      "producer": "Status and Graph cursor charts",
+      "consumer": "Tooltip 28px target gap",
+      "semantics": "no cursor overlap on responsive/mobile",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "static/graph_v14_1.css",
+        "static/graph_v14_1.js",
+        "static/status_v2.css",
+        "static/status_v2.js"
+      ],
+      "test_refs": [
+        "tools/v18_2_0_block1_graph_browser_smoke.py",
+        "tools/v18_2_0_block1_status_browser_smoke.py"
+      ],
+      "ledger_id": "ZEC-BL-GRAPH-TOOLTIP-CURSOR-GAP-001",
+      "reason": "V18.2.0 Block1: real Chromium DOM/CSS geometry tests; 1,000 hover events, pointercancel/Escape, mobile inline and status minigraph off-plot; chart time scale mocked, physical field QA pending"
+    },
+    {
+      "id": "C03",
+      "producer": "Graph Command publishes",
+      "consumer": "Previous/next event navigation",
+      "semantics": "PUBLISHED neighbors ordered (ts_ms,event_id), same run/entity/time-window; no causal evidence; stale HTTP results ignored",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_query_service.py",
+        "web_ui.py",
+        "graph_ui/page.py",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_block2_config_command_catalog.py",
+        "tools/v18_2_0_block2_browser_smoke.py"
+      ]
+    },
+    {
+      "id": "A01",
+      "producer": "Graph/Care query",
+      "consumer": "Graph API / HTTP/auth/cache",
+      "semantics": "bounded API, no GET mutation, no existing contract regression",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "web_ui.py",
+        "graph_battery_care_crossdb.py",
+        "graph_battery_care_episodes.py",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_episode_assembly.py",
+        "tools/v18_2_0_block3_care_browser_smoke.py",
+        "tests/test_v18_2_0_care_real_api_integration.py",
+        "tools/v18_2_0_block3_real_api_browser_smoke.py",
+        "tools/v18_2_0_chart_dependency_offline_browser.py",
+        "tests/test_v18_2_0_chart_dependency.py",
+        "tools/v18_2_0_real_chartjs_browser_acceptance.py",
+        "tests/test_v18_2_0_real_chartjs_acceptance_gate.py",
+        "tests/test_v18_2_0_chartjs_local_vendor.py"
+      ],
+      "ledger_id": "ZEC-BL-GRAPH-BATCARE-EPISODES-001",
+      "reason": "CP50: API/ASGI bounded-48h/read-only and genuine locally bundled Chart.js 4.6.1 offline Chromium 390/1280px (CP41, 23 checks) technically PASS. Reale Pi-3B+-CPU/RAM/I/O-Nutzung ist FELDEVIDENZ nach legitimer Installation und bleibt explizit NOT_EVALUABLE; nicht als jetzt getestete Pi-Runtime ausgeben."
+    },
+    {
+      "id": "P01",
+      "producer": "Feature-data matrix and release process",
+      "consumer": "Release dependency gate",
+      "semantics": "release-bound source/test dispositions and No-Drop",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "tools/verify_feature_data_dependency_gate.py",
+        "docs/releases/v18.2.0/FEATURE_DATA_DEPENDENCY_MATRIX.md"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_feature_dependency_gate.py"
+      ]
+    },
+    {
+      "id": "P02",
+      "producer": "Protected controller/safety/poll/command sources",
+      "consumer": "V18.2.0 read-only development",
+      "semantics": "byte-identical to V18.1.1; no device writes",
+      "disposition": "INTENTIONALLY_UNCHANGED",
+      "source_refs": [
+        "controller_logic.py",
+        "graph_core_v3.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_crossdb_block0.py"
+      ],
+      "reason": "Care Graph analysis and journal display do not modify operational command authority"
+    },
+    {
+      "id": "P03",
+      "producer": "Release documentation + UML",
+      "consumer": "V18.2.0 As-built artifacts",
+      "semantics": "source/release-bound PDF DOCX UML tests",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "docs/INDEX.md",
+        "version.py"
+      ],
+      "test_refs": [
+        "tools/verify_uml_release.py",
+        "tools/validate_release_datasheet.py",
+        "tests/test_v18_2_0_regular_release_contracts.py",
+        "validation/V18_2_0_UML_REVIEW_EVIDENCE.json"
+      ],
+      "ledger_id": "ZEC-BL-PROC-FEATURE-DATA-DEPENDENCY-001",
+      "reason": "CP49 source-/visuelles Review des aktuellen 23-Blatt-UML-Atlas und technisch/visuell geprueftes V18.2.0-DOCX/PDF/As-built. Source- und Build-ID korrekt; finale Installer-, Paket-, Manifest- und Build-QA sind eigenstaendige nachfolgende Freigabegates, NICHT durch P03 closed behauptet. Reale Pi-Feldevidenz getrennt."
+    },
+    {
+      "id": "D09",
+      "producer": "graph_config_timeline historical effective rows",
+      "consumer": "graph_battery_care_context policy-at-instant",
+      "semantics": "unknown != disabled, config source hash, cap separately known",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_config_timeline.py",
+        "graph_battery_care_context.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_context_block0.py"
+      ]
+    },
+    {
+      "id": "D10",
+      "producer": "historical local season MM-DD and timezone",
+      "consumer": "bounded historic policy context segments",
+      "semantics": "local midnight, DST 23/25h days, no fixed UTC offset, no inferred episode",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "battery_care_policy.py",
+        "graph_battery_care_context.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_context_block0.py"
+      ]
+    },
+    {
+      "id": "C04",
+      "producer": "Graph V3 canonical command_follow event/stages/window",
+      "consumer": "Existing Command-Follow detailrenderer via boundary adapter",
+      "semantics": "exact publish identity, stage semantics and censorship mapped without modifying detailrenderer, no causal effect inferred",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "graph_query_service.py",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_real_api_integration.py",
+        "tools/v18_2_0_block3_real_api_browser_smoke.py"
+      ],
+      "reason": "CP13 real API integration exposed legacy UI field names; adapter preserves historical fixture compatibility and rejects wrong command identity."
+    },
+    {
+      "id": "D12",
+      "producer": "Battery Care stage journal mode/cycle + Graph V3 SOC validity/history + historical R",
+      "consumer": "Read-only PV/HOLD/PV episode retry correlator and Care phase renderer",
+      "semantics": "Observed same-run PV->NONE(HOLD)->PV with bounded valid below-R SOC trace; source freshness & Care cause remain NOT_PROVEN",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "operational_events.py",
+        "graph_battery_care_crossdb.py",
+        "graph_battery_care_episodes.py",
+        "graph_battery_care_context.py",
+        "static/graph_v14_1.js"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_pv_hold_retry.py",
+        "tests/test_v18_2_0_care_episode_assembly.py"
+      ],
+      "reason": "CP17: no time-only clustering; unknown freshness, GAP, run/config mismatch all fail closed. Does not close D07."
+    },
+    {
+      "id": "D13",
+      "producer": "Persisted completed-cycle stage_from/stage_to/source and trustworthiness",
+      "consumer": "Read-only Cross-DB Care stage chain and fifth Graph investigation",
+      "semantics": "Only known previous/new stage enums and valid completed-cycle provenance count as proven. Unproven or unsupported intermediate stage is a hard chain-break, not an invisible transition; unrelated journal information events do not split stages. Corrupt JSON types fail closed, no physical effect inferred.",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "operational_events.py",
+        "graph_battery_care_crossdb.py",
+        "graph_battery_care_episodes.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_care_stage_chain_integrity.py",
+        "tests/test_v18_2_0_care_crossdb_block0.py",
+        "tests/test_v18_2_0_care_episode_assembly.py"
+      ],
+      "reason": "CP18: consumer-only integrity hardening; D07 remains OPEN_FINDING for historical source freshness, complete coverage and physical Care causality."
+    },
+    {
+      "id": "A02",
+      "producer": "Read-only Graph V3 / Care journal in two real SQLite databases",
+      "consumer": "FastAPI Care episodes 48-hour bounded HTTP contract and parallel GET inspection",
+      "semantics": "Exact 48h accepted, over-budget/invalid rejected 409, 24 bounded concurrent HTTP reads leave both original DB files byte-identical; no Pi/Chart/render performance claim",
+      "disposition": "ADAPTED",
+      "source_refs": [
+        "web_ui.py",
+        "graph_battery_care_crossdb.py",
+        "graph_battery_care_episodes.py"
+      ],
+      "test_refs": [
+        "tests/test_v18_2_0_a01_api_bounded_real_db.py",
+        "tests/test_v18_2_0_care_real_api_integration.py"
+      ],
+      "reason": "CP19: build-host read-only HTTP budget and concurrency guard; does not close A01 because real Chart.js visual parity, Pi 3B+ CPU/RAM/I/O and authentic resource measurements remain pending."
+    }
+  ]
+}

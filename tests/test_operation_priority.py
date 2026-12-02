@@ -1,26 +1,12 @@
 import sys
+import tempfile
+import weakref
+from pathlib import Path
 import time
 import types
 import unittest
 
-# Unit tests use a RecordingMqtt fake. controller_logic imports mqtt_bridge for
-# type hints, and mqtt_bridge imports paho-mqtt, which is not required here.
-if "paho" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    paho_client.Client = lambda *args, **kwargs: types.SimpleNamespace(
-        on_message=None, on_connect=None, on_disconnect=None,
-        username_pw_set=lambda *a, **k: None,
-        connect=lambda *a, **k: None,
-        loop_start=lambda *a, **k: None,
-        subscribe=lambda *a, **k: None,
-        publish=lambda *a, **k: types.SimpleNamespace(rc=0),
-    )
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from config_manager import DEFAULT_CONFIG
 from controller_logic import ZendureController
@@ -31,8 +17,18 @@ class DummyConfigManager:
     def __init__(self, cfg):
         self.cfg = dict(cfg)
         self.saved = []
+        self._event_path = None
 
     def get(self):
+        # Each synthetic controller gets its own real SQLite journal, unless
+        # the caller explicitly supplies a DB for restart/retention testing.
+        # Keep the fallback stable across saves; never write into the source tree.
+        if not str(self.cfg.get("OPERATIONAL_EVENTS_DB_PATH") or "").strip():
+            if self._event_path is None:
+                temporary = tempfile.TemporaryDirectory(prefix="zec-test-events-")
+                self._event_path = str(Path(temporary.name) / "events.sqlite3")
+                weakref.finalize(self, temporary.cleanup)
+            self.cfg["OPERATIONAL_EVENTS_DB_PATH"] = self._event_path
         return self.cfg
 
     def save(self, cfg):
@@ -140,6 +136,27 @@ def make_controller(cfg, state=None, shelly=None, mqtt=None):
 
 
 class OperationPriorityTests(unittest.TestCase):
+    def test_test_controller_journal_isolation_preserves_real_persistence(self):
+        from battery_care_episode_store import CareEpisodeStore
+        from battery_care_policy import CareEpisode
+        a = DummyConfigManager(base_cfg())
+        b = DummyConfigManager(base_cfg())
+        path_a = a.get()["OPERATIONAL_EVENTS_DB_PATH"]
+        path_b = b.get()["OPERATIONAL_EVENTS_DB_PATH"]
+        self.assertNotEqual(path_a, path_b)
+        self.assertFalse(Path(path_a).exists())
+        self.assertFalse(Path(path_b).exists())
+        store = CareEpisodeStore(a.get)
+        store.save(CareEpisode(active_level=3, target_reserve_soc=40))
+        a.save(base_cfg())
+        self.assertEqual(path_a, a.get()["OPERATIONAL_EVENTS_DB_PATH"])
+        self.assertEqual((3, 40), store.signature(store.load()))
+        self.assertFalse(Path(path_b).exists())
+        # An explicitly shared fixture still supports genuine restart testing.
+        restarted = DummyConfigManager(base_cfg(OPERATIONAL_EVENTS_DB_PATH=path_a))
+        self.assertEqual(path_a, restarted.get()["OPERATIONAL_EVENTS_DB_PATH"])
+        self.assertEqual((3, 40), store.signature(CareEpisodeStore(restarted.get).load()))
+
     def test_night_discharge_refreshes_grid_for_display_but_does_not_depend_on_it(self):
         cfg = base_cfg(NIGHT_DISCHARGE_ENABLED=True)
         controller, state, mqtt, shelly = make_controller(cfg)

@@ -410,8 +410,8 @@ SHORT_HELP = {
     'ZENDURE_POWER_STALE_TIMEOUT_SECONDS': 'Alter der Zendure-Istleistungswerte, ab dem eine Warnung gesetzt wird.',
     'HEADLESS_MODE': 'Schaltet die Weboberflächen ab. Beim Aufruf der Web-URLs wird nur noch eine Hinweisseite angezeigt. Die Regelung läuft weiter; Änderungen sind dann ausschließlich über die config.json und den regulären Config-Reload möglich. Ein Neustart ist zum Beenden des Headless Mode nicht erforderlich, wenn die config.json während des laufenden Programms angepasst wird.',
     'WEB_PORT': 'HTTP-Port des Webinterfaces. Änderung erfordert Neustart.',
-    'ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS': 'Wartezeit nach MQTT-Reconnect/Broker-Neustart, bevor fehlende nicht-retained Live-Werte als Neustart-/App-Neuspeicherproblem gemeldet werden.',
-    'ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS': 'Maximales Alter kritischer Zendure-MQTT-Gruppen für die Live-/Partial-Stale-Diagnose. Warnungen verschwinden automatisch, sobald wieder frische nicht-retained Live-Werte eintreffen.',
+    'ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS': 'Wartezeit nach MQTT-Reconnect/Broker-Neustart, bevor fehlende nicht-retained Live-Werte entsprechend gemeldet werden; keine Ursachenfeststellung.',
+    'ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS': 'Maximales Alter kritischer Zendure-MQTT-Gruppen für die Live-/Partial-Stale-Diagnose und Dauer des separaten stabilen Recovery-Nachweises.',
 }
 
 
@@ -1043,7 +1043,7 @@ SYSTEM_PURPOSE_VNEXT: Mapping[str, str] = MappingProxyType({
     "WEB_HOST": "Diese Bind-Adresse legt fest, auf welchen Netzwerkadressen ZEC seinen HTTP-Server anbietet. In Verbindung mit dem Webport entscheidet sie, ob die Oberfläche nur lokal oder auch im Heimnetz erreichbar ist. Eine falsche Wahl kann den Zugriff blockieren; sie verändert weder MQTT-Verbindung noch die Batterie-Regelstrategie.",
     "WEB_PORT": "Dieser Port bildet zusammen mit der Webhost-Bindung die Adresse der ZEC-Oberfläche. Eine Änderung braucht den vorgesehenen Neustart beziehungsweise die abgesicherte Deployment-Konfiguration und kann den gespeicherten Browserlink ungültig machen. Der Port ist kein MQTT-Brokerport und ändert nicht den Controllerzyklus.",
     "ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS": "Direkt nach Broker-/Controller-Wiederanlauf können einige nicht dauerhaft gespeicherte Zendure-Sensortopics vorübergehend fehlen. Dieses Zeitfenster verhindert vorschnelle Diagnosen eines permanenten Fehlers. Es macht fehlende Livewerte aber nicht zu frischen Messdaten und hebt keine SOC-/Command-Sicherheitsgrenzen auf.",
-    "ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS": "Wenn wesentliche Zendure-MQTT-Datengruppen länger nicht aktualisiert wurden, soll ZEC dies klar als Teil- oder Vollstaleness anzeigen. Zusammen mit der Restart-Gnadenzeit trennt der Wert normale Wiederverbindung von anhaltendem Quellproblem. Eine Warnung allein beweist keine neue Istleistung und darf nicht als Erlaubnis für riskante Befehle gelten.",
+    "ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS": "Fehlende aktuelle kritische MQTT-Gruppen führen zu Teil- oder Vollstaleness. Wiederempfang, Incident-Auflösung und stabile Recovery sind getrennt. Stabile Recovery erfordert mindestens eine effektive Stale-Zeit lückenlos aktuelle gerätegebundene Gruppen und mindestens zwei verschiedene Live-Beobachtungen je erforderlicher Gruppe. Das ist keine bestätigte Kommandowirkung und keine neue Command-Freigabe.",
 })
 
 
@@ -1205,6 +1205,7 @@ def build_category_specs() -> Mapping[str, CategorySpec]:
 # Purpose text is always visible beneath section headings, not hidden inside
 # an info icon. Each entry describes the impact and the neighboring control.
 SECTION_PURPOSE_VNEXT: Mapping[Tuple[str, str], str] = MappingProxyType({
+    ("Leistungsgrenzen & SOC-Schutz", "Battery Care – saisonaler Batterieschutz"): "Battery Care begrenzt die normale Entladung im gewählten Jahresfenster auf eine geschützte Reserve und gibt vorhandener Solarenergie bis zum Nachladeziel Vorrang. Erst bei sehr niedrigem SOC darf eine begrenzte Netzpflege beginnen; bei noch niedrigerem SOC wird eine Notladung angefordert, auch wenn dabei Energie aus einem anderen Speicher stammen kann. Aus bedeutet: keine dieser zusätzlichen Lade- oder Entladeentscheidungen. Ein manueller Stop bleibt absolut; BMS-/Zendure-App-Grenzen und die Gerätesicherheit werden nicht übersteuert.",
     ("Betriebsart & manuelle Steuerung", "Betriebsart"): "Hier wählst du, wer über das Laden und Entladen von Zendure entscheidet: die automatische Netzregelung, eine feste Vorgabe oder ein aktiver Halt. Manuelle Vorgaben haben Vorrang vor AUTO; Lade-/SOC-Grenzen und Sicherheitsabschaltungen gelten trotzdem.",
     ("Betriebsart & manuelle Steuerung", "Profil Feste Entladung"): "Nur im Modus „Feste Entladung“: Leistung und Ziel-Ladezustand bestimmen, wie stark und bis wohin Zendure entlädt. Eine separate Folgeoption legt fest, ob ZEC danach in AUTO zurückkehrt oder bei 0 W hält. Der globale Mindest-SOC bleibt verbindlich.",
     ("Betriebsart & manuelle Steuerung", "Profil Feste Ladung"): "Nur im Modus „Feste Ladung“: Ladeleistung und Ziel-Ladezustand bestimmen den festen Ladewunsch. Die Folgeoption legt den anschließenden Betriebsmodus fest; maximale Ladeleistung und oberer SOC-Schutz bleiben übergeordnet.",
@@ -1282,6 +1283,11 @@ SECTION_PURPOSE_VNEXT: Mapping[Tuple[str, str], str] = MappingProxyType({
 })
 
 PRIMARY_HELP_VNEXT: Mapping[str, Mapping[str, str]] = MappingProxyType({
+    "SECOND_BATTERY_DISPLAY_MAX_SOC_PERCENT": {
+        "short": GENERAL_SHORT_HELP_VNEXT["SECOND_BATTERY_DISPLAY_MAX_SOC_PERCENT"],
+        "purpose": "Diese frei wählbare Anzeigegrenze von 0 bis 100 % bestimmt die obere Grenze für die Statusanzeige und die theoretisch noch aufnehmbare Energie des Primärspeichers. Meldet das Gerät eine niedrigere, gültige und aktuelle Ladegrenze, hat diese in der Live-Anzeige Vorrang. Für historische Messpunkte wird der damals gültige Anzeigegrenzwert mit seiner Herkunft festgehalten; spätere Änderungen schreiben die Vergangenheit nicht um. Die untere Entladegrenze stammt aus einer getrennten Gerätebeobachtung und wird nicht aus diesem Wert abgeleitet. Das Feld verändert weder die tatsächliche Ladegrenze des Geräts noch Schutzschwellen, Ladeverteilung oder Lade- und Entladebefehle.",
+        "when": "Nur bei aktivierter Primärspeicher-Integration für die Darstellung und Restenergie-Schätzung sowie die qualifizierte historische Anzeigegrenze relevant. Die tatsächliche Geräte- und Reglersicherheit bleibt unabhängig davon.",
+    },
     "SECOND_BATTERY_INTEGRATION_ENABLED": {
         "short":"Erlaubt ZEC, einen zusätzlichen Primärspeicher bei der Ladeverteilung und beim Schutz vor gegenseitigem Laden zu berücksichtigen. Aus: ZEC arbeitet ohne diese Speicherintegration; andere Quellenwerte dürfen nicht einfach als aktueller Primärspeicher gelten.",
         "purpose":"Dieser Schalter schaltet die ZEC-Integration des Primärspeichers ein, nicht dessen physische Stromversorgung. Erst mit aktivierter Integration und einer gültigen, frischen Datenquelle können entsprechende Harvest- und Cross-Charge-Entscheidungen auf diesen Speicher Bezug nehmen. Die Anbindungsart (EVCC/MQTT/Modbus) und die Leistungsdaten werden separat festgelegt; die Anbindung ist nicht automatisch ein schreibender Primärspeicher-Regler.",
@@ -1302,7 +1308,6 @@ PRIMARY_HELP_VNEXT: Mapping[str, Mapping[str, str]] = MappingProxyType({
 def build_section_specs(category_sections: Sequence[Tuple[str, str]]) -> Mapping[Tuple[str, str], SectionSpec]:
     out: Dict[Tuple[str, str], SectionSpec] = {}
     overrides = {
-        ("Leistungsgrenzen & SOC-Schutz", "Battery Care – saisonaler Batterieschutz"): "Battery Care begrenzt die normale Entladung im gewählten Jahresfenster auf eine geschützte Reserve und gibt vorhandener Solarenergie bis zum Nachladeziel Vorrang. Erst bei sehr niedrigem SOC darf eine begrenzte Netzpflege beginnen; bei noch niedrigerem SOC wird eine Notladung angefordert, auch wenn dabei Energie aus einem anderen Speicher stammen kann. Aus bedeutet: keine dieser zusätzlichen Lade- oder Entladeentscheidungen. Ein manueller Stop bleibt absolut; BMS-/Zendure-App-Grenzen und die Gerätesicherheit werden nicht übersteuert.",
         ("Betriebsart & manuelle Steuerung", "Betriebsart"): "Wählt die aktive Steuerungspriorität. Schutzbedingungen bleiben über jedem manuellen oder automatischen Modus.",
         ("Nachtbetrieb", "Zeitfenster"): "Start und Ende bilden ein logisches HH:MM-Zeitfenster; ein Verlauf über Mitternacht ist zulässig.",
         ("Harvest / Restüberschuss", "Fast Capture"): "Dieser Bereich beschreibt eine Ergänzung der normalen Ladeautomatik zur schnelleren Nutzung eines bereits gemessenen Solarüberschusses. ZEC prüft dafür den Ladezustand und die aktuelle Ladeleistung des Primärspeichers sowie die verfügbare Zendure-Ladeleistung. Ohne geeignete Bedingungen bleibt die normale Ladeautomatik allein zuständig. Die Betriebsart der Zusatzfunktion wird in der darunterstehenden Einstellung ausgewählt.",

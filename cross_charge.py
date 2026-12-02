@@ -12,6 +12,7 @@ turns a user configuration into explicit MQTT topics and normalizes payloads.
 """
 
 import json
+import math
 from typing import Any, Dict, Optional, Set
 
 
@@ -76,6 +77,21 @@ def second_battery_subscription_topics(cfg: Dict[str, Any]) -> Set[str]:
     return {topic for topic in second_battery_topics(cfg).values() if topic}
 
 
+def primary_mqtt_context(cfg: Dict[str, Any]) -> Optional[tuple]:
+    """Bounded identity of the configured MQTT observation mapping (no secrets)."""
+    if not second_battery_mqtt_source_enabled(cfg):
+        return None
+    profile = str(cfg.get("SECOND_BATTERY_SOURCE_PROFILE") or PROFILE_EVCC_STANDARD)
+    topics = second_battery_topics(cfg)
+    return (profile, str(cfg.get("MQTT_BROKER", "")), str(cfg.get("MQTT_PORT", "")),
+            tuple(topics.items()), tuple(str(cfg.get(key, "")) for key in (
+                "SECOND_BATTERY_POWER_PAYLOAD_TYPE", "SECOND_BATTERY_POWER_JSON_PATH",
+                "SECOND_BATTERY_SOC_PAYLOAD_TYPE", "SECOND_BATTERY_SOC_JSON_PATH",
+                "SECOND_BATTERY_CAPACITY_PAYLOAD_TYPE", "SECOND_BATTERY_CAPACITY_JSON_PATH",
+                "SECOND_BATTERY_POWER_UNIT", "SECOND_BATTERY_CAPACITY_UNIT",
+                "SECOND_BATTERY_DISCHARGE_SIGN", "EVCC_SMA_DISCHARGE_SIGN")))
+
+
 def _get_json_path(data: Any, path: str) -> Any:
     if path is None or str(path).strip() == "":
         return data
@@ -101,9 +117,10 @@ def extract_numeric(payload: str, payload_type: str = PAYLOAD_NUMBER, json_path:
             value = _get_json_path(data, json_path)
         else:
             value = payload
-        if value is None or value == "":
+        if value is None or isinstance(value, bool) or value == "":
             return None
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except Exception:
         return None
 
@@ -135,9 +152,15 @@ def parse_second_battery_value(kind: str, payload: str, cfg: Dict[str, Any]) -> 
 
     value = extract_numeric(payload, payload_type, json_path)
     if kind == "power":
-        return normalize_power_w(value, str(cfg.get("SECOND_BATTERY_POWER_UNIT", UNIT_W) or UNIT_W))
-    if kind == "capacity":
-        return normalize_capacity_kwh(value, str(cfg.get("SECOND_BATTERY_CAPACITY_UNIT", UNIT_KWH) or UNIT_KWH))
+        value = normalize_power_w(value, str(cfg.get("SECOND_BATTERY_POWER_UNIT", UNIT_W) or UNIT_W))
+    elif kind == "capacity":
+        value = normalize_capacity_kwh(value, str(cfg.get("SECOND_BATTERY_CAPACITY_UNIT", UNIT_KWH) or UNIT_KWH))
+    if value is None or not math.isfinite(value):
+        return None
+    if kind == "soc" and not 0 <= value <= 100:
+        return None
+    if kind == "capacity" and value < 0:
+        return None
     return value
 
 

@@ -8,6 +8,7 @@ import csv
 from collections import deque
 import hashlib
 import json
+import math
 import os
 import uuid
 from datetime import datetime, timezone
@@ -38,6 +39,7 @@ from measurement_v4_contract import (
     rc11_header_for_profile,
 )
 from version import APP_VERSION
+from freshness import mqtt_current_diagnostic_evidence
 
 CONTROL_SNAPSHOT_KEYS = [
     "MAX_CHARGE_POWER_W", "MAX_DISCHARGE_POWER_W", "MIN_SOC_PERCENT", "MAX_SOC_PERCENT",
@@ -193,6 +195,12 @@ def _canonical_source(value: Any, *, second_battery: bool = False) -> str:
     return "UNKNOWN"
 
 
+def _selected_zendure_source(value: Any) -> str:
+    # New live producer contract: never infer source from transport or a shared label.
+    return {"MQTT": "ZENDURE_MQTT", "Lokale API": "ZENDURE_HTTP",
+            "MQTT + Lokale API": "ZENDURE_MIXED"}.get(str(value or ""), "UNKNOWN")
+
+
 def _csv_list(value: Any) -> List[str]:
     if value in (None, ""):
         return []
@@ -275,9 +283,8 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
     missing_names = _filter_missing_required_sources(_csv_list(row.get("control_missing_required_sources")), config, row)
     missing_mask, missing_count = _mask_from_names(missing_names, MISSING_SOURCE_ALIASES, MISSING_REQUIRED_SOURCE_BITS)
 
-    mqtt_status = _map_mqtt_status(row.get("zendure_mqtt_overall_status"), row)
-    missing_mqtt = _csv_list(row.get("zendure_mqtt_missing_critical_groups"))
-    stale_mqtt = _csv_list(row.get("zendure_mqtt_stale_critical_groups"))
+    controller_mqtt_status = _map_mqtt_status(row.get("zendure_mqtt_overall_status"), row)
+    mqtt_status, mqtt_live, mqtt_age, missing_mqtt, stale_mqtt = _mqtt_measurement_observation(row, controller_mqtt_status)
     missing_mqtt_mask, missing_mqtt_count = _mask_from_names(missing_mqtt, MQTT_GROUP_ALIASES, ZENDURE_MQTT_GROUP_BITS)
     stale_mqtt_mask, stale_mqtt_count = _mask_from_names(stale_mqtt, MQTT_GROUP_ALIASES, ZENDURE_MQTT_GROUP_BITS)
 
@@ -354,7 +361,7 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
         "control_missing_required_source_mask": missing_mask,
         "control_missing_required_source_count": missing_count,
         "safe_state_active": "1" if operating_mode == "SAFE_STATE" else "0",
-        "safe_state_reason": _safe_state_reason(row, mqtt_status, missing_names, operating_mode),
+        "safe_state_reason": _safe_state_reason(row, controller_mqtt_status, missing_names, operating_mode),
         "night_window_active": _bool01(row.get("night_discharge_window_active")),
         "control_night_reserve_active": _bool01(row.get("night_discharge_reserve_active")),
         "control_night_exit_neutralized": "1" if target_reason in {"NIGHT_RESERVE_STOP", "NIGHT_WINDOW_ENDED_NEUTRALIZED"} else "0",
@@ -382,7 +389,8 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
         "zendure_actual_power_valid": _bool01(row.get("actual_zendure_power_valid")),
         "zendure_actual_power_fresh": _bool01(row.get("actual_zendure_power_valid")),
         "zendure_actual_power_age_s": _round1(row.get("actual_zendure_power_age_s")),
-        "zendure_actual_power_source": _canonical_source(row.get("zendure_telemetry_source")),
+        "zendure_actual_power_source": (_selected_zendure_source(row.get("raw_zendure_ac_source"))
+            if "raw_zendure_ac_source" in row else _canonical_source(row.get("zendure_telemetry_source"))),
         "zendure_raw_pack_input_w": _round1(row.get("zendure_raw_pack_input_power_w", row.get("actual_zendure_charge_power"))),
         "zendure_raw_grid_input_w": _round1(row.get("zendure_raw_grid_input_power_w", row.get("actual_zendure_grid_input_power"))),
         "zendure_raw_output_home_w": _round1(row.get("zendure_raw_output_home_power_w", row.get("actual_zendure_discharge_power"))),
@@ -402,21 +410,22 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
         "zendure_soc_valid": _bool01(row.get("soc_valid")),
         "zendure_soc_fresh": _bool01(row.get("soc_fresh")),
         "zendure_soc_age_s": _round1(row.get("soc_age_s", row.get("raw_zendure_soc_age_s"))),
-        "zendure_soc_source": _canonical_source(row.get("raw_zendure_soc_source", row.get("zendure_telemetry_source"))),
+        "zendure_soc_source": (_selected_zendure_source(row.get("raw_zendure_soc_source"))
+            if "raw_zendure_ac_source" in row else _canonical_source(row.get("raw_zendure_soc_source", row.get("zendure_telemetry_source")))),
         "zendure_headunit_temp_c": pack_info.get("headunit_temp_c", ""),
         "zendure_headunit_temp_valid": pack_info.get("headunit_valid", ""),
         "zendure_headunit_temp_age_s": pack_info.get("headunit_age_s", ""),
-        "zendure_headunit_temp_source": pack_info.get("headunit_source", "ZENDURE_MQTT"),
+        "zendure_headunit_temp_source": pack_info.get("headunit_source", "UNKNOWN"),
         "zendure_battery_temp_max_c": pack_info.get("pack_max_temp_c", ""),
         "zendure_battery_temp_min_c": pack_info.get("pack_min_temp_c", ""),
         "zendure_battery_temp_pack_count": pack_info.get("pack_count", ""),
         "zendure_battery_temp_max_pack_id": pack_info.get("max_pack_id", ""),
         "zendure_battery_temp_valid": pack_info.get("pack_valid", ""),
         "zendure_battery_temp_age_s": pack_info.get("pack_age_s", ""),
-        "zendure_battery_temp_source": pack_info.get("pack_source", "ZENDURE_MQTT"),
+        "zendure_battery_temp_source": pack_info.get("pack_source", "UNKNOWN"),
         "zendure_mqtt_status": mqtt_status,
-        "zendure_mqtt_live_confirmed": _bool01(row.get("zendure_mqtt_live_confirmed")),
-        "zendure_mqtt_critical_data_age_s": _round1(row.get("zendure_mqtt_critical_data_age_s")),
+        "zendure_mqtt_live_confirmed": _bool01(mqtt_live),
+        "zendure_mqtt_critical_data_age_s": _round1(mqtt_age),
         "zendure_mqtt_missing_group_mask": missing_mqtt_mask,
         "zendure_mqtt_missing_group_count": missing_mqtt_count,
         "zendure_mqtt_stale_group_mask": stale_mqtt_mask,
@@ -747,119 +756,164 @@ def _is_headunit_id(pack_id: str) -> bool:
     return raw == "headunit" or raw.startswith("hec")
 
 
-def _temperature_aggregates(row: Dict[str, Any]) -> Dict[str, Any]:
+def _temperature_entries(row: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Use selected-property evidence, not the AC clock or transport label."""
+    headunit, packs = [], []
     details = _parse_pack_details(row)
-    now_age = _round1(row.get("actual_zendure_power_age_s", 0))
-    headunit = []
-    packs = []
     for item in details:
+        if not isinstance(item, dict):
+            continue
         pack_id = str(item.get("pack_sn") or item.get("pack_id") or item.get("sn") or "")
         temp = _safe_float(item.get("temperature_c"))
-        if temp is None:
+        if temp is None or not math.isfinite(temp):
             continue
-        if _is_headunit_id(pack_id):
-            headunit.append((pack_id or "headunit_main", round(temp, 1), item))
-        else:
-            packs.append((pack_id or f"pack_{len(packs)+1}", round(temp, 1), item))
-    if not details and _safe_float(row.get("raw_zendure_battery_temperature_c")) is not None:
-        # Legacy V3 only had one aggregate temperature. Treat it as headunit-like
-        # and do not invent per-pack details.
-        headunit.append(("headunit_main", round(float(row.get("raw_zendure_battery_temperature_c")), 1), {}))
-    result: Dict[str, Any] = {
-        "headunit_source": "ZENDURE_MQTT",
-        "pack_source": "ZENDURE_MQTT",
-    }
+        head = (item.get("pack_membership") == "HEADUNIT" if "pack_membership" in item
+                else _is_headunit_id(pack_id))
+        age = _safe_float(item.get("temperature_age_s"))
+        age = round(age, 1) if age is not None and math.isfinite(age) and age >= 0 else None
+        source = _selected_zendure_source(item.get("temperature_source"))
+        valid = item.get("temperature_valid")
+        if not isinstance(valid, bool):
+            valid = None
+        if valid is True and (age is None or source == "UNKNOWN"):
+            valid = None
+        entry = {"sensor_id" if head else "pack_id": pack_id or ("headunit_main" if head else f"pack_{len(packs)+1}"),
+                 "label": "Headunit main" if head else pack_id,
+                 "temp_c": round(temp, 1), "valid": valid, "age_s": age, "source": source}
+        if "pack_membership" in item:
+            entry["pack_membership"] = item["pack_membership"]
+        (headunit if head else packs).append(entry)
+    if not details:
+        temp = _safe_float(row.get("raw_zendure_battery_temperature_c"))
+        if temp is not None and math.isfinite(temp):
+            headunit.append({"sensor_id": "headunit_main", "label": "Headunit main", "temp_c": round(temp, 1),
+                             "valid": None, "age_s": None, "source": "UNKNOWN"})
+    return headunit, packs
+
+
+def _temperature_summary(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not entries:
+        return {"valid": "0", "source": "UNKNOWN", "age_s": None}
+    sources = {e["source"] for e in entries}
+    source = (next(iter(sources)) if len(sources) == 1 else
+              "ZENDURE_MIXED" if sources <= {"ZENDURE_HTTP", "ZENDURE_MQTT"} else "UNKNOWN")
+    valid = "0" if any(e["valid"] is False for e in entries) else "1" if all(e["valid"] is True for e in entries) else ""
+    age = max(e["age_s"] for e in entries) if all(e["age_s"] is not None for e in entries) else None
+    return {"valid": valid, "source": source, "age_s": age}
+
+
+def _temperature_aggregates(row: Dict[str, Any]) -> Dict[str, Any]:
+    headunit, packs = _temperature_entries(row)
+    result = {f"{prefix}_{key}": value for prefix, entries in (("headunit", headunit), ("pack", packs))
+              for key, value in _temperature_summary(entries).items()}
     if headunit:
-        max_head = max(headunit, key=lambda x: x[1])
-        result.update({"headunit_temp_c": max_head[1], "headunit_valid": "1", "headunit_age_s": now_age, "headunit_source": "ZENDURE_MQTT"})
-    else:
-        result.update({"headunit_valid": "0", "headunit_source": "ZENDURE_MQTT"})
+        result["headunit_temp_c"] = max(e["temp_c"] for e in headunit)
+    result["pack_count"] = len(packs)
     if packs:
-        max_pack = max(packs, key=lambda x: x[1])
-        min_pack = min(packs, key=lambda x: x[1])
-        result.update({
-            "pack_max_temp_c": max_pack[1],
-            "pack_min_temp_c": min_pack[1],
-            "pack_count": len(packs),
-            "max_pack_id": max_pack[0],
-            "pack_valid": "1",
-            "pack_age_s": now_age,
-            "pack_source": "ZENDURE_MQTT",
-        })
-    else:
-        result.update({"pack_count": 0, "pack_valid": "0", "pack_source": "ZENDURE_MQTT"})
+        maximum = max(packs, key=lambda e: e["temp_c"])
+        result.update(pack_max_temp_c=maximum["temp_c"], pack_min_temp_c=min(e["temp_c"] for e in packs),
+                      max_pack_id=maximum["pack_id"])
     return result
 
 
 def _temperature_jsons(row: Dict[str, Any], v4: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    details = _parse_pack_details(row)
-    packs = []
-    sensors = []
-    for item in details:
-        pack_id = str(item.get("pack_sn") or item.get("pack_id") or item.get("sn") or "")
-        temp = _safe_float(item.get("temperature_c"))
-        if temp is None:
-            continue
-        entry = {
-            "sensor_id" if _is_headunit_id(pack_id) else "pack_id": pack_id or ("headunit_main" if _is_headunit_id(pack_id) else f"pack_{len(packs)+1}"),
-            "label": "Headunit main" if _is_headunit_id(pack_id) else pack_id,
-            "temp_c": round(temp, 1),
-            "valid": True,
-            "age_s": _safe_float(v4.get("zendure_headunit_temp_age_s" if _is_headunit_id(pack_id) else "zendure_battery_temp_age_s")),
-        }
-        if _is_headunit_id(pack_id):
-            sensors.append(entry)
-        else:
-            packs.append(entry)
-    pack_json = None
-    if packs:
-        pack_json = {
-            "source": "ZENDURE_MQTT",
-            "age_s": _safe_float(v4.get("zendure_battery_temp_age_s")),
-            "valid": True,
-            "pack_count": len(packs),
-            "max_temp_c": _safe_float(v4.get("zendure_battery_temp_max_c")),
-            "min_temp_c": _safe_float(v4.get("zendure_battery_temp_min_c")),
-            "max_pack_id": v4.get("zendure_battery_temp_max_pack_id"),
-            "packs": packs,
-        }
-    headunit_json = None
-    if sensors:
-        headunit_json = {
-            "source": "ZENDURE_MQTT",
-            "age_s": _safe_float(v4.get("zendure_headunit_temp_age_s")),
-            "valid": True,
-            "max_temp_c": _safe_float(v4.get("zendure_headunit_temp_c")),
-            "max_sensor_id": max(sensors, key=lambda x: x.get("temp_c") or -999).get("sensor_id"),
-            "sensors": sensors,
-        }
+    sensors, packs = _temperature_entries(row)
+    def summary(entries):
+        info = _temperature_summary(entries)
+        info["valid"] = {"0": False, "1": True}.get(info["valid"])
+        return info
+    pack_json = dict(summary(packs), pack_count=len(packs),
+        max_temp_c=_safe_float(v4.get("zendure_battery_temp_max_c")),
+        min_temp_c=_safe_float(v4.get("zendure_battery_temp_min_c")),
+        max_pack_id=v4.get("zendure_battery_temp_max_pack_id"), packs=packs) if packs else None
+    headunit_json = dict(summary(sensors), max_temp_c=_safe_float(v4.get("zendure_headunit_temp_c")),
+        max_sensor_id=max(sensors, key=lambda e: e["temp_c"])["sensor_id"], sensors=sensors) if sensors else None
     return pack_json, headunit_json
+
+
+def _observed_mqtt_groups(row):
+    raw = row.get("zendure_mqtt_topic_groups_json")
+    try:
+        decoded = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(decoded, dict):
+            return {MQTT_GROUP_ALIASES.get(k, k): v for k, v in decoded.items() if isinstance(v, dict)}
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def _mqtt_measurement_observation(row, controller_status):
+    """Qualify new producer rows at capture, never reinterpret old V4 input.
+
+    Keep the cycle's status separately for historical control reason. The
+    diagnostic record must not retain a positive classification after expiry.
+    """
+    missing = _csv_list(row.get("zendure_mqtt_missing_critical_groups"))
+    stale = _csv_list(row.get("zendure_mqtt_stale_critical_groups"))
+    live = row.get("zendure_mqtt_live_confirmed")
+    age = row.get("zendure_mqtt_critical_data_age_s")
+    if "zendure_mqtt_recovery" not in row:
+        return controller_status, live, age, missing, stale
+    raw = row.get("zendure_mqtt_recovery")
+    age = raw.get("critical_age_s") if isinstance(raw, dict) else None
+    if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
+        age = None
+    observed = _observed_mqtt_groups(row)
+    critical = ("ZENDURE_SOC", "ZENDURE_HEADUNIT_POWER")
+    current_groups = set()
+    if observed is not None:
+        missing = [g for g in critical if g not in observed]
+        stale = [g for g in critical if g in observed and observed[g].get("required_fresh") is False]
+        current_groups = {g for g in critical if observed.get(g, {}).get("required_fresh") is True}
+    current = mqtt_current_diagnostic_evidence(dict(row, mqtt_connected=row.get("zendure_mqtt_connected")))
+    if controller_status == "ZENDURE_MQTT_OK":
+        if current is False or stale or missing:
+            controller_status = "ZENDURE_MQTT_PARTIAL_STALE" if current_groups and len(current_groups) < 2 else "ZENDURE_MQTT_STALE"
+            live = False
+        elif current is not True or len(current_groups) != 2:
+            controller_status, live = "ZENDURE_MQTT_UNKNOWN", None
+        else:
+            live = True
+    return controller_status, live, age, missing, stale
 
 
 def _mqtt_group_status_json(row: Dict[str, Any], v4: Dict[str, Any]) -> Dict[str, Any]:
     missing = set(_mask_names_from_mask(_safe_int(v4.get("zendure_mqtt_missing_group_mask")) or 0, ZENDURE_MQTT_GROUP_BITS))
     stale = set(_mask_names_from_mask(_safe_int(v4.get("zendure_mqtt_stale_group_mask")) or 0, ZENDURE_MQTT_GROUP_BITS))
+    observed = _observed_mqtt_groups(row) or {}
     groups = []
-    for group_id in ZENDURE_MQTT_GROUP_BITS.keys():
-        status = "OK"
-        if group_id in missing:
+    for group_id in ZENDURE_MQTT_GROUP_BITS:
+        info = observed.get(group_id, {})
+        critical = group_id in {"ZENDURE_SOC", "ZENDURE_HEADUNIT_POWER"}
+        qualified = critical and isinstance(info.get("required_fresh"), bool)
+        retained = info.get("retained_only") if isinstance(info.get("retained_only"), bool) else None
+        live = info.get("live_confirmed") if qualified else None
+        fresh = info.get("required_fresh") if qualified else None
+        # Optional group counts are delivery diagnostics, not property validity.
+        status = "UNKNOWN"
+        if fresh is True:
+            status = "OK"
+        elif retained is True:
+            status = "RETAINED_ONLY"
+        elif group_id in missing:
             status = "MISSING"
-        elif group_id in stale:
+        elif group_id in stale or qualified:
             status = "STALE"
+        valid = fresh if qualified else False if status == "MISSING" else None
         groups.append({
-            "group_id": group_id,
-            "status": status,
-            "age_s": None,
-            "fresh": status == "OK",
-            "valid": status != "MISSING",
-            "missing": group_id in missing,
-            "stale": group_id in stale,
-            "retained": False,
-            "live_confirmed": _bool01(v4.get("zendure_mqtt_live_confirmed")) == "1",
+            "group_id": group_id, "status": status, "age_s": _safe_float(info.get("age_s")),
+            "fresh": fresh if qualified else False if status in {"MISSING", "STALE", "RETAINED_ONLY"} else None,
+            "valid": valid, "missing": group_id in missing, "stale": group_id in stale,
+            "retained": retained, "live_confirmed": live,
+            **{k: info[k] for k in ("topic_count", "fresh_topic_count", "required_topic_count",
+                "required_received_count", "required_live_received_count", "required_fresh_count") if k in info},
         })
     return {
         "overall_status": v4.get("zendure_mqtt_status"),
-        "live_confirmed": _bool01(v4.get("zendure_mqtt_live_confirmed")) == "1",
+        "live_confirmed": ({"1": True, "0": False}.get(_bool01(v4.get("zendure_mqtt_live_confirmed")))
+                           if "zendure_mqtt_recovery" in row else _bool01(v4.get("zendure_mqtt_live_confirmed")) == "1"),
+        **({"controller_status_at_cycle": _map_mqtt_status(row.get("zendure_mqtt_overall_status"), row)}
+           if "zendure_mqtt_recovery" in row else {}),
         "critical_data_age_s": _safe_float(v4.get("zendure_mqtt_critical_data_age_s")),
         "missing_group_count": _safe_int(v4.get("zendure_mqtt_missing_group_count")) or 0,
         "stale_group_count": _safe_int(v4.get("zendure_mqtt_stale_group_count")) or 0,

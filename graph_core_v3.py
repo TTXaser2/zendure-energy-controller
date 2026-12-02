@@ -170,6 +170,41 @@ def bool01(value: Any) -> int:
     return 1 if str(value).strip().lower() in {"1", "true", "yes", "ja", "on", "valid", "gültig"} else 0
 
 
+def zendure_recorded_validity(value: Any) -> Optional[bool]:
+    """Qualify explicit recorded Zendure telemetry validity, not truthiness.
+
+    The legacy CSV/SQLite adapter uses these same explicit token sets.
+    Unknown, malformed and non-binary numeric flags supply neither positive
+    nor negative evidence. No existing persisted row is modified here.
+    """
+    token = str(value).strip().lower() if value is not None else ""
+    if token in {"1", "1.0", "true", "yes", "ja", "on", "ok", "valid", "gültig"}:
+        return True
+    if token in {"0", "0.0", "false", "no", "nein", "off", "invalid", "ungültig"}:
+        return False
+    return None
+
+
+def zendure_measurement_validity(flag: Any, value: Any, *, soc: bool = False) -> Optional[bool]:
+    """Positive recorded evidence requires a usable corresponding value.
+
+    Match legacy SOC range semantics before quantization. Explicit invalidity
+    survives a missing value; contradictory positive evidence is unassessed.
+    Signed power has no artificial direction restriction.
+    """
+    qualified = zendure_recorded_validity(flag)
+    if qualified is not True:
+        return qualified
+    numeric = safe_float(value)
+    if numeric is None or (soc and not 0 <= numeric <= 100):
+        return None
+    scale = PERCENT_SCALE if soc else POWER_SCALE
+    scaled = numeric * scale
+    if not math.isfinite(scaled) or not INT64_MIN <= round(scaled) <= INT64_MAX:
+        return None
+    return True
+
+
 def encode_scaled(value: Any, *, scale: int) -> Optional[int]:
     numeric = safe_float(value)
     if numeric is None:
@@ -203,9 +238,9 @@ def _quality_flags(row: Mapping[str, Any]) -> int:
     flags = 0
     if bool01(_first_present_value(row, "grid_power_valid")):
         flags |= QUALITY_GRID_VALID
-    if bool01(_first_present_value(row, "zendure_actual_power_valid", "actual_zendure_power_valid")):
+    if zendure_measurement_validity(_first_present_value(row, "zendure_actual_power_valid", "actual_zendure_power_valid"), row.get("zendure_actual_power_w")) is True:
         flags |= QUALITY_ZENDURE_POWER_VALID
-    if bool01(_first_present_value(row, "zendure_soc_valid", "soc_valid")):
+    if zendure_measurement_validity(_first_present_value(row, "zendure_soc_valid", "soc_valid"), row.get("zendure_soc_percent"), soc=True) is True:
         flags |= QUALITY_ZENDURE_SOC_VALID
     primary_valid = _first_present_value(row, "second_battery_valid", "second_battery_data_valid")
     if bool01(_first_present_value(row, "second_battery_power_valid") if "second_battery_power_valid" in row else primary_valid):
@@ -589,6 +624,8 @@ def ensure_graph_core_schema(conn: sqlite3.Connection) -> None:
     # canonical representation rather than inventing a V14 duplicate.
     from graph_config_timeline import ensure_graph_config_schema
     ensure_graph_config_schema(conn)
+    from graph_primary_limit_history import ensure_primary_limit_schema
+    ensure_primary_limit_schema(conn)
     # V13 created a hash index that has no productive query consumer. The V14
     # core keeps the time-ordered INTEGER PRIMARY KEY only; a hash index may be
     # reintroduced later only if a measured query requires it.
@@ -857,9 +894,9 @@ def _entity_sample_from_unit(ts_ms: int, unit: Mapping[str, Any], *, run_id: Opt
     target_raw = _first_value(unit, "target_w", "desired_target_w")
     readback_raw = _first_value(unit, "readback_target_w", "command_readback_target_w")
     quality = 0
-    if bool01(unit.get("power_valid")):
+    if zendure_measurement_validity(unit.get("power_valid"), power_raw) is True:
         quality |= ENTITY_QUALITY_POWER_VALID
-    if bool01(unit.get("soc_valid")):
+    if zendure_measurement_validity(unit.get("soc_valid"), soc_raw, soc=True) is True:
         quality |= ENTITY_QUALITY_SOC_VALID
     if bool01(unit.get("target_valid")):
         quality |= ENTITY_QUALITY_TARGET_VALID
@@ -1201,6 +1238,16 @@ def _readback_signed_target(row: Mapping[str, Any]) -> Optional[int]:
     return None
 
 
+def recorded_bool_code(value: Any) -> str:
+    """Preserve explicit historical false, without converting absence to false."""
+    code = str(value).strip().lower()
+    if code in ("1", "true", "yes", "ja", "on"):
+        return "1"
+    if code in ("0", "false", "no", "nein", "off"):
+        return "0"
+    return ""
+
+
 class SparseStateBuilder:
     MUTEX_FIELDS: Tuple[Tuple[str, str], ...] = (
         ("OPERATING_MODE", "operating_mode"),
@@ -1214,6 +1261,8 @@ class SparseStateBuilder:
         ("COMMAND_READBACK_SMART_MODE", "zendure_command_smart_mode"),
         ("COMMAND_READBACK_AC_MODE", "zendure_command_ac_mode"),
         ("COMMAND_READBACK_MATCH", "command_readback_matches_desired"),
+        ("COMMAND_READBACK_COMPLETENESS", "zendure_command_state_complete"),
+        ("COMMAND_READBACK_SOURCE", "zendure_command_state_source"),
         ("COMMAND_READBACK_MISMATCH_FIELDS", "command_readback_mismatch_fields"),
         ("GRID_SOURCE", "grid_power_source"),
         ("ZENDURE_POWER_SOURCE", "zendure_actual_power_source"),
@@ -1301,7 +1350,9 @@ class SparseStateBuilder:
         active_run = self.current_run_id
 
         for kind, field in self.MUTEX_FIELDS:
-            value = str(row.get(field) or "").strip()
+            value = (recorded_bool_code(row.get(field))
+                     if kind in ("COMMAND_READBACK_MATCH", "COMMAND_READBACK_COMPLETENESS")
+                     else str(row.get(field) or "").strip())
             entity_id = self._entity_for_kind(kind, controlled_entity_id, primary_entity_id)
             key = (kind, entity_id)
             previous = self.open_mutex.get(key)
@@ -1319,11 +1370,22 @@ class SparseStateBuilder:
 
         for kind, fields in self.QUALITY_BOOL_FIELDS:
             raw_value = _first_present_value(row, *fields)
-            if raw_value is None:
-                continue
-            value = "VALID" if bool01(raw_value) else "INVALID"
             entity_id = self._entity_for_kind(kind, controlled_entity_id, primary_entity_id)
             key = (kind, entity_id)
+            zendure_quality = kind in ("ZENDURE_POWER_DATA", "ZENDURE_SOC_DATA")
+            qualified = (zendure_measurement_validity(
+                raw_value, row.get("zendure_soc_percent" if kind == "ZENDURE_SOC_DATA" else "zendure_actual_power_w"),
+                soc=kind == "ZENDURE_SOC_DATA",
+            ) if zendure_quality else None)
+            if raw_value is None or (zendure_quality and qualified is None):
+                # Missing or contradictory Zendure validity is not evidence of
+                # continued validity or invalidity. Close the previous interval.
+                if zendure_quality:
+                    previous = self.open_mutex.pop(key, None)
+                    if previous is not None:
+                        self._finish_interval(previous[3], ts_ms)
+                continue
+            value = "VALID" if (qualified is True if zendure_quality else bool01(raw_value)) else "INVALID"
             previous = self.open_mutex.get(key)
             if previous is None:
                 iid = self._open_interval(kind, ts_ms, value, active_run, entity_id)

@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import html
 import io
 import json
+import math
 import os
 import secrets
 import shlex
@@ -24,7 +25,7 @@ from urllib.parse import urlsplit
 import requests
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse, Response, StreamingResponse
 
 from config_manager import CONFIG_SCHEMA, ConfigManager, validate_config
 from settings_model import build_settings_model
@@ -41,17 +42,24 @@ from primary_storage_source import (
     resolved_primary_storage_display_name,
 )
 from csv_logger import estimate_retention_hours, measurement_log_mode, detected_log_mounts, resolve_log_path
-from measurement_db import query_graph_points, query_measurement_date_range, resolve_measurement_db_path, db_status_for_config
+from measurement_db import query_graph_points, query_measurement_date_range, resolve_measurement_db_path, db_status_for_config, historical_soc_validity, historical_soc_status, historical_zendure_source, historical_zendure_power_validity
 from graph_query_service import GRAPH_QUERY_SERVICE, GraphQueryError
 from graph_history_runtime import graph_history_runtime_status, query_storage_day_history
+from graph_battery_care_episodes import query_care_episodes
+from graph_battery_care_crossdb import CareCrossDbError
 from graph_workspace import resolve_guided_views, workspace_manifest
 from graph_ui import render_graph_page
 from version import APP_BUILD_ID, APP_VERSION, APP_VERSION_LABEL
 from status_page_v2 import render_global_topbar, render_status_page_v2
 from system_metrics import get_system_metrics
 from operational_events import OperationalEventJournal, read_recent_events
+from freshness import mqtt_current_diagnostic_evidence
+from manufacturer_soc_status import diagnostic_view as manufacturer_soc_diagnostic_view
 from battery_care_policy import CareConfig, in_care_season
-from live_status import build_live_status
+from battery_care_fullsoc_observation import full_soc_age_text
+from live_status import build_live_status, zendure_source_summary
+from command_readback_evidence import PROPERTIES as READBACK_PROPERTIES, SOURCES as READBACK_SOURCES
+from zendure_local_api import classify_local_api_error, local_api_error_description, redact_local_api_diagnostic_report
 from live_shelly_sampler import LiveShellySampler
 from primary_storage_modbus import probe_primary_storage_modbus
 from storage_inventory import StorageInventory
@@ -276,7 +284,7 @@ def build_ready_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, 
     soc_ok = bool(snap.get("soc_valid", True)) and snap.get("battery_soc") is not None and soc_age is not None and int(soc_age) <= soc_timeout
     checks["zendure_soc"] = {
         "ok": soc_ok, "soc_percent": snap.get("battery_soc"),
-        "source": snap.get("zendure_telemetry_source"),
+        "source": snap.get("zendure_soc_source", snap.get("zendure_telemetry_source")),
         "fallback_active": snap.get("zendure_local_api_fallback_active"),
         "age_seconds": soc_age, "timeout_seconds": soc_timeout,
         "reason": snap.get("soc_validity_reason"),
@@ -382,6 +390,9 @@ def build_ready_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, 
     actual_power_ok = bool(snap.get("actual_zendure_power_valid"))
     checks["zendure_power_telemetry"] = {
         "ok": actual_power_ok,
+        # Provenance is informational: do not borrow the selected SOC or
+        # aggregate transport label, and do not change the readiness gate.
+        "source": snap.get("zendure_ac_source") or "UNKNOWN",
         "age_seconds": snap.get("actual_zendure_power_age_s"),
         "reason": snap.get("actual_zendure_power_validity_reason"),
     }
@@ -563,15 +574,97 @@ def _measurement_csv_files(cfg: Dict[str, Any]) -> List[str]:
 def _read_csv_rows(path: str):
     try:
         with open(path, "r", encoding="utf-8-sig", newline="") as fh:
-            sample = fh.read(4096)
-            fh.seek(0)
-            delimiter = ";" if sample.count(";") >= sample.count(",") else ","
-            reader = csv.DictReader(fh, delimiter=delimiter)
-            for row in reader:
-                yield row
+            header = _measurement_export_header(fh)
+            if header is None:
+                return
+            delimiter, fields = header
+            yield from csv.DictReader(fh, fieldnames=fields, delimiter=delimiter)
     except Exception:
         return
 
+
+# Shared bounded historical header contract: export, inventory and graph CSV
+# readers must preserve the same column names and source/quality semantics.
+_MEASUREMENT_EXPORT_HEADER_LIMIT = 65536
+_MEASUREMENT_EXPORT_CHUNK_CHARS = 65536
+
+
+def _measurement_export_header(handle):
+    line = handle.readline(_MEASUREMENT_EXPORT_HEADER_LIMIT + 1)
+    if not line or len(line) > _MEASUREMENT_EXPORT_HEADER_LIMIT:
+        return None
+    # A JSON payload in a data row may contain hundreds of commas; use only
+    # the header, whose fields are column identifiers, for dialect selection.
+    delimiter = ";" if line.count(";") >= line.count(",") else ","
+    fields = next(csv.reader([line], delimiter=delimiter), [])
+    if not fields or any(not name for name in fields) or len(set(fields)) != len(fields):
+        return None
+    return delimiter, fields
+
+
+def _measurement_export_schema(paths):
+    schemas = []
+    fields = {}
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+                header = _measurement_export_header(handle)
+        except (OSError, UnicodeError, csv.Error):
+            continue  # retain the existing unreadable-file behavior
+        if header is None:
+            continue
+        delimiter, names = header
+        schemas.append((path, delimiter, names))
+        fields.update(dict.fromkeys(names))
+    return schemas, list(fields)
+
+
+def _measurement_export_rows(schemas, start_dt, end_dt):
+    for path, delimiter, names in schemas:
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+                if _measurement_export_header(handle) != (delimiter, names):
+                    # The writer rotates files on schema changes. A replaced
+                    # file must not be decoded with an obsolete field contract.
+                    raise RuntimeError("MEASUREMENT_EXPORT_SOURCE_HEADER_CHANGED")
+                for row in csv.DictReader(handle, fieldnames=names, delimiter=delimiter):
+                    dt = _parse_measurement_dt(row)
+                    if dt is None or (start_dt and dt < start_dt) or (end_dt and dt > end_dt):
+                        continue
+                    yield row
+        except (OSError, UnicodeError, csv.Error):
+            continue  # same read-error handling as the legacy exporter
+
+
+def _measurement_export_chunks(fields, first_row, rows):
+    from itertools import chain
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fields, delimiter=";")
+    writer.writeheader()
+    for row in chain((first_row,), rows):
+        writer.writerow({name: row.get(name, "") for name in fields})
+        if buffer.tell() >= _MEASUREMENT_EXPORT_CHUNK_CHARS:
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate(0)
+    if buffer.tell():
+        yield buffer.getvalue()
+
+
+class _MeasurementExportResponse(StreamingResponse):
+    """Close the lookahead iterator even if a client disconnects before body."""
+    def __init__(self, fields, first_row, rows):
+        self._export_rows = rows
+        self._export_chunks = _measurement_export_chunks(fields, first_row, rows)
+        super().__init__(self._export_chunks, media_type="text/csv; charset=utf-8",
+                         headers={"Content-Disposition": "attachment; filename=zec_measurements_export.csv"})
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._export_chunks.close()
+            self._export_rows.close()
 
 def _read_csv_tail_rows(path: str, start_dt: Optional[datetime], end_dt: Optional[datetime], initial_tail_bytes: int = _RECENT_MEASUREMENT_INITIAL_TAIL_BYTES, max_tail_bytes: int = _RECENT_MEASUREMENT_MAX_TAIL_BYTES):
     """Yield recent CSV rows from a bounded file tail.
@@ -589,32 +682,43 @@ def _read_csv_tail_rows(path: str, start_dt: Optional[datetime], end_dt: Optiona
     if size <= 0:
         return
 
-    tail_bytes = max(64 * 1024, min(int(initial_tail_bytes), max_tail_bytes))
-    best_lines: List[str] = []
-    delimiter = ","
-    header = ""
+    max_tail_bytes = max(1, int(max_tail_bytes))
+    tail_bytes = min(max(64 * 1024, int(initial_tail_bytes)), max_tail_bytes)
+    best_text = ""
+    fields = []
+    delimiter = ";"
 
     while True:
         try:
-            with open(path, "r", encoding="utf-8-sig", newline="") as fh:
-                sample = fh.read(4096)
-                delimiter = ";" if sample.count(";") >= sample.count(",") else ","
-                header = sample.splitlines()[0] if sample.splitlines() else ""
-                if not header:
+            # Byte offsets must never enter the text decoder midway through a
+            # UTF-8 character. Read the complete bounded header independently
+            # and align the data tail to the next physical record boundary.
+            # V4's append-only log format uses single-line records.
+            with open(path, "rb") as fh:
+                raw_header = fh.readline(_MEASUREMENT_EXPORT_HEADER_LIMIT + 1)
+                if not raw_header or len(raw_header) > _MEASUREMENT_EXPORT_HEADER_LIMIT:
                     return
-                offset = max(0, size - tail_bytes)
-                fh.seek(offset)
-                if offset > 0:
-                    fh.readline()  # drop partial line
-                lines = fh.read().splitlines()
+                header = _measurement_export_header(io.StringIO(raw_header.decode("utf-8-sig")))
+                if header is None:
+                    return
+                delimiter, fields = header
+                data_start = fh.tell()
+                offset = max(data_start, size - tail_bytes)
+                if offset > data_start:
+                    fh.seek(offset - 1)
+                    at_boundary = fh.read(1) == b"\n"
+                    if not at_boundary:
+                        fh.readline(max(0, size - offset))
+                else:
+                    fh.seek(data_start)
+                best_text = fh.read(max(0, size - fh.tell())).decode("utf-8")
         except Exception:
             return
 
-        best_lines = lines
         earliest: Optional[datetime] = None
-        if lines:
+        if best_text:
             try:
-                reader = csv.DictReader([header] + lines, delimiter=delimiter)
+                reader = csv.DictReader(io.StringIO(best_text, newline=""), fieldnames=fields, delimiter=delimiter)
                 checked = 0
                 for row in reader:
                     dt = _parse_measurement_dt(row)
@@ -627,16 +731,12 @@ def _read_csv_tail_rows(path: str, start_dt: Optional[datetime], end_dt: Optiona
                         break
             except Exception:
                 earliest = None
-        if offset == 0 or not start_dt or (earliest is not None and earliest <= start_dt) or tail_bytes >= max_tail_bytes:
+        if offset == data_start or not start_dt or (earliest is not None and earliest <= start_dt) or tail_bytes >= max_tail_bytes:
             break
         tail_bytes = min(tail_bytes * 4, max_tail_bytes, max(size, 1))
 
     try:
-        reader = csv.DictReader([header] + best_lines, delimiter=delimiter)
-        for row in reader:
-            if not row:
-                continue
-            yield row
+        yield from csv.DictReader(io.StringIO(best_text, newline=""), fieldnames=fields, delimiter=delimiter)
     except Exception:
         return
 
@@ -968,6 +1068,7 @@ def _graph_point_from_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     target = _safe_float(_field(row, "target_final_w", "zendure_target_power_w", "zendure_target_signed_power"))
     actual = _safe_float(_field(row, "zendure_actual_power_w", "actual_zendure_power_w", "zendure_system_signed_power"))
     soc = _safe_float(_field(row, "zendure_soc_percent", "norm_zendure_soc_percent", "soc"))
+    soc_valid = historical_soc_validity(_field(row, "zendure_soc_valid", "soc_valid"), soc)
     pv = _safe_float(_field(row, "pv_power_w")) if _boolish(_field(row, "pv_power_valid")) else None
     house = _safe_float(_field(row, "house_power_w")) if _boolish(_field(row, "house_power_valid")) else None
     return {
@@ -977,6 +1078,10 @@ def _graph_point_from_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "grid_power_w": grid,
         "zendure_target_power_w": target,
         "zendure_actual_power_w": actual,
+        "zendure_actual_power_source": historical_zendure_source(row.get("zendure_actual_power_source")),
+        "zendure_soc_source": historical_zendure_source(row.get("zendure_soc_source")),
+        "zendure_actual_power_valid": historical_zendure_power_validity(
+            _field(row, "zendure_actual_power_valid", "actual_zendure_power_valid"), actual),
         "pv_power_w": pv,
         "house_power_w": house,
         "soc": soc,
@@ -984,7 +1089,8 @@ def _graph_point_from_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "mode_label": mode_label(str(_field(row, "operating_mode", "mode") or "")),
         "control_reason": str(_field(row, "target_final_reason", "control_reason") or ""),
         "limit_reason": str(_field(row, "target_final_reason", "limit_reason") or ""),
-        "data_status": "gültig" if (_boolish(_field(row, "zendure_soc_valid", "soc_valid")) or soc is not None) else "nicht bewertet",
+        "data_status": historical_soc_status(soc_valid),
+        "soc_valid": soc_valid,
         "cross_charge_limited": _boolish(_field(row, "control_cross_charge_limited", "cross_charge_guard_limited")),
         "safe_state_active": _boolish(_field(row, "safe_state_active")) or str(_field(row, "operating_mode", "mode")) == "SAFE_STATE",
         "night_window_active": _boolish(_field(row, "night_window_active", "night_discharge_window_active")),
@@ -1033,8 +1139,8 @@ def current_signals_payload(snap: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [
         {"signal": "Netzleistung", "value": snap.get("grid_power"), "unit": "W", "source": snap.get("raw_grid_source"), "status": "gültig" if snap.get("grid_power_valid") else "ungültig"},
         {"signal": "Zendure Soll", "value": snap.get("zendure_target_signed_power", snap.get("current_target_power")), "unit": "W", "source": "ZEC Logic", "status": "gültig"},
-        {"signal": "Zendure Ist", "value": snap.get("zendure_system_signed_power"), "unit": "W", "source": snap.get("zendure_telemetry_source"), "status": "gültig" if snap.get("actual_zendure_power_valid") else "ungültig"},
-        {"signal": "SOC", "value": snap.get("battery_soc"), "unit": "%", "source": snap.get("zendure_telemetry_source"), "status": "gültig" if snap.get("soc_valid") else "ungültig"},
+        {"signal": "Zendure Ist", "value": snap.get("zendure_system_signed_power"), "unit": "W", "source": snap.get("zendure_ac_source", snap.get("zendure_telemetry_source")), "status": "gültig" if snap.get("actual_zendure_power_valid") else "ungültig"},
+        {"signal": "SOC", "value": snap.get("battery_soc"), "unit": "%", "source": snap.get("zendure_soc_source", snap.get("zendure_telemetry_source")), "status": "gültig" if snap.get("soc_valid") else "ungültig"},
         {"signal": "MQTT", "value": snap.get("zendure_mqtt_overall_status"), "unit": "", "source": "Zendure MQTT", "status": "verbunden" if snap.get("mqtt_connected") else "getrennt"},
     ]
 
@@ -1056,7 +1162,7 @@ def _append_live_soc_day_point(points: List[Dict[str, Any]], snap: Dict[str, Any
         "minute_of_day": minute,
         "soc": soc,
         "valid": bool(snap.get("soc_valid", True)),
-        "source": snap.get("zendure_telemetry_source") or "Live",
+        "source": snap.get("zendure_soc_source", snap.get("zendure_telemetry_source")) or "Live",
         "mode": snap.get("current_mode"),
         "data_status": "gültig" if snap.get("soc_valid", True) else "ungültig",
     })
@@ -1131,10 +1237,11 @@ def build_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str
                         "time": p.get("time"),
                         "minute_of_day": minute,
                         "soc": p.get("soc"),
-                        "valid": p.get("data_status") in {"gültig", "nicht bewertet"},
+                        "valid": p.get("soc_valid") is True,
                         "source": "SQLite",
+                        "zendure_soc_source": p.get("zendure_soc_source"),
                         "mode": p.get("mode"),
-                        "data_status": p.get("data_status", "gültig"),
+                        "data_status": p.get("data_status", "nicht bewertet"),
                     })
             else:
                 for p in _graph_points_from_measurements(cfg, start_dt, end_dt, resolution_s=sample_s, max_points=2000):
@@ -1147,10 +1254,11 @@ def build_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str
                         "time": p.get("time"),
                         "minute_of_day": minute,
                         "soc": p.get("soc"),
-                        "valid": p.get("data_status") in {"gültig", "nicht bewertet"},
+                        "valid": p.get("soc_valid") is True,
                         "source": "Measurement V4",
+                        "zendure_soc_source": p.get("zendure_soc_source"),
                         "mode": p.get("mode"),
-                        "data_status": p.get("data_status", "gültig"),
+                        "data_status": p.get("data_status", "nicht bewertet"),
                     })
         except Exception as exc:
             error = str(exc)
@@ -1269,7 +1377,7 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     if os.path.isdir(static_dir):
         app.mount("/static", StaticFiles(directory=static_dir), name="static")
-    status_view_cache: Dict[str, Any] = {"built_epoch": 0.0, "payload": None}
+    status_view_cache: Dict[str, Any] = {"built_monotonic": None, "payload": None}
     status_view_lock = threading.Lock()
 
     def html_or_headless(page_builder, *args, **kwargs):
@@ -1280,7 +1388,9 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
 
     @app.get("/", response_class=HTMLResponse)
     def homepage():
-        return html_or_headless(build_status_page, config_manager.get(), state.snapshot())
+        cfg = config_manager.get()
+        return html_or_headless(build_status_page, cfg, state.snapshot(),
+            full_soc_observed_epoch=event_journal.full_soc_last_epoch(cfg))
 
     @app.get("/status_old", response_class=HTMLResponse)
     def status_old_page():
@@ -1288,7 +1398,7 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
 
     @app.get("/status")
     def status():
-        snap = state.snapshot()
+        snap = state.snapshot(include_mqtt_topic_groups=True)
         snap["controller_version"] = APP_VERSION
         snap["controller_version_label"] = APP_VERSION_LABEL
         snap["controller_build_id"] = APP_BUILD_ID
@@ -1300,15 +1410,18 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
 
     @app.get("/status-view-data")
     def status_view_data():
-        now = time.time()
+        now = time.monotonic()
         with status_view_lock:
             cached = status_view_cache.get("payload")
-            if cached is not None and now - float(status_view_cache.get("built_epoch") or 0) < 1.0:
+            built = status_view_cache.get("built_monotonic")
+            if cached is not None and built is not None and 0 <= now - built < 1.0:
                 return dict(cached)
         snap = state.snapshot()
-        payload = build_status_view_payload(config_manager.get(), snap)
+        cfg = config_manager.get()
+        payload = build_status_view_payload(cfg, snap,
+            full_soc_observed_epoch=event_journal.full_soc_last_epoch(cfg))
         with status_view_lock:
-            status_view_cache.update({"built_epoch": now, "payload": payload})
+            status_view_cache.update({"built_monotonic": now, "payload": payload})
         return payload
 
     @app.get("/status-live-data")
@@ -1436,6 +1549,34 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
             return GRAPH_QUERY_SERVICE.inspector(
                 _graph_v1_db_path(), target,
                 series_ids=series_ids, tolerance_ms=max(0, min(int(tolerance_ms), 60_000)),
+            )
+        except GraphQueryError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.get("/api/graph/v1/battery-care-episodes")
+    def graph_v1_battery_care_episodes(
+        start_ms: Optional[int] = None,
+        end_ms: Optional[int] = None,
+        limit: int = 250,
+    ):
+        # Strictly read-only: the event journal supplies its *existing* path;
+        # querying this endpoint never creates either database or a device poll.
+        try:
+            finish = int(end_ms if end_ms is not None else time.time() * 1000)
+            start = int(start_ms if start_ms is not None else finish - 24 * 3600 * 1000)
+            return query_care_episodes(
+                event_journal.path(), _graph_v1_db_path(), start, finish,
+                limit=limit, timezone_name="Europe/Berlin",
+            )
+        except (CareCrossDbError, GraphQueryError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.get("/api/graph/v1/command-publish-neighbors")
+    def graph_v1_command_publish_neighbors(event_id: int, start_ms: int, end_ms: int):
+        try:
+            return GRAPH_QUERY_SERVICE.command_publish_neighbors(
+                _graph_v1_db_path(), event_id=event_id,
+                start_ms=start_ms, end_ms=end_ms,
             )
         except GraphQueryError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
@@ -1593,8 +1734,11 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
         return db_status_for_config(config_manager.get())
 
     @app.get("/operational-events")
-    def operational_events(days: int = 2, limit: int = 250):
-        return {"items": event_journal.list_recent(days=max(1, min(days, 90)), limit=max(1, min(limit, 1000)))}
+    def operational_events(days: int = 2, limit: int = 250, include_recovery_evidence: bool = False):
+        data = {"items": event_journal.list_recent(days=max(1, min(days, 90)), limit=max(1, min(limit, 1000)))}
+        if include_recovery_evidence:
+            data["recovery_evidence"] = event_journal.list_recovery_evidence(days=days, limit=limit)
+        return data
 
     @app.get("/measurements/export.csv")
     def measurements_export_csv(start: str = "", end: str = ""):
@@ -1603,36 +1747,22 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
             return HTMLResponse(build_headless_page(cfg))
         start_dt = _parse_measurement_dt({"datetime_local": start}) if start else None
         end_dt = _parse_measurement_dt({"datetime_local": end}) if end else None
-        out = io.StringIO()
-        writer = None
-        rows_written = 0
-        for path in _measurement_csv_files(cfg):
-            for row in _read_csv_rows(path):
-                dt = _parse_measurement_dt(row)
-                if dt is None:
-                    continue
-                if start_dt and dt < start_dt:
-                    continue
-                if end_dt and dt > end_dt:
-                    continue
-                if writer is None:
-                    fields = list(row.keys())
-                    writer = csv.DictWriter(out, fieldnames=fields, delimiter=";")
-                    writer.writeheader()
-                writer.writerow({k: row.get(k, "") for k in writer.fieldnames})
-                rows_written += 1
-        if writer is None:
-            availability = storage_inventory.snapshot()
-            if not availability.get("available") and not availability.get("logging_active"):
-                msg = "Keine Messdaten verfügbar. Messdaten-Logging ist deaktiviert; bitte in den Settings aktivieren, damit künftig Daten exportiert werden können."
-            else:
-                msg = "Im gewählten Zeitraum wurden keine Messdaten gefunden."
-            return PlainTextResponse(msg, status_code=404)
-        return PlainTextResponse(
-            out.getvalue(),
-            media_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": "attachment; filename=zec_measurements_export.csv"},
-        )
+        schemas, fields = _measurement_export_schema(_measurement_csv_files(cfg))
+        rows = _measurement_export_rows(schemas, start_dt, end_dt)
+        try:
+            first_row = next(rows, None)
+            if first_row is not None:
+                return _MeasurementExportResponse(fields, first_row, rows)
+        except BaseException:
+            rows.close()
+            raise
+        rows.close()
+        availability = storage_inventory.snapshot()
+        if not availability.get("available") and not availability.get("logging_active"):
+            msg = "Keine Messdaten verfügbar. Messdaten-Logging ist deaktiviert; bitte in den Settings aktivieren, damit künftig Daten exportiert werden können."
+        else:
+            msg = "Im gewählten Zeitraum wurden keine Messdaten gefunden."
+        return PlainTextResponse(msg, status_code=404)
 
     @app.get("/config")
     def get_config():
@@ -2245,11 +2375,15 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
             response = requests.get(url, timeout=timeout)
             response.raise_for_status()
             try:
-                return response.json()
+                report = response.json()
             except Exception:
-                return {"url": url, "text": response.text}
+                return {"enabled": True, "error_code": "JSON_ERROR", "error": local_api_error_description("JSON_ERROR")}
+            if not isinstance(report, dict):
+                return {"enabled": True, "error_code": "JSON_ERROR", "error": local_api_error_description("JSON_ERROR")}
+            return redact_local_api_diagnostic_report(report)
         except Exception as exc:
-            return {"url": url, "error": str(exc)}
+            code = classify_local_api_error(exc)
+            return {"enabled": True, "error_code": code, "error": local_api_error_description(code)}
 
     return app
 
@@ -3007,6 +3141,14 @@ def rest_surplus_status_lines(cfg: Dict[str, Any], s: Dict[str, Any]) -> str:
     )
 
 
+def _mqtt_recovery_guidance(broker_connected: bool) -> str:
+    """Optional user-side checks, never a cause assertion or command grant."""
+    prefix = "" if broker_connected else "Brokerverbindung prüfen. "
+    return (prefix + "Ursache nicht belegt. Einstellungen in der Zendure-App prüfen und "
+            "falls MQTT vorgesehen ist, bei Bedarf unverändert erneut speichern. "
+            "Wiederempfang bedeutet noch keine stabile Recovery und keine bestätigte Kommandowirkung.")
+
+
 def build_status_page_legacy(cfg: Dict[str, Any], s: Dict[str, Any]) -> str:
     current_mode = str(s["current_mode"])
     evcc_enabled = bool(primary_storage_integration_enabled(cfg))
@@ -3074,13 +3216,18 @@ def build_status_page_legacy(cfg: Dict[str, Any], s: Dict[str, Any]) -> str:
 
     zendure_mqtt_status = str(s.get("zendure_mqtt_overall_status", "ZENDURE_MQTT_STALE"))
     zendure_mqtt_reason = str(s.get("zendure_mqtt_status_reason", "-"))
-    zendure_mqtt_color = "#4CAF50" if zendure_mqtt_status == "ZENDURE_MQTT_OK" else ("#ff9800" if s.get("mqtt_connected") else "#f44336")
-    zendure_mqtt_hint = "" if zendure_mqtt_status == "ZENDURE_MQTT_OK" else "<br><b>Hinweis:</b> Falls nach Raspberry-/Mosquitto-Neustart keine Live-Werte kommen, MQTT in der Zendure-App erneut speichern/aktivieren."
+    current_mqtt_evidence = mqtt_current_diagnostic_evidence(s)
+    zendure_mqtt_color = "#4CAF50" if current_mqtt_evidence is True else ("#ff9800" if s.get("mqtt_connected") else "#f44336")
+    zendure_mqtt_display = zendure_mqtt_status
+    if zendure_mqtt_status == "ZENDURE_MQTT_OK" and current_mqtt_evidence is not True:
+        zendure_mqtt_display = "Kein aktueller Live-Nachweis" if current_mqtt_evidence is False else "Aktualität nicht belegt"
+        zendure_mqtt_reason = "Letzte Controllerbewertung: " + zendure_mqtt_reason
+    zendure_mqtt_hint = "" if zendure_mqtt_status == "ZENDURE_MQTT_OK" else "<br><b>Hinweis:</b> " + html.escape(_mqtt_recovery_guidance(bool(s.get("mqtt_connected"))))
     mqtt_details = (
         f'Letztes Kommando: {html.escape(str(s["last_mqtt_command"]))}<br>'
-        f'Zendure Live-Status: <span style="color:{zendure_mqtt_color}">{html.escape(zendure_mqtt_status)}</span><br>'
+        f'Zendure Live-Status: <span style="color:{zendure_mqtt_color}">{html.escape(zendure_mqtt_display)}</span><br>'
         f'Grund: {html.escape(zendure_mqtt_reason)}<br>'
-        f'Live bestätigt: {"ja" if s.get("zendure_mqtt_live_confirmed") else "nein"}<br>'
+        f'Live bestätigt: {"ja" if current_mqtt_evidence is True else "nein" if current_mqtt_evidence is False else "nicht belegt"}<br>'
         f'Kritische Daten Alter: {age_text(s.get("zendure_mqtt_critical_data_age_s"))}<br>'
         f'Fehlende Gruppen: {html.escape(str(s.get("zendure_mqtt_missing_critical_groups") or "-"))}<br>'
         f'Stale Gruppen: {html.escape(str(s.get("zendure_mqtt_stale_critical_groups") or "-"))}'
@@ -3113,14 +3260,14 @@ def build_status_page_legacy(cfg: Dict[str, Any], s: Dict[str, Any]) -> str:
     mqtt_soc_age = s.get("last_mqtt_soc_update_age_seconds")
     api_age = s.get("last_local_api_update_age_seconds")
     sensor_age = s.get("last_mqtt_zendure_sensor_update_age_seconds")
-    telemetry_source = str(s.get("zendure_telemetry_source") or "none")
+    telemetry_source = str(s.get("zendure_soc_source", s.get("zendure_telemetry_source")) or "none")
     fallback_active = bool(s.get("zendure_local_api_fallback_active", False))
     soc_details = (
         f'Aktive Quelle: {html.escape(telemetry_source)}<br>'
         f'MQTT-SOC: {s.get("mqtt_battery_soc") if s.get("mqtt_battery_soc") is not None else "-"} %<br>'
         f'Letztes MQTT-SOC Update: {s.get("last_mqtt_soc_update_time", "-")} (Alter: {age_text(mqtt_soc_age)})<br>'
         f'Letztes Zendure MQTT-Sensorupdate: {s.get("last_mqtt_zendure_sensor_update_time", "-")} (Alter: {age_text(sensor_age)})<br>'
-        f'Lokale API SOC: {s.get("local_api_soc") if s.get("local_api_soc") is not None else "-"} %<br>'
+        f'Lokale API SOC (letzter Report): {s.get("local_api_soc") if s.get("local_api_soc") is not None else "-"} %<br>'
         f'Letztes API-Update: {s.get("last_local_api_update_time", "-")} (Alter: {age_text(api_age)})<br>'
         f'Fallback aktiv: {"ja" if fallback_active else "nein"}<br>'
         f'Letzter API-Fehler: {html.escape(str(s.get("last_local_api_error", "none")))}'
@@ -3880,7 +4027,7 @@ def _modern_status_summary(cfg: Dict[str, Any], s: Dict[str, Any]) -> Dict[str, 
     if int(s.get("last_output_power", 0) or 0) > 0:
         target = -int(s.get("last_output_power", 0) or 0)
     actual = int(s.get("zendure_system_signed_power", 0) or 0)
-    mqtt_ok = bool(s.get("mqtt_connected", False)) and str(s.get("zendure_mqtt_overall_status", "")) == "ZENDURE_MQTT_OK"
+    mqtt_ok = mqtt_current_diagnostic_evidence(s) is True
     logging_status = str(s.get("measurement_log_status") or "-")
     logging_mode = str(cfg.get("MEASUREMENT_LOG_MODE", "off") or "off")
     db_status = str(s.get("measurement_db_status") or ("disabled" if not cfg.get("MEASUREMENT_DB_ENABLED", True) else "idle"))
@@ -4055,16 +4202,47 @@ def _remaining_energy_view(
     }
 
 
+def _remaining_energy_pair(*, soc_percent: Any, capacity_kwh: Any,
+                           min_soc_percent: Any, max_soc_percent: Any,
+                           soc_valid: bool = True) -> Dict[str, Dict[str, Any]]:
+    """Read-only independently valid charge and discharge headroom.
+
+    A valid percentage does not depend on capacity. Never substitute a
+    discharge floor for a missing charge ceiling (or vice versa). This
+    function intentionally does not change the legacy direction-based API.
+    """
+    soc = _safe_float(soc_percent) if soc_valid else None
+    cap = _safe_float(capacity_kwh)
+    if cap is not None and cap <= 0:
+        cap = None
+    result: Dict[str, Dict[str, Any]] = {}
+    for direction, raw_limit in (("charge", max_soc_percent), ("discharge", min_soc_percent)):
+        limit = _safe_float(raw_limit)
+        if soc is None or not 0 <= soc <= 100 or limit is None or not 0 <= limit <= 100:
+            result[direction] = {"percent_points": None, "kwh": None, "text": "—"}
+            continue
+        delta = max(0.0, limit - soc) if direction == "charge" else max(0.0, soc - limit)
+        energy = cap * delta / 100.0 if cap is not None else None
+        result[direction] = {
+            "percent_points": delta, "kwh": energy,
+            "text": f"{_zec_num(delta, '%')} · {_zec_num(energy, 'kWh') if energy is not None else '—'}",
+        }
+    return result
+
+
 def _power_meter_view(*, signed_power_w: Any, max_charge_w: Any, max_discharge_w: Any) -> Dict[str, Any]:
     """Return an optional direction-aware power-bar view without control effect."""
     power = _safe_float(signed_power_w)
-    if power is None or abs(power) <= 30:
-        return {"visible": False, "direction": "neutral", "percent": 0.0, "max_w": None, "power_w": None, "text": ""}
-    charging = power > 0
-    maximum = _safe_float(max_charge_w if charging else max_discharge_w)
-    direction = "charge" if charging else "discharge"
+    rounded = round(power) if power is not None else None
+    direction = ("charge" if rounded > 30 else "discharge" if rounded < -30 else "neutral") if rounded is not None else "neutral"
+    charge_max = _safe_float(max_charge_w)
+    discharge_max = _safe_float(max_discharge_w)
+    maximum = charge_max if direction == "charge" else discharge_max if direction == "discharge" else (charge_max if charge_max and charge_max > 0 else discharge_max)
     if maximum is None or maximum <= 0:
-        return {"visible": False, "direction": direction, "percent": 0.0, "max_w": None, "power_w": abs(power), "text": ""}
+        return {"visible": False, "direction": direction, "percent": 0.0, "max_w": None, "power_w": abs(power) if power is not None else None, "text": "—"}
+    if direction == "neutral":
+        return {"visible": True, "direction": "neutral", "percent": 0.0, "max_w": maximum,
+                "power_w": abs(power) if power is not None else None, "text": "—" if rounded is None else f"{_zec_num(abs(rounded), 'W')} / {_zec_num(maximum, 'W')} max"}
     return {
         "visible": True,
         "direction": direction,
@@ -4075,7 +4253,7 @@ def _power_meter_view(*, signed_power_w: Any, max_charge_w: Any, max_discharge_w
     }
 
 
-def _mode_public_text(mode: str, target: Any) -> str:
+def _mode_public_text(mode: str, target: Any, s: Optional[Dict[str, Any]] = None) -> str:
     mode = str(mode or "-")
     if mode in {"AUTO_CHARGE", "CHARGE"}:
         return "Zendure lädt"
@@ -4091,6 +4269,10 @@ def _mode_public_text(mode: str, target: Any) -> str:
         return "Schutzmodus aktiv"
     if mode in {"STOP_HOLD"}:
         return "Regelung hält neutral"
+    if mode in {"HOLD", "HOLD_DEADBAND"}:
+        if s is not None and _hold_deadband_confirmed(s, target):
+            return "Zielbereich erreicht"
+        return "Sollwert neutral" if _safe_float(target) is not None and abs(float(target)) <= 30 else "Regelung hält"
     if abs(_safe_float(target) or 0) <= 30:
         return "Zielbereich erreicht"
     return mode_label(mode)
@@ -4124,6 +4306,53 @@ def _power_limit_public_text(reason: Any) -> str:
     return mapping.get(text, text.replace("_", " ").title())
 
 
+def _active_limiter_codes(s: Dict[str, Any]) -> set[str]:
+    raw = s.get("active_limiters")
+    if isinstance(raw, (tuple, list, set)):
+        return {str(value or "").strip().upper() for value in raw if value}
+    return {value.strip().upper() for value in str(raw or "").split(",") if value.strip()}
+
+
+def _hold_deadband_confirmed(s: Dict[str, Any], target: Any) -> bool:
+    """Only a fresh, valid, observed neutral grid and neutral target prove a HOLD target band."""
+    power = _safe_float(_first_snapshot_value(s, "raw_grid_power", "grid_power", "grid_power_w"))
+    age = _safe_float(s.get("grid_power_age_seconds"))
+    final = _safe_float(target)
+    # Requiring age, not only grid_power_valid, prevents a sticky controller
+    # HOLD reason from describing the latest independently fresh grid value.
+    return bool(s.get("grid_power_valid") and power is not None and age is not None
+        and 0 <= age <= 3.0 and abs(power) <= 30
+        and final is not None and abs(final) <= 30
+        and ("DEADBAND" in _active_limiter_codes(s)
+             or "DEADBAND" in str(s.get("control_reason") or "").upper()
+             or "DEADBAND" in _technical_path_tokens(s.get("technical_control_path"))))
+
+
+def _hold_public_reason(s: Dict[str, Any]) -> str:
+    """Prefer current operational constraints; never synthesize a grid-neutral claim."""
+    limiters = _active_limiter_codes(s)
+    reason = str(s.get("target_final_reason") or s.get("control_reason") or "").upper()
+    path = _technical_path_tokens(s.get("technical_control_path"))
+    if {"SOC_STALE", "GRID_STALE", "SHELLY_STALE", "EVCC_STALE"} & limiters:
+        return "Messwerte nicht aktuell"
+    if "MIN_SOC" in limiters or "SOC_LIMIT_HOLD:MIN_SOC" in reason:
+        return "SoC-Untergrenze erreicht"
+    if "BATTERY_CARE_RESERVE" in limiters or "BATTERY_CARE_RESERVE" in path or "SCHUTZRESERVE" in reason:
+        return "Battery-Care-Schutzreserve aktiv"
+    if "NIGHT_RESERVE_SOC" in limiters or "NIGHT_RESERVE_SOC" in path:
+        return "Nachtreserve erreicht"
+    if "MAX_SOC" in limiters:
+        return "SoC-Obergrenze erreicht"
+    if any(x.startswith("COMMAND_") for x in limiters):
+        return "Gerätekommando wird überprüft"
+    if any("CROSS_CHARGE" in item for item in limiters | path):
+        return "Batterie-zu-Batterie-Umladung wird begrenzt"
+    if _hold_deadband_confirmed(s, _first_snapshot_value(s,"zendure_target_signed_power","current_target_power")):
+        return "Netzleistung im Zielbereich"
+    # No generic deadband assertion for HOLD: real grid may be +585 W.
+    return "Sollwert 0 W · kein eindeutiger Begrenzungsgrund"
+
+
 def _reason_public_text(s: Dict[str, Any]) -> str:
     reason = str(s.get("control_reason") or s.get("target_final_reason") or "")
     path = str(s.get("technical_control_path") or "")
@@ -4139,6 +4368,8 @@ def _reason_public_text(s: Dict[str, Any]) -> str:
         return "Manueller Stopp – Zendure bleibt neutral"
     if mode == "SAFE_STATE":
         return str(s.get("control_reason") or "Schutzmodus aktiv")
+    if mode in {"HOLD", "HOLD_DEADBAND"}:
+        return _hold_public_reason(s)
     if "REST_SURPLUS" in reason or "REST_SURPLUS_HARVEST" in path_tokens or (harvest not in {"", "NONE"} and mode.startswith("AUTO")):
         return "Restüberschuss wird gespeichert"
     if "CROSS_CHARGE" in reason or "CROSS_CHARGE" in path_tokens or "CROSS_CHARGE" in str(s.get("active_limiters") or ""):
@@ -4158,18 +4389,105 @@ def _reason_public_text(s: Dict[str, Any]) -> str:
     return reason or "Regelentscheidung aktiv"
 
 
-def _storage_source_text(s: Dict[str, Any]) -> str:
-    mqtt = str(s.get("zendure_mqtt_overall_status") or "")
-    api_active = bool(s.get("zendure_local_api_fallback_active")) or str(s.get("zendure_telemetry_source") or "").lower().find("api") >= 0
-    if api_active and mqtt == "ZENDURE_MQTT_OK":
-        return "API + MQTT · aktuell"
-    if api_active:
-        return "lokale API · aktuell"
-    if mqtt == "ZENDURE_MQTT_OK":
-        return "MQTT · aktuell"
-    if mqtt:
-        return "MQTT · eingeschränkt"
-    return "Telemetrie nicht verfügbar"
+def _resource_health_view(metrics: Dict[str, Any], *, now_epoch: Optional[float] = None) -> Dict[str, Any]:
+    """Read-only Pi resources: current faults, latched history, and unknown are distinct.
+
+    `vcgencmd` historic bits 16–19 are NOT current health incidents. The
+    existing web-metrics TTL is 5 s; a >15 s observation cannot establish
+    a current hardware state. This does not add polling or change telemetry.
+    """
+    now = time.time() if now_epoch is None else float(now_epoch)
+    th = metrics.get("throttling") or {}
+    captured = _safe_float(metrics.get("captured_epoch"))
+    stale = captured is not None and (captured < now - 15.0 or captured > now + 5.0)
+    current = th.get("current")
+    trustworthy = bool(th.get("available") is True and isinstance(current, list) and not stale)
+    temp = _safe_float(metrics.get("temperature_c"))
+    ram = _safe_float(metrics.get("ram_used_percent"))
+    bad = (trustworthy and bool(current)) or (temp is not None and temp >= 75) or (ram is not None and ram >= 92)
+    warn = (temp is not None and temp >= 65) or (ram is not None and ram >= 75)
+    # Known actual faults retain priority even if another observation is missing.
+    if bad:
+        tone, status = "bad", "Raspberry Pi kritisch"
+    elif warn:
+        tone, status = "warn", "Raspberry Pi beobachten"
+    elif not trustworthy:
+        tone = "warn"
+        status = "Throttling-Status nicht aktuell" if stale else "Throttling-Status nicht verfügbar"
+    elif temp is None or ram is None:
+        tone, status = "warn", "Ressourcendaten unvollständig"
+    else:
+        tone, status = "ok", "Raspberry Pi unauffällig"
+    return {"tone": tone, "status": status, "throttling_fresh": trustworthy, "throttling_stale": stale}
+
+
+def _selected_telemetry_diagnostics(s, *, soc_current, power_current):
+    """Small, explicitly selected source view; no transport-based inference."""
+    result = {}
+    for label, source_key, age_key, current in (
+        ("soc", "zendure_soc_source", "last_soc_update_age_seconds", soc_current),
+        ("ac", "zendure_ac_source", "actual_zendure_power_age_s", power_current),
+    ):
+        source = s.get(source_key)
+        allowed = ("MQTT", "Lokale API", "MQTT + Lokale API") if label == "ac" else ("MQTT", "Lokale API")
+        age = _safe_float(s.get(age_key))
+        known = source in allowed
+        result[label] = {"source": source if known else "UNKNOWN",
+                         "age_s": age if age is not None and 0 <= age < float("inf") else None,
+                         "current": bool(known and current and age is not None and 0 <= age < float("inf"))}
+    return result
+
+
+def _readback_diagnostics(s):
+    """Expose bounded normalized observations only, not raw payloads or trust."""
+    raw = s.get("zendure_command_readback_evidence")
+    raw = raw if isinstance(raw, dict) else {}
+    quality = raw.get("quality")
+    if quality not in ("INCOMPLETE", "MIXED", "CONFLICT", "MQTT_COMPLETE", "HTTP_COMPLETE", "BOTH_COMPLETE_AGREE"):
+        quality = "UNKNOWN"
+    props = raw.get("properties") if isinstance(raw.get("properties"), dict) else {}
+    result = {}
+    selected = s.get("zendure_command_selected_observations")
+    selected = selected if isinstance(selected, dict) else {}
+    for prop in READBACK_PROPERTIES:
+        record = props.get(prop)
+        record = record if isinstance(record, dict) else {}
+        samples = record.get("sources") if isinstance(record.get("sources"), dict) else {}
+        out = {}
+        for source in READBACK_SOURCES:
+            obs = samples.get(source)
+            if not isinstance(obs, dict):
+                continue
+            value = obs.get("value")
+            if not (type(value) is int or (prop == "acMode" and value in ("Input mode", "Output mode"))):
+                value = None
+            age = _safe_float(obs.get("age_s"))
+            generation = obs.get("generation")
+            out[source] = {"value": value, "age_s": age if age is not None and 0 <= age < float("inf") else None,
+                           "generation": generation if type(generation) is int else None,
+                           "retained": obs.get("retained") is True, "identity_bound": obs.get("identity_bound") is True,
+                           "valid": obs.get("valid") is True and value is not None,
+                           "fresh_observation": obs.get("fresh_observation") is True and value is not None}
+        sel = selected.get(prop)
+        sel = sel if isinstance(sel, dict) else {}
+        selected_source = sel.get("source")
+        qualification = sel.get("qualification")
+        age = _safe_float(sel.get("age_s"))
+        result[prop] = {"sources": out, "conflict": record.get("conflict") is True,
+                        "selected": {"source": selected_source if selected_source in READBACK_SOURCES else "UNKNOWN",
+                                     "age_s": age if age is not None and 0 <= age < float("inf") else None,
+                                     "qualification": qualification if qualification in ("CURRENT", "CONFLICT", "NOT_CURRENT_OR_UNBOUND") else "NOT_CURRENT_OR_UNBOUND"}}
+    limit = _safe_float(raw.get("max_age_s"))
+    return {"quality": quality, "properties": result,
+            "conflicts": [p for p in READBACK_PROPERTIES if result[p]["conflict"]],
+            "max_age_s": limit if limit is not None and 0 <= limit < float("inf") else None,
+            "diagnostic_only": True}
+
+
+def _storage_source_text(s: Dict[str, Any], *, soc_current: bool, power_current: bool) -> str:
+    # The common transport/fallback label is not selected-source evidence.
+    return zendure_source_summary(s.get("zendure_soc_source"), soc_current,
+                                  s.get("zendure_ac_source"), power_current)
 
 
 def _soc_ring_html(label: str, soc: Any, cfg: Dict[str, Any], subtitle: str = "") -> str:
@@ -4205,19 +4523,24 @@ def _status_unit_state(actual: Any, target: Any, soc: Any, cfg: Dict[str, Any]) 
     soc_f = _safe_float(soc)
     max_soc = _safe_float(cfg.get("MAX_SOC_PERCENT")) or 99
     min_soc = _safe_float(cfg.get("MIN_SOC_PERCENT")) or 15
-    if soc_f is not None and soc_f >= max_soc:
-        return "voll"
     if soc_f is not None and soc_f <= min_soc:
         return "Min-SOC erreicht"
-    if actual_f is not None and actual_f > 50:
+    rounded = round(actual_f) if actual_f is not None else None
+    if rounded is None:
+        return "nicht verfügbar"
+    if rounded > 30:
         return "lädt"
-    if actual_f is not None and actual_f < -50:
+    if rounded < -30:
         return "entlädt"
     if target_f is not None and target_f > 50:
         return "hält / Ladeziel noch nicht wirksam"
     if target_f is not None and target_f < -50:
         return "hält / Entladeziel noch nicht wirksam"
-    return "neutral"
+    if rounded == 0 and soc_f == 100:
+        return "voll"
+    if rounded == 0 and max_soc < 100 and soc_f is not None and soc_f >= max_soc:
+        return "Max-SoC erreicht"
+    return "neutral" if rounded == 0 else "nahe neutral"
 
 
 def _status_unit_tone(soc: Any, cfg: Dict[str, Any], *, valid: bool = True) -> str:
@@ -4283,6 +4606,54 @@ def _status_units(cfg: Dict[str, Any], s: Dict[str, Any], target: Any, actual: A
     return units
 
 
+def _mqtt_recovery_diagnostics(s, events):
+    """Present current continuity separately from the journal's incident lifecycle.
+
+    Neither a resolved event, fallback data, nor broker connectivity is a
+    stable-recovery authority. Never expose the opaque window token here.
+    """
+    raw = s.get("zendure_mqtt_recovery")
+    raw = raw if isinstance(raw, dict) else {}
+    def age(key):
+        v = raw.get(key)
+        return v if type(v) in (int, float) and math.isfinite(v) and v >= 0 else None
+    duration, required, critical_age = (age(k) for k in ("continuous_s", "required_s", "critical_age_s"))
+    counts = raw.get("distinct_group_observations_min2")
+    counts = counts if isinstance(counts, dict) else {}
+    counts = {g: counts.get(g) if type(counts.get(g)) is int and 0 <= counts[g] <= 2 else None
+              for g in ("soc", "headunit_power")}
+    current = mqtt_current_diagnostic_evidence(s)
+    complete = (required is not None and required > 0 and duration is not None and critical_age is not None
+                and critical_age <= required and all(v in (1, 2) for v in counts.values()))
+    phase = "UNKNOWN"
+    if raw.get("diagnostic_only") is True:
+        if current is False:
+            phase = "NOT_CURRENT"
+        elif (current is True and raw.get("phase") == "STABLE" and raw.get("stable") is True and complete
+              and duration >= required and all(v == 2 for v in counts.values())):
+            phase = "STABLE"
+        elif current is True and raw.get("phase") == "RECEIVING" and raw.get("stable") is False and complete:
+            phase = "RECEIVING"
+    labels = {"NOT_CURRENT": "Kein aktueller Live-Nachweis", "RECEIVING": "Wiederempfang · Prüfung läuft",
+              "STABLE": "Stabil bestätigt", "UNKNOWN": "Stabilität nicht belegt"}
+    incidents = [e for e in (events or []) if e.get("event_type") == "zendure_telemetry"]
+    incident = ("OPEN" if any(e.get("status") == "open" for e in incidents) else
+                "RESOLVED" if any(e.get("status") == "resolved" for e in incidents) else "UNKNOWN")
+    incident_text = {"OPEN": "Incident offen", "RESOLVED": "Letzter Incident aufgelöst", "UNKNOWN": "Kein Incidentnachweis im Journal"}[incident]
+    reason = raw.get("reason")
+    reasons = {"NO_CONTINUOUS_LIVE_EVIDENCE": "Noch kein kontinuierlicher Live-Nachweis",
+               "CONTEXT_RESET": "Kommunikationskontext zurückgesetzt", "CONTEXT_CHANGED": "Kommunikationskontext geändert",
+               "DISCONNECTED": "Broker nicht verbunden", "INVALID_REQUIRED_PROPERTY": "Kritische Property ungültig",
+               "CRITICAL_GROUP_GAP": "Beobachtungslücke", "CRITICAL_GROUP_NOT_CURRENT": "Kritische Gruppen nicht aktuell",
+               "CONTINUOUS_LIVE_OBSERVATION": "Kontinuierlicher Live-Empfang wird geprüft", "STABLE_LIVE_WINDOW": "Stabilitätsfenster erfüllt"}
+    reason_text = reasons.get(reason, "Kein belastbarer Nachweis") if isinstance(reason, str) else "Kein belastbarer Nachweis"
+    if phase != "STABLE" and reason == "STABLE_LIVE_WINDOW":
+        reason_text = "Stabilitätsnachweis nicht konsistent mit aktuellem Status"
+    return {"phase": phase, "label": labels[phase], "stable": phase == "STABLE", "continuous_s": duration,
+            "required_s": required, "critical_age_s": critical_age, "distinct_group_observations_min2": counts,
+            "reason_text": reason_text, "incident_status": incident, "incident_text": incident_text, "diagnostic_only": True}
+
+
 def _zendure_mqtt_public_status(value: Any) -> tuple[str, str]:
     raw = str(value or "").strip().upper()
     mapping = {
@@ -4297,6 +4668,57 @@ def _zendure_mqtt_public_status(value: Any) -> tuple[str, str]:
     if not raw:
         return "Noch keine Daten", "unknown"
     return "Status unbekannt", "unknown"
+
+
+def _diagnostic_summary(*, rule_tone, broker_connected, mqtt_tone, recovery_phase,
+                        api_tone, api_worker_enabled, identity_status, selected, transport,
+                        readback, command_complete, effect_tone, effect_raw, cycle_slow_warning):
+    """Display-only aggregate of independently assessed axes, never a control gate.
+
+    Optional disabled/diagnostic-only HTTP is not a required background path.
+    Unknown evidence is not positive, and broker connection is not device freshness.
+    """
+    severity = {"ok": 0, "unknown": 1, "warn": 2, "bad": 3}
+    def tone(value):
+        return value if value in severity else "unknown"
+    def worst(*values):
+        return max((tone(v) for v in values), key=severity.__getitem__)
+    mqtt = worst("ok" if broker_connected else "bad", mqtt_tone)
+    if mqtt == "ok" and recovery_phase != "STABLE":
+        mqtt = "warn" if recovery_phase == "RECEIVING" else "unknown"
+    api = tone(api_tone)
+    if api_worker_enabled and api == "ok" and identity_status != "MATCHED":
+        api = "unknown" if identity_status == "UNKNOWN" else "warn"
+    idle_effect = str(effect_raw or "").strip().lower() in {"no_command", "none", "command_idle"}
+    chain = {"rule": tone(rule_tone), "mqtt": mqtt, "api": api,
+             "effect": "unknown" if idle_effect else tone(effect_tone)}
+    # Idle is not a failed or positively confirmed physical effect. These
+    # additional axes must not disappear behind green transport indicators.
+    axes = {"Regelzyklus": chain["rule"], "MQTT-Broker / Gerätegruppen": mqtt}
+    if not idle_effect:
+        axes["Kommandowirkung"] = chain["effect"]
+    if api_worker_enabled:
+        axes["Lokale API"] = api
+    for key, label in (("soc", "Selektierter SOC"), ("ac", "Selektierte AC-Leistung")):
+        obs = selected.get(key, {})
+        axes[label] = "ok" if obs.get("current") is True else ("unknown" if obs.get("source") == "UNKNOWN" else "warn")
+    axes["Commandtransport"] = ("ok" if all(transport.get(k) is True for k in ("available", "fresh", "valid")) else "warn")
+    quality = readback.get("quality")
+    axes["Command-Readback"] = ("warn" if readback.get("conflicts") or quality == "CONFLICT" else
+        "ok" if command_complete and quality in {"MQTT_COMPLETE", "HTTP_COMPLETE", "BOTH_COMPLETE_AGREE", "MIXED"} else
+        "unknown" if quality == "UNKNOWN" else "warn")
+    result = worst(*axes.values())
+    if cycle_slow_warning:
+        result = "bad"
+        text = "Aktiver Controller-Durchlauf überschreitet die Slow-Cycle-Warnschwelle"
+    else:
+        text = {"ok": "Controller und Schnittstellen aktuell", "unknown": "Diagnose nicht vollständig belegt",
+                "warn": "Controller oder Schnittstelle eingeschränkt", "bad": "Controller oder Schnittstelle gestört"}[result]
+    reasons = [f"{label}: { {'unknown': 'nicht belegt', 'warn': 'eingeschränkt', 'bad': 'gestört'}[value]}"
+               for label, value in axes.items() if value != "ok"]
+    if cycle_slow_warning:
+        reasons.append(text)
+    return {"chain": chain, "tone": result, "text": text, "reasons": reasons}
 
 
 def _command_effect_public_status(value: Any) -> tuple[str, str]:
@@ -4514,7 +4936,9 @@ def _primary_storage_present(cfg: Dict[str, Any], s: Optional[Dict[str, Any]] = 
     return True
 
 
-def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
+                              events: Optional[List[Dict[str, Any]]] = None,
+                              full_soc_observed_epoch: Optional[float] = None) -> Dict[str, Any]:
     target = _first_snapshot_value(s, "zendure_target_signed_power", "current_target_power")
     if target is None:
         inp = _safe_float(_first_snapshot_value(s, "last_input_power")) or 0
@@ -4546,16 +4970,17 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     grid_valid = bool(s.get("grid_power_valid")) and grid is not None
     if not grid_valid:
         grid_status, grid_tone = "nicht bewertbar", "unknown"
-    elif grid > 500:
-        grid_status, grid_tone = "Bezug aus Netz", "bad"
     elif grid > 50:
-        grid_status, grid_tone = "Bezug aus Netz", "warn"
+        grid_status, grid_tone = "Bezug aus Netz", "warn"  # orange, never red for ordinary import
     elif grid < -50:
         grid_status, grid_tone = "Einspeisung / Export", "ok"
     else:
-        grid_status, grid_tone = "ausgeglichen", "ok"
+        grid_status, grid_tone = "ausgeglichen", "neutral"
     grid_age = _safe_float(s.get("grid_power_age_seconds"))
-    grid_freshness = "aktuell" if grid_valid and (grid_age is None or grid_age <= 3) else (f"verzögert, {int(grid_age)} s" if grid_valid and grid_age is not None else "nicht aktuell")
+    grid_fresh = bool(grid_valid and (grid_age is None or 0 <= grid_age <= 3))
+    grid_freshness = "aktuell" if grid_fresh else (f"verzögert, {int(grid_age)} s" if grid_valid and grid_age is not None else "nicht aktuell")
+    # Distinct, independently derived source health: direction is not a fault.
+    grid_source_tone = "ok" if grid_fresh else ("warn" if grid_valid else "unknown")
 
     primary_present = _primary_storage_present(cfg, s)
     warnings: List[str] = []
@@ -4586,13 +5011,14 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     command_warning_title = "Zendure-Warnung"
     mqtt_overall = str(s.get("zendure_mqtt_overall_status") or "").upper()
     mqtt_live_confirmed = bool(s.get("zendure_mqtt_live_confirmed", s.get("zendure_live_confirmed", True)))
-    mqtt_resave_required = (
+    mqtt_guidance_needed = (
         ("RETAINED_ONLY" in mqtt_overall)
         or ("AFTER_BROKER_RESTART_NO_LIVE" in mqtt_overall)
         or ("NO_LIVE" in mqtt_overall and not mqtt_live_confirmed)
+        or (bool(s.get("mqtt_connected")) and mqtt_overall in {"ZENDURE_MQTT_STALE", "ZENDURE_MQTT_PARTIAL_STALE"})
     )
-    if mqtt_resave_required:
-        warnings.append("Zendure Live-Status fehlt: MQTT in der Zendure-App erneut speichern/aktivieren")
+    if mqtt_guidance_needed:
+        warnings.append("Zendure Live-Status fehlt oder ist unvollständig: Ursache nicht belegt")
     if s.get("command_not_effective_active"):
         command_warning_title = "Sollwertwirkung prüfen"
         command_warning = str(s.get("command_not_effective_reason") or "Sollwert nicht wirksam: Ziel und Istleistung stimmen nicht plausibel überein.")
@@ -4608,11 +5034,30 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     elif s.get("command_uncertain_mqtt_active"):
         command_warning_title = "MQTT-Zustand unsicher"
         command_warning = str(s.get("command_uncertain_mqtt_reason") or "Letzter aktiver Sollwert wurde bei unsicherem Zendure-MQTT-Zustand gesendet.")
-    elif mqtt_resave_required:
+    elif mqtt_guidance_needed:
         command_warning_title = "Zendure Live-Status fehlt"
-        command_warning = "Zendure Live-Status fehlt. MQTT in der Zendure-App erneut speichern/aktivieren; ZEC synchronisiert den aktiven Sollwert nach der Recovery erneut."
+        command_warning = "Zendure Live-Status fehlt oder ist unvollständig. " + _mqtt_recovery_guidance(bool(s.get("mqtt_connected")))
 
+    soc_age = _safe_float(s.get("last_soc_update_age_seconds"))
+    soc_explicitly_valid = bool(s.get("soc_valid", True) and s.get("soc_fresh", True))
+    zendure_soc_current = bool(soc_explicitly_valid and (soc_age is None or
+        0 <= soc_age <= (_safe_float(cfg.get("SOC_STALE_TIMEOUT_SECONDS")) or 90)))
+    power_age = _safe_float(s.get("actual_zendure_power_age_s"))
+    power_current = bool(actual is not None and (power_age is None or
+        0 <= power_age <= (_safe_float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS")) or 15)))
+    if s.get("zendure_ac_live_admission_seen"):
+        power_current = bool(power_current and s.get("actual_zendure_power_valid")
+                             and power_age is not None and s.get("zendure_ac_source") in
+                             {"MQTT", "Lokale API", "MQTT + Lokale API"})
     units = _status_units(cfg, s, target, actual)
+    if len(units) == 1:
+        # Single-unit aggregated SOC shares the control-state's freshness.
+        if not zendure_soc_current:
+            units[0]["soc"] = None
+            units[0]["tone"] = "unknown"
+        if not power_current and units[0]["state_text"] in {
+                "lädt", "entlädt", "neutral", "nahe neutral", "voll", "Max-SoC erreicht", "nicht verfügbar"}:
+            units[0]["state_text"] = "nicht aktuell" if power_age is not None else "nicht verfügbar"
     weighted_num = 0.0
     weighted_den = 0.0
     for unit in units:
@@ -4622,6 +5067,8 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             weighted_num += cap * soc
             weighted_den += cap
     system_soc = weighted_num / weighted_den if weighted_den > 0 else (_safe_float(units[0].get("soc")) if len(units) == 1 else None)
+    if len(units) == 1 and not zendure_soc_current:
+        system_soc = None
     max_soc = _safe_float(cfg.get("MAX_SOC_PERCENT")) or 99
     min_soc = _safe_float(cfg.get("MIN_SOC_PERCENT"))
     zendure_capacity_kwh = weighted_den if weighted_den > 0 else None
@@ -4642,6 +5089,11 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
         min_soc_percent=min_soc,
         max_soc_percent=max_soc,
     )
+    zendure_remaining_pair = _remaining_energy_pair(
+        soc_percent=system_soc, capacity_kwh=zendure_capacity_kwh,
+        min_soc_percent=min_soc, max_soc_percent=max_soc,
+        soc_valid=zendure_soc_current and system_soc is not None,
+    )
     # Explicitly show *both* known ZEC limits, independent of direction.
     # These are ZEC limits, not unverified Zendure-app/BMS boundaries.
     zendure_limit_pair = f"{_zec_num(max_soc, '%')} / {_zec_num(min_soc, '%')}"
@@ -4660,18 +5112,21 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     ))
     primary_valid = bool(s.get("second_battery_data_valid", s.get("second_battery_data_available", primary_soc is not None)))
     primary_fresh = bool(s.get("second_battery_data_fresh", primary_valid))
-    if primary_power is None:
+    primary_soc_current = primary_valid and primary_fresh and primary_soc is not None and 0 <= primary_soc <= 100
+    if not primary_valid or not primary_fresh:
+        primary_status = "nicht aktuell"
+    elif primary_power is None:
         primary_status = "nicht verfügbar"
-    elif primary_power > 1500:
+    elif round(primary_power) > 1500:
         primary_status = "lädt stark"
-    elif primary_power > 50:
+    elif round(primary_power) > 30:
         primary_status = "lädt"
-    elif primary_power < -50:
+    elif round(primary_power) < -30:
         primary_status = "trägt Hauslast"
-    elif primary_soc is not None and primary_soc >= 99:
-        primary_status = "voll / idle"
+    elif round(primary_power) == 0 and primary_soc_current and primary_soc == 100:
+        primary_status = "voll"
     else:
-        primary_status = "nahe neutral"
+        primary_status = "neutral" if round(primary_power) == 0 else "nahe neutral"
     harmony = "Speicherstrategie: Primärspeicher hat Vorrang"
     if bool(s.get("rest_surplus_harvest_active")):
         hreason = str(s.get("rest_surplus_harvest_reason") or "")
@@ -4705,8 +5160,12 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
         harvest_calculation = f"Inkrementeller Fallback · physische Referenz nicht bestätigt · {fallback_reason}"
     else:
         harvest_calculation = "nicht aktiv"
-    primary_tone = _status_unit_tone(primary_soc, cfg, valid=primary_valid and primary_fresh)
+    primary_tone = _status_unit_tone(primary_soc, cfg, valid=primary_soc_current)
     primary_age = _safe_float(_first_snapshot_value(s, "second_battery_data_age_seconds", "last_sma_battery_update_age_seconds"))
+    if primary_age is not None and (primary_age < 0 or primary_age >
+            (_safe_float(cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS")) or 30)):
+        primary_soc_current = False
+        primary_status = "nicht aktuell"
     primary_freshness = "aktuell" if primary_valid and primary_fresh and (primary_age is None or primary_age <= 10) else (f"verzögert, {int(primary_age)} s" if primary_valid and primary_age is not None else "nicht aktuell")
     discharge_floor_supported = bool(s.get("primary_storage_current_discharge_floor_supported"))
     discharge_floor = _safe_float(s.get("primary_storage_current_discharge_floor_soc_percent"))
@@ -4755,6 +5214,11 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
         signed_power_w=primary_power,
         min_soc_percent=primary_lower_soc,
         max_soc_percent=primary_upper_soc,
+    )
+    primary_remaining_pair = _remaining_energy_pair(
+        soc_percent=primary_soc, capacity_kwh=primary_capacity_kwh,
+        min_soc_percent=primary_lower_soc, max_soc_percent=primary_upper_soc,
+        soc_valid=primary_soc_current,
     )
     if primary_soc is not None and not primary_remaining.get("visible"):
         # The directional remaining value is unknown, not 0 and not 100-SOC.
@@ -4813,7 +5277,7 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
         api_diagnostics_enabled = api_worker_enabled
     api_enabled = api_worker_enabled or api_diagnostics_enabled
     if api_worker_enabled:
-        api_mode = "Fallback-only" if bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True)) else "Aktive Telemetriequelle"
+        api_mode = "Fallback-only" if bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True)) else "HTTP-Telemetrie bevorzugt"
     elif api_diagnostics_enabled:
         api_mode = "Nur Diagnose"
     else:
@@ -4831,6 +5295,15 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     api_error_code = str(s.get("zendure_local_api_latest_error_code") or "NONE")
     telemetry_source = str(s.get("zendure_telemetry_source") or "").strip()
     fallback_active = bool(s.get("zendure_local_api_fallback_active"))
+    selected_telemetry = _selected_telemetry_diagnostics(s, soc_current=zendure_soc_current and system_soc is not None,
+                                                        power_current=power_current)
+    selected_api = [key for key, item in selected_telemetry.items()
+                    if item["current"] and item["source"] in ("Lokale API", "MQTT + Lokale API")]
+    selected_mqtt = [key for key, item in selected_telemetry.items()
+                     if item["current"] and item["source"] in ("MQTT", "MQTT + Lokale API")]
+    identity_status = s.get("zendure_local_api_identity_status")
+    if identity_status not in ("NO_REPORT", "EXPECTED_ID_MISSING", "REPORTED_ID_MISSING_OR_INVALID", "DEVICE_ID_MISMATCH", "MATCHED"):
+        identity_status = "UNKNOWN"
     if not api_enabled:
         api_text, api_tone = "Deaktiviert", "unknown"
     elif not api_worker_enabled:
@@ -4848,14 +5321,21 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     else:
         api_text, api_tone = "Hintergrundworker startet", "unknown"
     if api_worker_enabled and api_snapshot_valid and not api_snapshot_stale:
-        if fallback_active or "api" in telemetry_source.lower():
+        if len(selected_api) == 2 and not selected_mqtt:
             api_source_text = "API liefert aktive Telemetrie"
-        elif bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True)):
-            api_source_text = "MQTT ist Primärquelle"
+        elif selected_api:
+            api_source_text = "API liefert Teile der aktiven Telemetrie"
+        elif len(selected_mqtt) == 2:
+            api_source_text = ("MQTT ist Primärquelle" if bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True))
+                               else "MQTT aktuell ausgewählt")
+        elif selected_mqtt:
+            api_source_text = "MQTT teilweise aktuell ausgewählt"
         else:
-            api_source_text = "API steht als Telemetriequelle bereit"
+            api_source_text = "Keine aktuelle Auswahl belegt"
         if api_worker_state == "BACKOFF":
             api_text = f"Snapshot aktuell · Worker im Backoff · {api_source_text}"
+        elif api_worker_state in {"STOPPING", "STOPPED"}:
+            api_text = f"Hintergrundworker gestoppt · letzter Snapshot aktuell · {api_source_text}"
         else:
             api_text = f"Snapshot aktuell · {api_source_text}"
     api_success_text = (
@@ -4957,11 +5437,19 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     if not analysis_available:
         technical_restrictions.append("Analyse-/Replay-Service nicht erreichbar")
     throttling = metrics.get("throttling") or {}
-    current_throttle = throttling.get("current") or []
-    historic_throttle = throttling.get("historic") or []
-    resource_tone = "bad" if current_throttle or ((metrics.get("temperature_c") or 0) >= 75) or ((metrics.get("ram_used_percent") or 0) >= 92) else ("warn" if historic_throttle or ((metrics.get("temperature_c") or 0) >= 65) or ((metrics.get("ram_used_percent") or 0) >= 75) else "ok")
+    resource_health = _resource_health_view(metrics)
+    resource_tone = resource_health["tone"]
     base_warning_count = len(warnings)
     event_rows = events if events is not None else read_recent_events(cfg, days=2, limit=250)
+    mqtt_recovery = _mqtt_recovery_diagnostics(s, event_rows)
+    # Keep established fault categories (retained-only, partial, restart);
+    # only qualify the formerly generic positive label with recovery evidence.
+    if s.get("zendure_mqtt_overall_status") == "ZENDURE_MQTT_OK":
+        mqtt_public = mqtt_recovery["label"]
+        if mqtt_recovery["phase"] == "NOT_CURRENT":
+            mqtt_tone = "warn"
+        elif mqtt_recovery["phase"] == "UNKNOWN":
+            mqtt_tone = "unknown"
     open_events = [e for e in event_rows if e.get("status") == "open"]
     active_event_rows = [
         e for e in open_events
@@ -5017,6 +5505,10 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     except (KeyError, TypeError, ValueError, OverflowError):
         care_calendar_active = False
     care_show = bool(care_failure_count or care_calendar_active or care_active or care_dispatched)
+    # B01: enabled-Care view only. Observation itself is independent of Care,
+    # and unknown history never becomes a synthetic "0 days" measurement.
+    full_soc_line = (full_soc_age_text(full_soc_observed_epoch)
+                     if bool(cfg.get("BATTERY_CARE_ENABLED")) and care_show else "")
     if care_failure_count:
         care_title = "Ladung nicht wirksam"
         care_tone = "bad"
@@ -5038,6 +5530,18 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
                        else "Schutzstatus nicht bestätigt")
     else:
         care_title, care_tone, care_detail = "", "unknown", ""
+    command_transport = {"available": s.get("mqtt_command_path_available") is True,
+                         "fresh": s.get("mqtt_command_path_fresh") is True,
+                         "valid": s.get("mqtt_command_path_valid") is True,
+                         "age_s": s.get("mqtt_command_path_age_seconds")}
+    readback_diagnostics = _readback_diagnostics(s)
+    diagnostic_summary = _diagnostic_summary(
+        rule_tone=cycle_rule_tone, broker_connected=s.get("mqtt_connected") is True,
+        mqtt_tone=mqtt_tone, recovery_phase=mqtt_recovery["phase"], api_tone=api_tone,
+        api_worker_enabled=api_worker_enabled, identity_status=identity_status,
+        selected=selected_telemetry, transport=command_transport, readback=readback_diagnostics,
+        command_complete=bool(s.get("zendure_command_state_complete")), effect_tone=effect_tone, effect_raw=effect_raw,
+        cycle_slow_warning=cycle_slow_warning)
     if mode == "SAFE_STATE":
         status_kind = "bad"
         system_status = "Safe-State"
@@ -5047,6 +5551,11 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
     elif active_warning_group_count:
         status_kind = "warn"
         system_status = f"Warnung {active_warning_group_count}"
+    elif diagnostic_summary["tone"] != "ok":
+        # Diagnostic uncertainty is not a safety-state or an error incident.
+        status_kind = "warn"
+        system_status = "Diagnose unvollständig" if diagnostic_summary["tone"] == "unknown" else "Diagnose eingeschränkt"
+        warnings.extend(diagnostic_summary["reasons"])
     else:
         status_kind = "ok"
         system_status = "System OK"
@@ -5072,13 +5581,14 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             "status": grid_status,
             "valid": grid_valid,
             "tone": grid_tone,
+            "source_tone": grid_source_tone,
             "source": source_name,
             "freshness_text": grid_freshness,
             "age": grid_age,
         },
         "mode": {
             "mode": mode,
-            "text": _mode_public_text(mode, target),
+            "text": _mode_public_text(mode, target, s),
             "target": _signed_power_phrase(target),
             "target_raw": target,
             "target_label": "Wirksames Ziel" if show_fixed_limit else "Ziel",
@@ -5095,9 +5605,14 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
         },
         "zendure": {
             "soc": system_soc,
+            "soc_valid": bool(system_soc is not None and 0 <= system_soc <= 100),
             "system_soc_text": f"{_zec_num(system_soc, '%')} gewichtet" if len(units) > 1 and system_soc is not None else _zec_num(system_soc, "%"),
-            "actual": _zec_num(actual, signed=True),
-            "actual_raw": actual,
+            "actual": _zec_num(actual, signed=True) if power_current else ("nicht aktuell" if power_age is not None else "—"),
+            "actual_raw": actual if power_current else None,
+            "remaining_pair": zendure_remaining_pair,
+            "capacity_kwh": zendure_capacity_kwh,
+            "soc_min_percent": min_soc,
+            "soc_max_percent": max_soc,
             "remaining": zendure_remaining.get("kwh"),
             "remaining_percent_points": zendure_remaining.get("percent_points"),
             "remaining_visible": zendure_remaining.get("visible"),
@@ -5107,17 +5622,21 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             "soc_limit_text": zendure_limit_pair,
             "max_soc_text": _zec_num(max_soc, "%"),
             "power_meter_visible": zendure_power_meter.get("visible"),
+            "power_meter_max_charge_w": cfg.get("MAX_CHARGE_POWER_W"),
+            "power_meter_max_discharge_w": cfg.get("MAX_DISCHARGE_POWER_W"),
             "power_meter_direction": zendure_power_meter.get("direction"),
             "power_meter_percent": zendure_power_meter.get("percent"),
             "power_meter_max_w": zendure_power_meter.get("max_w"),
             "power_meter_text": zendure_power_meter.get("text"),
-            "source": _storage_source_text(s),
+            "source": _storage_source_text(s, soc_current=zendure_soc_current and system_soc is not None,
+                                           power_current=power_current),
             "unit_count": len(units),
             "units": units,
             "command_warning": command_warning,
             "command_warning_title": command_warning_title,
             "care": {"visible": care_show, "title": care_title,
                      "detail": care_detail, "tone": care_tone,
+                     "full_soc_line": full_soc_line,
                      "dispatch_w": (int(s.get("care_dispatched_target_w") or 0)
                                     if care_dispatched else 0)},
             "tone": zendure_tone,
@@ -5125,9 +5644,13 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
         "primary": {
             "present": primary_present,
             "name": second_battery_name(cfg) if primary_present else "",
-            "soc": primary_soc if primary_present else None,
-            "actual": _zec_num(primary_power, signed=True) if primary_present else "nicht konfiguriert",
-            "actual_raw": primary_power if primary_present else None,
+            "soc": primary_soc if primary_present and primary_soc_current else None,
+            "soc_valid": bool(primary_present and primary_soc_current),
+            "soc_min_percent": primary_lower_soc if primary_present else None,
+            "soc_max_percent": primary_upper_soc if primary_present else None,
+            "remaining_pair": primary_remaining_pair if primary_present else None,
+            "actual": (_zec_num(primary_power, signed=True) if primary_fresh and primary_power is not None else "—") if primary_present else "nicht konfiguriert",
+            "actual_raw": primary_power if primary_present and primary_fresh else None,
             "status": primary_status if primary_present else "nicht konfiguriert",
             "line": harmony if primary_present else "",
             "harvest_calculation": harvest_calculation if primary_present else "",
@@ -5165,6 +5688,8 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             "soc_limit_label": "Lade-/Entladegrenze" if primary_present else "",
             "soc_limit_text": primary_limit_pair if primary_present else "",
             "power_meter_visible": bool(primary_present and primary_power_meter.get("visible")),
+            "power_meter_max_charge_w": cfg.get("SECOND_BATTERY_MAX_CHARGE_POWER_W") if primary_present else None,
+            "power_meter_max_discharge_w": cfg.get("SECOND_BATTERY_MAX_DISCHARGE_POWER_W") if primary_present else None,
             "power_meter_direction": primary_power_meter.get("direction") if primary_present else "neutral",
             "power_meter_percent": primary_power_meter.get("percent") if primary_present else 0.0,
             "power_meter_max_w": primary_power_meter.get("max_w") if primary_present else None,
@@ -5217,8 +5742,10 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             "load": metrics.get("load"),
             "system_uptime_s": metrics.get("system_uptime_s"),
             "throttling": throttling,
+            "throttling_fresh": resource_health["throttling_fresh"],
+            "throttling_stale": resource_health["throttling_stale"],
             "tone": resource_tone,
-            "status": "Raspberry Pi unauffällig" if resource_tone == "ok" else ("Raspberry Pi beobachten" if resource_tone == "warn" else "Raspberry Pi kritisch"),
+            "status": resource_health["status"],
         },
         "diag": {
             "rule": cycle_rule,
@@ -5229,6 +5756,8 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             "mqtt": mqtt_public,
             "mqtt_tone": mqtt_tone,
             "mqtt_raw": s.get("zendure_mqtt_overall_status") or "",
+            "mqtt_recovery": mqtt_recovery,
+            "manufacturer_soc_status": manufacturer_soc_diagnostic_view(s.get("manufacturer_soc_status")),
             "api": api_text,
             "api_tone": api_tone,
             "api_mode": api_mode,
@@ -5248,6 +5777,12 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *, events:
             "api_error_code": api_error_code,
             "api_telemetry_source": telemetry_source or "—",
             "api_fallback_active": fallback_active,
+            "selected_telemetry": selected_telemetry,
+            "api_selected_current": selected_api,
+            "api_identity_status": identity_status,
+            "command_transport": command_transport,
+            "readback_evidence": readback_diagnostics,
+            "diagnostic_summary": diagnostic_summary,
             "effect": effect_public,
             "effect_tone": effect_tone,
             "effect_raw": effect_raw,
@@ -5320,10 +5855,32 @@ _STORAGE_DAY_HISTORY_TTL_S = 6 * 60 * 60
 _storage_day_lock = threading.Lock()
 
 
+def _storage_day_live_soc_validity(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Optional[bool]:
+    """Qualify the live point using its own selected observation, not a number alone."""
+    value = _safe_float(snap.get("battery_soc"))
+    flag = historical_soc_validity(snap.get("soc_valid"), value)
+    observations = snap.get("zendure_soc_property_observations")
+    selected = observations.get("selected") if isinstance(observations, dict) else None
+    if flag is False:
+        return False
+    if not isinstance(selected, dict) or _safe_float(selected.get("value")) != value:
+        return None
+    if selected.get("current") is False:
+        return False
+    age = _safe_float(selected.get("age_s"))
+    limit = float(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90) or 90)
+    if age is not None and math.isfinite(age) and age > limit:
+        return False
+    if selected.get("current") is True and age is not None and 0 <= age <= limit and flag is True:
+        return True
+    return None
+
+
 def build_storage_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any], date: Optional[str] = None) -> Dict[str, Any]:
     day_start = _parse_day(date)
     day_end = day_start + timedelta(days=1)
-    today = datetime.now().date()
+    request_now = datetime.now()
+    today = request_now.date()
     if day_start.date() > today:
         day_start = datetime.combine(today, datetime.min.time())
         day_end = day_start + timedelta(days=1)
@@ -5398,6 +5955,39 @@ def build_storage_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any], dat
     day_role = "today" if is_today else "history"
     cache_key = f"{day_start.date().isoformat()}|storage-wp6-care24|{history_mode}|p{int(snapshot_primary_present)}|u{snapshot_unit_count}|{day_role}"
     now_epoch = time.time()
+    now_monotonic = time.monotonic()
+    def _with_live_point(base_payload: Dict[str, Any]) -> Dict[str, Any]:
+        # Cache only persisted history. A live point is a request snapshot, not
+        # a new device observation and never part of a later cache hit.
+        response = dict(base_payload)
+        points = [p for p in base_payload.get("points", []) if not p.get("live")]
+        if is_today:
+            now = request_now
+            minute = int((now - day_start).total_seconds() // 60)
+            if 0 <= minute <= 1440:
+                soc_valid = _storage_day_live_soc_validity(cfg, snap)
+                points.append({
+                    "minute": minute, "time": now.strftime("%H:%M"),
+                    "zendure_soc": snap.get("battery_soc"),
+                    "zendure_soc_valid": soc_valid,
+                    "zendure_soc_data_status": historical_soc_status(soc_valid),
+                    "zendure_unit_1_soc_valid": None,
+                    "zendure_unit_2_soc_valid": None,
+                    "zendure_unit_1_soc": (status_units or [{}])[0].get("soc"),
+                    "zendure_unit_2_soc": ((status_units + [{}, {}])[1].get("soc")),
+                    "primary_soc": snap.get("sma_battery_soc", snap.get("second_battery_soc_percent", snap.get("second_battery_soc"))) if response.get("primary_storage_present") else None,
+                    "zendure_power_w": snap.get("zendure_system_signed_power"),
+                    "primary_power_w": snap.get("sma_battery_power", snap.get("second_battery_power_w", snap.get("second_battery_power"))) if response.get("primary_storage_present") else None,
+                    "mode": snap.get("current_mode"), "reason": snap.get("control_reason"),
+                    "safe_state": snap.get("current_mode") == "SAFE_STATE",
+                    "night_window": snap.get("current_mode") == "NIGHT_DISCHARGE", "live": True,
+                })
+        points.sort(key=lambda x: x.get("minute", 0))
+        response["points"] = points
+        response["last_point_at"] = points[-1]["time"] if points else ""
+        return response
+
+
     ttl = _STORAGE_DAY_TODAY_TTL_S if is_today else _STORAGE_DAY_HISTORY_TTL_S
     with _storage_day_lock:
         # Historical tests/admin tools used clear()/legacy reset fields before
@@ -5418,20 +6008,23 @@ def build_storage_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any], dat
             entry = {
                 "payload": _storage_day_cache.get("payload"),
                 "built_epoch": float(_storage_day_cache.get("built_epoch") or 0),
+                "built_monotonic": _storage_day_cache.get("built_monotonic"),
             }
         if entry and entry.get("payload") and bool(entry.get("payload", {}).get("is_today")) != is_today:
             # A partial payload built while this date was "today" must never
             # become a six-hour historical cache entry after midnight.
             _storage_day_cache_entries.pop(cache_key, None)
             entry = None
-        if entry and entry.get("payload") and now_epoch - float(entry.get("built_epoch") or 0) < ttl:
+        built_monotonic = entry.get("built_monotonic") if entry else None
+        cache_age = now_monotonic - built_monotonic if isinstance(built_monotonic, (int, float)) else None
+        if entry and entry.get("payload") and cache_age is not None and 0 <= cache_age < ttl:
             _storage_day_cache_entries[cache_key] = entry
             _storage_day_cache_entries.move_to_end(cache_key)
             payload = dict(entry["payload"])
             payload["cache_status"] = "hit"
-            payload["cache_age_s"] = int(now_epoch - float(entry.get("built_epoch") or 0))
+            payload["cache_age_s"] = int(cache_age)
             payload["cache_entries"] = len(_storage_day_cache_entries)
-            return _decorate_with_historical_config(payload)
+            return _with_live_point(_decorate_with_historical_config(payload))
         if entry is not None:
             _storage_day_cache_entries.pop(cache_key, None)
 
@@ -5490,6 +6083,13 @@ def build_storage_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any], dat
                     points.append({
                         "minute": minute, "time": dt.strftime("%H:%M"),
                         "zendure_soc": pnt.get("soc"), "zendure_unit_1_soc": pnt.get("soc"),
+                        "zendure_soc_source": pnt.get("zendure_soc_source"),
+                        "zendure_actual_power_source": pnt.get("zendure_actual_power_source"),
+                        "zendure_actual_power_valid": pnt.get("zendure_actual_power_valid"),
+                        "zendure_soc_valid": pnt.get("soc_valid"),
+                        "zendure_soc_data_status": historical_soc_status(pnt.get("soc_valid")),
+                        "zendure_unit_1_soc_valid": pnt.get("soc_valid") if unit_count == 1 else None,
+                        "zendure_unit_2_soc_valid": None,
                         "zendure_unit_2_soc": pnt.get("zendure_unit_2_soc"),
                         "primary_soc": pnt.get("primary_soc") if primary_present else None,
                         "zendure_power_w": pnt.get("zendure_actual_power_w"),
@@ -5507,22 +6107,6 @@ def build_storage_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any], dat
         date_range = query_measurement_date_range(cfg)
         available_from = date_range.get("available_from") or available_from
 
-    if is_today:
-        now = datetime.now()
-        minute = int((now - day_start).total_seconds() // 60)
-        if 0 <= minute <= 1440:
-            points.append({
-                "minute": minute, "time": now.strftime("%H:%M"),
-                "zendure_soc": snap.get("battery_soc"),
-                "zendure_unit_1_soc": (status_units or [{}])[0].get("soc"),
-                "zendure_unit_2_soc": ((status_units + [{}, {}])[1].get("soc")),
-                "primary_soc": snap.get("sma_battery_soc", snap.get("second_battery_soc_percent", snap.get("second_battery_soc"))) if primary_present else None,
-                "zendure_power_w": snap.get("zendure_system_signed_power"),
-                "primary_power_w": snap.get("sma_battery_power", snap.get("second_battery_power_w", snap.get("second_battery_power"))) if primary_present else None,
-                "mode": snap.get("current_mode"), "reason": snap.get("control_reason"),
-                "safe_state": snap.get("current_mode") == "SAFE_STATE",
-                "night_window": snap.get("current_mode") == "NIGHT_DISCHARGE", "live": True,
-            })
     points = sorted(points, key=lambda x: x.get("minute", 0))
     complete = bool(is_today or (points and int(points[-1].get("minute", 0)) >= 1430))
     historical_primary_name = str(history_details.get("primary_storage_display_name") or "").strip()
@@ -5538,14 +6122,14 @@ def build_storage_soc_day_payload(cfg: Dict[str, Any], snap: Dict[str, Any], dat
         **history_details,
     }
     with _storage_day_lock:
-        cache_entry = {"payload": payload, "built_epoch": now_epoch}
+        cache_entry = {"payload": payload, "built_epoch": now_epoch, "built_monotonic": now_monotonic}
         _storage_day_cache_entries[cache_key] = cache_entry
         _storage_day_cache_entries.move_to_end(cache_key)
         while len(_storage_day_cache_entries) > _STORAGE_DAY_CACHE_MAX_ENTRIES:
             _storage_day_cache_entries.popitem(last=False)
-        _storage_day_cache.update({"key": cache_key, "payload": payload, "built_epoch": now_epoch})
+        _storage_day_cache.update({"key": cache_key, "payload": payload, "built_epoch": now_epoch, "built_monotonic": now_monotonic})
         payload["cache_entries"] = len(_storage_day_cache_entries)
-    return _decorate_with_historical_config(payload)
+    return _with_live_point(_decorate_with_historical_config(payload))
 
 def _status_info(title: str, text: str) -> str:
     return f'<button class="info-dot" data-tooltip="{html.escape(text, quote=True)}" aria-label="Info {html.escape(title)}">i</button>'
@@ -5672,13 +6256,15 @@ def build_status_page_rc2_legacy(cfg: Dict[str, Any], s: Dict[str, Any]) -> str:
     return page
 
 
-def build_status_page(cfg: Dict[str, Any], s: Dict[str, Any]) -> str:
+def build_status_page(cfg: Dict[str, Any], s: Dict[str, Any], *,
+                      full_soc_observed_epoch: Optional[float] = None) -> str:
     """Render the independently rebuilt V2 status page.
 
     The historical status-page markup is intentionally not reused.  Only the
     compact view model and the dedicated cached JSON endpoints are shared.
     """
-    payload = build_status_view_payload(cfg, s)
+    payload = build_status_view_payload(cfg, s,
+        full_soc_observed_epoch=full_soc_observed_epoch)
     port = int(cfg.get("REPLAY_WEB_PORT", 8090) or 8090)
     return render_status_page_v2(
         cfg,

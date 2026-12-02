@@ -4,19 +4,7 @@ import types
 
 import pytest
 
-# The controller test environment intentionally does not require the external
-# paho-mqtt package.  Install the same narrow import stub used by legacy tests.
-if "paho.mqtt.client" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.Client = object
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION1=1)
-    paho.mqtt = paho_mqtt
-    paho_mqtt.client = paho_client
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from measurement_v4 import build_v4_row
 from primary_storage_modbus import (

@@ -2,7 +2,6 @@ import time
 import unittest
 from pathlib import Path
 
-# Import test_operation_priority first; it installs the paho-mqtt test stub.
 from tests.test_operation_priority import DummyConfigManager, RecordingMqtt, OkShelly, NoopCsv, NoopZendureApi, NoopLogger, base_cfg, fresh_state
 from controller_logic import ZendureController
 from state import ControllerState

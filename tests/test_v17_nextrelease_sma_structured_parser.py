@@ -2,7 +2,7 @@
 import struct
 import unittest
 from sma_energy_meter import parse_sma_energy_meter_packet, SmaEnergyMeterClient
-from sma_packet_fixtures import make_packet
+from tests.sma_packet_fixtures import make_packet
 
 
 class ParserSecurityContract(unittest.TestCase):
@@ -47,10 +47,10 @@ class ParserSecurityContract(unittest.TestCase):
     def test_susy_serial_filter_two_devices(self):
         client = SmaEnergyMeterClient()
         a = parse_sma_energy_meter_packet(make_packet(susy=999, serial=1234567890))
-        b = parse_sma_energy_meter_packet(make_packet(susy=999, serial=1000000002))
+        b = parse_sma_energy_meter_packet(make_packet(susy=999, serial=2222222222))
         self.assertTrue(client._matches_filter(a, 999, 1234567890))
         self.assertFalse(client._matches_filter(b, 999, 1234567890))
-        self.assertFalse(client._matches_filter(a, 999, 1000000002))
+        self.assertFalse(client._matches_filter(a, 999, 2222222222))
 
 
 if __name__ == '__main__':

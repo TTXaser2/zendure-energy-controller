@@ -2,6 +2,7 @@
 """Fail-closed release-bound architecture/history documentation checks."""
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -38,9 +39,36 @@ def release_required(version:str)->tuple[str,...]:
         f'docs/architecture/ZEC_{upper}_As_Built.md',
     )
 ID_PATTERN=re.compile(r'\bZEC-(?:BL|EV)-[A-Z0-9-]+\b')
+CURRENT_ID_PATTERN=re.compile(r'(?<![A-Z0-9_-])ZEC-(?:BL|EV|HIST)-[A-Z0-9_-]+(?![A-Z0-9_-])')
 LINK_PATTERN=re.compile(r'(?<!!)\[[^\]]+\]\(([^)]+)\)')
 
-def validate(root:Path)->dict:
+def verify_current_ledger(root:Path, master:Path|None, expected_sha256:str|None)->list[str]:
+    """An external, verified canonical ledger is required for compact releases.
+
+    Snapshot completeness is an ID continuity check, not approval of redactions;
+    full original text continuity and public-byte security have separate gates.
+    """
+    if master is None or not isinstance(expected_sha256,str) or not re.fullmatch(r'[0-9a-f]{64}',expected_sha256):
+        return ['EXTERNAL_CANONICAL_LEDGER_REQUIRED']
+    try:
+        master=Path(master)
+        if not master.is_file() or master.is_symlink() or master.resolve().is_relative_to(root.resolve()):
+            return ['EXTERNAL_CANONICAL_LEDGER_NOT_INDEPENDENT']
+        data=master.read_bytes()
+        if hashlib.sha256(data).hexdigest()!=expected_sha256:return ['EXTERNAL_CANONICAL_LEDGER_HASH_MISMATCH']
+        snapshot=root/'docs/ZEC_Master_Backlog.md'
+        if not snapshot.is_file() or snapshot.is_symlink():return ['LEDGER_MISSING']
+        ids=set(CURRENT_ID_PATTERN.findall(data.decode('utf-8')))
+        snap=set(CURRENT_ID_PATTERN.findall(snapshot.read_text(encoding='utf-8')))
+        if not any(i.startswith('ZEC-BL-') for i in ids) or not any(i.startswith('ZEC-HIST-') for i in ids):return ['CANONICAL_LEDGER_IDS_MISSING']
+        errors=[]
+        if ids-snap:errors.append('LEDGER_IDS_DROPPED:'+','.join(sorted(ids-snap)))
+        if not {'ZEC-BL-CTRL-NIGHT-MINSOC-GRID-001','ZEC-BL-GRID-SMA-OBIS-001'}<=snap:errors.append('RELEASE_FIX_LEDGER_IDS_MISSING')
+        return errors
+    except (OSError,UnicodeError,ValueError):return ['EXTERNAL_CANONICAL_LEDGER_READ_ERROR']
+
+
+def validate(root:Path, *, master_ledger:Path|None=None, ledger_sha256:str|None=None)->dict:
     root=root.resolve();docs=root/'docs';errors=[]
     try:
         version,label,build=release_identity(root)
@@ -77,7 +105,9 @@ def validate(root:Path)->dict:
     if original.is_file() and 'MISSING_ORIGINAL' not in original.read_text(encoding='utf-8'):
         errors.append('HISTORY_MISSING_ORIGINAL_NOT_DISCLOSED')
     master=root/'05_ZEC_BACKLOG_AND_ROADMAP.md';snapshot=docs/'ZEC_Master_Backlog.md'
-    if master.is_file() and snapshot.is_file():
+    if tuple(map(int,version.split('.'))) >= (18,3,0):
+        errors.extend(verify_current_ledger(root,master_ledger,ledger_sha256))
+    elif master.is_file() and snapshot.is_file():
         ids=ID_PATTERN.findall(master.read_text(encoding='utf-8'))
         snap_ids=set(ID_PATTERN.findall(snapshot.read_text(encoding='utf-8')))
         missing=sorted(set(ids)-snap_ids)
@@ -98,8 +128,8 @@ def validate(root:Path)->dict:
     return {'ok':not errors,'gate':'PASS' if not errors else 'FAIL','release':label,'uml':uml_result,'errors':errors}
 
 def main()->int:
-    ap=argparse.ArgumentParser();ap.add_argument('--root',default='.');ap.add_argument('--json',action='store_true');a=ap.parse_args()
-    result=validate(Path(a.root))
+    ap=argparse.ArgumentParser();ap.add_argument('--root',default='.');ap.add_argument('--json',action='store_true');ap.add_argument('--master-ledger',type=Path);ap.add_argument('--ledger-sha256');a=ap.parse_args()
+    result=validate(Path(a.root),master_ledger=a.master_ledger,ledger_sha256=a.ledger_sha256)
     print(json.dumps(result,indent=2,ensure_ascii=False) if a.json else 'DOC_ARCH_HISTORY_GATE='+result['gate']+' '+repr(result['errors']))
     return 0 if result['ok'] else 1
 if __name__=='__main__':raise SystemExit(main())

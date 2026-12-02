@@ -2679,7 +2679,7 @@
       ],
       "editability": "editable",
       "help": {
-        "extended": "Legt die obere SOC-Grenze ausschließlich für die Primärspeicher-Anzeige und die theoretisch verbleibende Energie fest. Sie verändert weder BMS-Schutzschwellen noch Lade-/Entladebefehle oder die Regelstrategie. Wirksamkeit nach Speichern: Nur Statusanzeige und Restenergie, niemals Geräte- oder Reglerlimit. Die Einstellung steht in Beziehung zu: SECOND_BATTERY_SOURCE_PROFILE.",
+        "extended": "Diese frei wählbare Anzeigegrenze von 0 bis 100 % bestimmt die obere Grenze für die Statusanzeige und die theoretisch noch aufnehmbare Energie des Primärspeichers. Meldet das Gerät eine niedrigere, gültige und aktuelle Ladegrenze, hat diese in der Live-Anzeige Vorrang. Für historische Messpunkte wird der damals gültige Anzeigegrenzwert mit seiner Herkunft festgehalten; spätere Änderungen schreiben die Vergangenheit nicht um. Die untere Entladegrenze stammt aus einer getrennten Gerätebeobachtung und wird nicht aus diesem Wert abgeleitet. Das Feld verändert weder die tatsächliche Ladegrenze des Geräts noch Schutzschwellen, Ladeverteilung oder Lade- und Entladebefehle.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 8,
@@ -2700,7 +2700,7 @@
           "PERCENT"
         ],
         "short": "Legt die obere SOC-Grenze ausschließlich für die Primärspeicher-Anzeige und die theoretisch verbleibende Energie fest. Sie verändert weder BMS-Schutzschwellen noch Lade-/Entladebefehle oder die Regelstrategie.",
-        "when": "Nur bei aktivierter Primärspeicher-Anzeige. Die obere SOC-Grenze dient ausschließlich der Darstellung und Restenergie-Schätzung; sie schaltet niemals zusätzliche Hardware-Ladung oder einen Reglerbefehl frei."
+        "when": "Nur bei aktivierter Primärspeicher-Integration für die Darstellung und Restenergie-Schätzung sowie die qualifizierte historische Anzeigegrenze relevant. Die tatsächliche Geräte- und Reglersicherheit bleibt unabhängig davon."
       },
       "key": "SECOND_BATTERY_DISPLAY_MAX_SOC_PERCENT",
       "label": "Obere SOC-Anzeigegrenze",
@@ -14598,7 +14598,7 @@
           "GRACE",
           "SECONDS"
         ],
-        "short": "Wartezeit nach MQTT-Reconnect/Broker-Neustart, bevor fehlende nicht-retained Live-Werte als Neustart-/App-Neuspeicherproblem gemeldet werden.",
+        "short": "Wartezeit nach MQTT-Reconnect/Broker-Neustart, bevor fehlende nicht-retained Live-Werte entsprechend gemeldet werden; keine Ursachenfeststellung.",
         "when": "Nur in der begrenzten Wiederanlaufphase nach Broker- oder MQTT-Neustart. Ein kurzfristig fehlendes Telegramm darf nicht als langanhaltender Defekt fehlgedeutet werden."
       },
       "key": "ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS",
@@ -14640,7 +14640,7 @@
       "dependency_keys": [],
       "editability": "editable",
       "help": {
-        "extended": "Wenn wesentliche Zendure-MQTT-Datengruppen länger nicht aktualisiert wurden, soll ZEC dies klar als Teil- oder Vollstaleness anzeigen. Zusammen mit der Restart-Gnadenzeit trennt der Wert normale Wiederverbindung von anhaltendem Quellproblem. Eine Warnung allein beweist keine neue Istleistung und darf nicht als Erlaubnis für riskante Befehle gelten.",
+        "extended": "Fehlende aktuelle kritische MQTT-Gruppen führen zu Teil- oder Vollstaleness. Wiederempfang, Incident-Auflösung und stabile Recovery sind getrennt. Stabile Recovery erfordert mindestens eine effektive Stale-Zeit lückenlos aktuelle gerätegebundene Gruppen und mindestens zwei verschiedene Live-Beobachtungen je erforderlicher Gruppe. Das ist keine bestätigte Kommandowirkung und keine neue Command-Freigabe.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 14,
@@ -14660,7 +14660,7 @@
           "STALE",
           "SECONDS"
         ],
-        "short": "Maximales Alter kritischer Zendure-MQTT-Gruppen für die Live-/Partial-Stale-Diagnose. Warnungen verschwinden automatisch, sobald wieder frische nicht-retained Live-Werte eintreffen.",
+        "short": "Maximales Alter kritischer Zendure-MQTT-Gruppen für die Live-/Partial-Stale-Diagnose und Dauer des separaten stabilen Recovery-Nachweises.",
         "when": "Nur für die Diagnose kritischer Zendure-MQTT-Gruppen. Zu alte Gruppen können nicht als frischer Sensorwert gelten, auch wenn andere Topics noch eintreffen."
       },
       "key": "ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS",

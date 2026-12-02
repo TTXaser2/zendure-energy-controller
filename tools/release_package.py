@@ -13,6 +13,8 @@ def expected_root(version:str)->str:
 
 def verify_zip(path:Path, version:str)->dict:
     root=expected_root(version)
+    if tuple(int(part) for part in version.split('.')) >= (18,3,0):
+        return {'ok':False,'root':root,'files':0,'errors':['A7_EXPLICIT_COMPOSITION_PLAN_REQUIRED']}
     errors=[]
     with ZipFile(path) as zf:
         bad=zf.testzip()
@@ -27,6 +29,12 @@ def verify_zip(path:Path, version:str)->dict:
     return {'ok':not errors,'root':root,'files':len(names),'errors':errors}
 
 def build(root:Path,out:Path,version:str)->dict:
+    # A7 applies to V18.3.0 onward. This historical helper cannot authorize
+    # a release from an unclassified working tree. Use the reviewed exact
+    # composition plan and independently verified three-archive index.
+    if tuple(int(part) for part in version.split('.')) >= (18,3,0):
+        return {'ok':False,'root':expected_root(version),'files':0,
+                'errors':['A7_EXPLICIT_COMPOSITION_PLAN_REQUIRED']}
     root=root.resolve(); out=out.resolve(); arcroot=expected_root(version)
     with ZipFile(out,'w',ZIP_DEFLATED,compresslevel=6) as zf:
         for p in sorted(root.rglob('*')):

@@ -1,0 +1,17 @@
+digraph G {
+ graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.3,ranksep=0.45,labelloc=t,label="26 — Hersteller-SoC-Status: Beobachtung statt Interpretation (V18.3.0 Kandidat)",fontname="DejaVu Sans",fontsize=17];
+ node [shape=box,style="rounded,filled",fillcolor="#e8f0f7",color="#38546e",fontname="DejaVu Sans",fontsize=11,margin="0.15,0.10"];
+ edge [color="#49657b",fontname="DejaVu Sans",fontsize=9];
+ a [label="Regulärer MQTT socStatus-Empfang\nGerät / Broker / Verbindung / Original-Receipt"];
+ b [label="State unter Lock / ManufacturerSocStatus.observe\nGerätebindung, Verbindungsgrenze, Receipt-Watermark"];
+ c [label="Retained separat\nkein Live-Receipt"];
+ d [label="classify_payload (max. 32 Bytes)\nidle / kleine Integer: UNMAPPED, andere Tokens redigiert\nungültige Payload: INVALID, redigiert"];
+ e [label="snapshot: MISSING / DISCONNECTED / RETAINED_ONLY\nSTALE / UNMAPPED / INVALID"];
+ f [label="diagnostic_view: UNKNOWN / UNKNOWN_HISTORY\nkein verifiziertes Geräte-/Firmware-Mapping\nQuelle, Alter, Freshness, begrenzte Rohwerte separat"];
+ g [label="Status-/Expertenanzeige\nDiagnoseprojektion; keine neue Datenquelle"];
+ h [shape=diamond,label="Erste Live-Beobachtung im Run\noder geänderter Diagnoseschlüssel?"];
+ i [label="Operational Journal: FIRST_OBSERVATION_IN_RUN\noder OBSERVATION_CHANGE\nkein Kalibrierungsereignis"];
+ skip [label="Kein neuer Eintrag\ninitial nicht frisch / unverändert"];
+ note [shape=note,fillcolor="#fff4dc",label="Keine Kalibrierungs-, Leistungs- oder Command-Ableitung.\nKeine Run-übergreifend erfundene Historie.\nReconnect / Kontextwechsel: Live-Belege neu aufbauen."];
+ a->b;b->c [label="retained"];b->d [label="live"];c->e;d->e;e->f;f->g;f->h;h->i [label="ja"];h->skip [label="nein"];g->note [style=dashed];i->note [style=dashed];
+}

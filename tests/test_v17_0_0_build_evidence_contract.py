@@ -30,24 +30,6 @@ def good_payload():
 
 
 class TestV1700BuildEvidenceContract(unittest.TestCase):
-    def test_release_identity_and_update_source(self):
-        from tests.v18_staging_test_contract import is_v18_stage, assert_stage_runtime
-        if is_v18_stage(Path(__file__).resolve().parents[1]):
-            assert_stage_runtime(self, Path(__file__).resolve().parents[1])
-            return
-        self.assertEqual(("17.1.3", "V17.1.3", "v17.1.3-20261022"),
-                         (version.APP_VERSION, version.APP_VERSION_LABEL, version.APP_BUILD_ID))
-        text = INSTALLER.read_text(encoding="utf-8")
-        for token in (
-            'EXPECTED_VERSION_ARG="v17_1_3"',
-            'EXPECTED_SOURCE_VERSION="17.1.2"',
-            'EXPECTED_SOURCE_BUILD_ID="v17.1.2-20261021"',
-            'EXPECTED_TARGET_VERSION="17.1.3"',
-            'EXPECTED_TARGET_BUILD_ID="v17.1.3-20261022"',
-            'SOURCE_MANIFEST="V17_1_3_SOURCE_MANIFEST.sha256"',
-            'validation/V17_1_3_BUILD_EVIDENCE.json',
-        ):
-            self.assertIn(token, text)
 
     def test_machine_readable_evidence_passes(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,37 +1,19 @@
 digraph G {
-graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.38, ranksep=0.48, labelloc=t, fontsize=20, fontname="DejaVu Sans"];
-node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=10.3, margin="0.14,0.08"];
-edge [fontname="DejaVu Sans", fontsize=8.5, color="#444444"];
-graph [label="11 — AUTO_GRID_EXPORT: inkrementeller Lade-Regelweg"];
-s [shape=circle,width=.18,label="",fillcolor="#222222",style=filled];
-entry [shape=diamond,label="AUTO + Grid-Export\n(grid_power < -DEADBAND)?"];
-pre [label="Fast-Reversal-/Cross-Charge-Vorprüfung\n+ Harvest-State bereits aktualisiert"];
-h [shape=diamond,label="Harvest aktiv?"];
-other [label="Ja → Harvest-Rechenzweig\n(siehe 13/14)"];
-eff [label="effective_export_power = max(0, -grid_power)\n(Cross-Charge nicht doppelt vorab abziehen)"];
-low [shape=diamond,label="effective_export < MIN_EFFECTIVE_SURPLUS_FOR_CHARGE_W\nund Fast kann nicht helfen?"];
-down [label="bestehende Ladeleistung schrittweise reduzieren\nLOW_EFFECTIVE_SURPLUS"];
-raw [label="INKREMENTELLER AUTO-ROHWERT\nraw = last_input + int(effective_export × CONTROL_GAIN)"];
-clamp [label="target = clamp(raw, 0, MAX_CHARGE_POWER_W)"];
-smooth [label="Smoothing\nint(last_input × (1-f) + target × f)"];
-ramp [label="Power-Step-Limit\n|Δ| ≤ MAX_POWER_STEP_W"];
-B [label="langsame Baseline B"];
-fast [shape=diamond,label="Fast off / shadow / active?"];
-shadow [label="off: O=0\nshadow: O nur Diagnose\nphysischer Sollwert bleibt B"];
-active [label="active: Fast-Guards + Klassifikation\nB + O (A400/R100, Headroom)"];
-cc [label="symmetrischer Cross-Charge-Guard\nreduziert nur Richtung 0\nCross-Charge > Fast"];
-pub [label="signed_final ≥ 0 publizieren\nCommand Lifecycle / Readback / Effect"];
-e [shape=doublecircle,width=.2,label=""];
+graph [rankdir=TB, labelloc=t, label="11 — V18.3.0: AUTO_GRID_EXPORT (inkrementell)", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-s->entry; entry->pre[label="ja"]; entry->e[label="nein"];
-pre->h; h->other[label="ja"]; other->e;
-h->eff[label="nein"]; eff->low; low->down[label="ja"]; down->e;
-low->raw[label="nein"]; raw->clamp->smooth->ramp->B->fast;
-fast->shadow[label="off/shadow"]; fast->active[label="active"];
-shadow->cc; active->cc; cc->pub->e;
-
-n1 [shape=note,fillcolor="#f7f7f7",label="Vorzeichen: Grid < 0 = Export; Zendure signed target > 0 = Laden.\nAUTO_GRID_EXPORT ist ein DELTA-/inkrementeller Regler: der neue Rohwert baut auf last_input auf."];
-raw->n1[style=dashed,arrowhead=none];
-n2 [shape=note,fillcolor="#f7f7f7",label="config.example: CONTROL_GAIN=0.3, SMOOTHING_FACTOR=0.25,\nMAX_POWER_STEP_W=150, DEADBAND_W=80.\nLeistungslimits sind installations-/geräteabhängig, nicht pauschal aus diesen Beispielen abzuleiten."];
-clamp->n2[style=dashed,arrowhead=none];
+ start [label="Grid < −DEADBAND: AUTO nach Vorprüfungen\nCare-/Fast-Rückkehr kann handle_charge auch bei Import/Totband wählen",shape=ellipse];
+ guard [label="SOC gültig / unter MAX und keine alte Entladung?",shape=diamond]; stop [label="SOC fehlt: SAFE_STATE; MAX: HOLD\noder Entladung zuerst abbauen"];
+ harv [label="Harvest aktiv?",shape=diamond]; h [label="Harvest / Referenz-Fallback (Blatt 03/13/14)"];
+ base [label="B_prev: isolierte Fast-/Care-Baseline, wenn erforderlich\neffective_export = realer Export\nCC aktiv + Primary stale + Block-Option → 0"];
+ low [label="effective_export < MIN_EFFECTIVE_SURPLUS?",shape=diamond]; down [label="Kein Fast-Kandidat/Release, Care oder Return: Ramp-down + return\nsonst reduziertes B, direkt ohne Smoothing/Ramp"];
+ raw [label="B_raw = B_prev + int(effective_export × CONTROL_GAIN)\nClamp Config-MAX → Smoothing → Power-Step"];
+ care [label="Care-PV: absolutes zulässiges Ziel > B?",shape=diamond]; pv [label="Care-Ziel, Fast O=0"];
+ fast [label="Fast off/shadow: B; active: B+O\nGuards / Headroom / A400-R100"];
+ cc [label="CC danach: bei aktivem Konflikt O=0, B neu prüfen\nkein Hidden Overlay"];
+ cmd [label="Signed target → gemeinsamer Command-Owner\nReadback / tatsächliche Wirkung getrennt",fillcolor="#e9f4eb"];
+ start->guard;guard->stop[label="nein"];guard->harv[label="ja"];harv->h[label="ja"];harv->base[label="nein"];base->low;low->down[label="ja"];low->raw[label="nein"];down->care[label="weiter"];raw->care;care->pv[label="ja"];care->fast[label="nein"];pv->cc;fast->cc;cc->cmd;
+ note [shape=note,fillcolor="#fff4dc",label="Delta-Regler, nicht absolute physische Ladeleistung.\nB_prev darf nicht aus dem alten B+O oder Care-Ziel gebildet werden.\nDefaults sind keine Garantie: Gain 0,30; Smoothing 0,25; Step 150 W (Runtime-Konfiguration)."];
+ cmd->note[style=dashed,arrowhead=none];
 }

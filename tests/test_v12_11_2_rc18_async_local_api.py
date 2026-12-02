@@ -9,20 +9,7 @@ import types
 
 import requests
 
-if "paho" not in sys.modules:
-    paho = types.ModuleType("paho")
-    paho_mqtt = types.ModuleType("paho.mqtt")
-    paho_client = types.ModuleType("paho.mqtt.client")
-    paho_client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=object())
-    paho_client.Client = lambda *args, **kwargs: types.SimpleNamespace(
-        on_message=None, on_connect=None, on_disconnect=None,
-        username_pw_set=lambda *a, **k: None, connect=lambda *a, **k: None,
-        loop_start=lambda *a, **k: None, subscribe=lambda *a, **k: None,
-        publish=lambda *a, **k: types.SimpleNamespace(rc=0),
-    )
-    sys.modules["paho"] = paho
-    sys.modules["paho.mqtt"] = paho_mqtt
-    sys.modules["paho.mqtt.client"] = paho_client
+# Paho is a declared QA dependency; transport doubles are local to tests.
 
 from csv_logger import CsvRotatingLogger
 from controller_logic import ZendureController
@@ -313,6 +300,7 @@ class Rc18AsyncLocalApiTests(unittest.TestCase):
         cfg = cfg or base_cfg(
             ZENDURE_LOCAL_API_USE_FOR_TELEMETRY=True,
             ZENDURE_LOCAL_IP="192.0.2.10",
+            DEVICE_ID="HEADUNIT-1",
             ZENDURE_LOCAL_API_POLL_INTERVAL_SECONDS=1,
             ZENDURE_LOCAL_API_TIMEOUT_SECONDS=5,
             ZENDURE_LOCAL_API_CONTROL_TIMEOUT_CAP_SECONDS=1.5,
@@ -332,6 +320,7 @@ class Rc18AsyncLocalApiTests(unittest.TestCase):
         cfg = base_cfg(
             ZENDURE_LOCAL_API_USE_FOR_TELEMETRY=True,
             ZENDURE_LOCAL_IP="192.0.2.10",
+            DEVICE_ID="HEADUNIT-1",
             ZENDURE_LOCAL_API_POLL_INTERVAL_SECONDS=1,
             ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY=True,
         )
@@ -369,6 +358,7 @@ class Rc18AsyncLocalApiTests(unittest.TestCase):
         cfg = base_cfg(
             ZENDURE_LOCAL_API_USE_FOR_TELEMETRY=True,
             ZENDURE_LOCAL_IP="192.0.2.10",
+            DEVICE_ID="HEADUNIT-1",
             ZENDURE_LOCAL_API_POLL_INTERVAL_SECONDS=1,
             ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY=True,
             SOC_STALE_TIMEOUT_SECONDS=5,
@@ -413,6 +403,7 @@ class Rc18AsyncLocalApiTests(unittest.TestCase):
         cfg = base_cfg(
             ZENDURE_LOCAL_API_USE_FOR_TELEMETRY=True,
             ZENDURE_LOCAL_IP="192.0.2.10",
+            DEVICE_ID="HEADUNIT-1",
             ZENDURE_LOCAL_API_POLL_INTERVAL_SECONDS=1,
             ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY=True,
         )

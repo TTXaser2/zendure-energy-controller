@@ -1,36 +1,17 @@
-digraph CrossCharge {
-  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.42, ranksep=0.48, labelloc=t,
-         label="06 — Symmetrischer Cross-Charge-Schutz", fontsize=20, fontname="DejaVu Sans"];
-  node [shape=box, style="rounded,filled", fillcolor="white", fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
-  edge [fontname="DejaVu Sans", fontsize=9, color="#444444"];
+digraph G {
+graph [rankdir=TB, labelloc=t, label="06 — V18.3.0: symmetrische Cross-Charge-Korrektur", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
+edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
-  s [shape=circle, width=.18, label="", fillcolor="#222222", style=filled];
-  in [label="Signed Target T\n+ = Zendure laden\n− = Zendure entladen"];
-  pp [label="Primärspeicher-Leistung Pp\n+ = Primärspeicher lädt\n− = Primärspeicher entlädt"];
-  prereq [shape=diamond, label="enabled + T≠0 +\nPrimärdaten fresh/valid?"];
-  opposite [shape=diamond, label="T und Pp\nin Gegenrichtung?"];
-  unchanged [label="Target unverändert\nLatch ggf. gemäß Release-Hysterese lösen"];
-  latch [label="Engage-/Release-Hysterese\nLatch nur bei belastbarem Gegenfluss"];
-  calc [label="Korrektur\nT' = T + round(Pp)"];
-  clamp [label="Richtungsinvariante\nKorrektur darf nur Richtung 0 gehen\nniemals in Gegenrichtung überschwingen"];
-  fast [shape=diamond, label="Cross-Charge aktiv\nnach B+O?"];
-  drop [label="Fast Capture O := 0\nCross-Charge erneut nur gegen Baseline B"];
-  pub [label="Korrigiertes signed Target\nin Command Lifecycle"];
-  end [shape=doublecircle, width=.2, label=""];
-  note [shape=note, fillcolor="#f7f7f7", label="Symmetrisch:\nZendure-Laden vs. Primär-Entladen\nund Zendure-Entladen vs. Primär-Laden.\nSollwert-Gegenfluss und physisch beobachteter\nGegenfluss bleiben getrennte Sachverhalte."];
-
-  s -> in -> pp -> prereq;
-  prereq -> unchanged [label="nein"];
-  prereq -> opposite [label="ja"];
-  opposite -> unchanged [label="nein"];
-  opposite -> latch [label="ja"];
-  latch -> calc -> clamp -> fast;
-  fast -> drop [label="ja"];
-  fast -> pub [label="nein"];
-  drop -> pub;
-  unchanged -> end;
-  pub -> end;
-  clamp -> note [style=dashed, arrowhead=none];
-
-  cp26_care_06 [shape=note, style="filled", fillcolor="#eaf4ec", fontcolor="#193b2d", fontsize=9, label="BATTERY CARE · V18.0.1 (Korrekturkandidat)\nEinzige begrenzte Ausnahme: bestaetigte Care-NOTLADUNG umgeht wirtschaftliches Cross-Charge-Veto, nie Hardware-, BMS-, STOP-, SmartMode- oder Command-Safety.\nReserve-Nullneutralisierung 2x real beobachtet; PV teilbelegt; Netzpflege/Notladung noch nicht evaluiert; kein Release-PASS"];
+ start [label="Signed Target T (+ Laden, − Entladen)\nPrimary P (+ Laden, − Entladen)",shape=ellipse];
+ metric [label="AUTO: effective_export = realer Export\nBei CC enabled + Primary stale + Block-Option: 0 W\nKeine vorgezogene doppelte Gegenfluss-Subtraktion"];
+ eligible [label="CC enabled, T≠0, Primary valid/fresh, P≠0 und P×T<0?",shape=diamond]; unchanged [label="T unverändert; Latch und Direction löschen"];
+ hyst [label="|P| ≥ Engage oder latched und |P| ≥ Release?\nEngage config (default 80 W); Release max(20, Engage/2),\nbei Engage=0 auch Release=0",shape=diamond];
+ corrected [label="T' = T + round(P), auf [0,T] bzw. [T,0] clamp\nLatch setzen; active / limited / blocked / Richtung\nGuard kehrt das Vorzeichen nicht um"];
+ caller [label="Aufrufkontext",shape=diamond]; old [label="Altes AUTO/HOLD-Target: nur geänderte Korrektur publishen\nFast 0; Zyklus beendet"];
+ charge [label="Nach Care/Fast-Kombination: bei aktivem CC O=0\nB erneut prüfen; endgültiges Target aus B-Korrektur"];
+ others [label="Discharge / Deadband / normale Netzpflege\nKontextabhängig korrigieren bzw. neutralisieren"];
+ owner [label="Ein Command-Owner / Readback- und Effect-Gates\nKorrektur ≠ gemessener Gegenfluss",fillcolor="#e9f4eb"];
+ start->metric;metric->eligible;eligible->unchanged[label="nein"];eligible->hyst[label="ja"];hyst->unchanged[label="nein"];hyst->corrected[label="ja"];corrected->caller;caller->old[label="bestehend"];caller->charge[label="Laden"];caller->others[label="andere"];old->owner;charge->owner;others->owner;
+ note [shape=note,fillcolor="#fff4dc",label="Keine generische Safety-Abschaltung bei stale Primary: Korrektur inaktiv;\nseparater effective-export-Stale-Schutz im AUTO.\nEinzige Care-Notladeausnahme: ausdrücklich autorisierter wirtschaftlicher Bypass;\nkein Bypass von STOP, Geräte-/BMS- oder Command-Safety."];owner->note[style=dashed,arrowhead=none];
 }

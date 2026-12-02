@@ -18,9 +18,9 @@ def test_calendar_day_presets_are_distinct_from_rolling_windows():
 def test_cursor_cards_flip_to_left_instead_of_clamping_over_analysis_point():
     js = (ROOT / "static/graph_v14_1.js").read_text(encoding="utf-8")
     body = js.split("function placeChartCard", 1)[1].split("function updateCursorCards", 1)[0]
-    assert "left=x-gap-width" in body
+    assert "left=side==='right'?x+gap:x-gap-width" in body
     assert "card.dataset.gfSide=side" in body
-    assert "left=x+gap" in body
+    assert "rightFits||!leftFits?'right':'left'" in body
     assert "current.width-250" not in js
 
 

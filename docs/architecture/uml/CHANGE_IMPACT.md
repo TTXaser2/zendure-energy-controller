@@ -1,84 +1,48 @@
-# UML Change-Impact – Abgleich V17.1.3 – Source- und Visualreview abgeschlossen
+# V18.3.0 – Source-/Bildreview (CP201)
 
-**Reviewstatus:** technische Zuordnung / visuelle und fachliche Source-Endabnahme PASS; releasebezogene QA folgt. Altdiagramme gegen V17.0.2, neuer Sourcebezug V17.1.3.
+**AS_BUILT_RELEASE_APPROVED / MANUAL_SOURCE_REVIEW_PASS (nur UML-Atlas) / RELEASE_HOLD.** 26/26 Blätter source- und visuell geprüft durch den Assistenten; kein unabhängiger menschlicher Review behauptet. Keine Software-Release-, Installer- oder Feldfreigabe. Finale Paketprüfung bleibt erforderlich.
 
-| ID | Status | Prüfthema und Entscheidung | Fachreview |
-|---|---|---|---|
-| 01 | UPDATED | S3 ist kein eigener current_mode; Grid-Stale ist Ereignis. | `SOURCE_REVIEW_PASS` |
-| 02 | UPDATED | NIGHT/MIN_SOC entkoppelt fixe Entladung von zulässiger Grid-Verarbeitung. | `SOURCE_REVIEW_PASS` |
-| 03 | UPDATED | S3-Saisonwirkung gilt nur bei opt-in und ist nachrangig zum Export-Capture-Floor. | `SOURCE_REVIEW_PASS` |
-| 04 | UPDATED | Profil/Bestätigungsdauer sind konfigurierbare S3-Werte. | `SOURCE_REVIEW_PASS` |
-| 05 | REVIEWED_UNCHANGED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 06 | REVIEWED_UNCHANGED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 07 | REVIEWED_UNCHANGED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 08 | REVIEWED_UNCHANGED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 09 | UPDATED | Getrennte 1-s-Live- und 3-s-Minigraph-Polls; Stale-Diagnose. | `SOURCE_REVIEW_PASS` |
-| 10 | UPDATED | MIN_SOC blockiert Entladung, nicht die gesamte Netzverarbeitung. | `SOURCE_REVIEW_PASS` |
-| 11 | REVIEWED_UNCHANGED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 12 | REVIEWED_UNCHANGED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 13 | UPDATED | Zeitprofil-Confirm ist konfigurierbar. | `SOURCE_REVIEW_PASS` |
-| 14 | UPDATED | Saisonpolicy kann strategischen Share unterdrücken. | `SOURCE_REVIEW_PASS` |
-| 15 | UPDATED | S3 nur Strategieebene, kein Safety-/Command-Override. | `SOURCE_REVIEW_PASS` |
-| 16 | UPDATED | Runtimekonfigurierbare Zeitgrenzen anstelle der fixen Altuhrzeiten. | `SOURCE_REVIEW_PASS` |
-| 17 | UPDATED | V17.1.3 Sourceconsumer weiterhin unter Schutzinvarianten; keine zusätzliche UML-Änderung abgeleitet. | `SOURCE_REVIEW_PASS` |
-| 18 | UPDATED | S3 requested/effective und applicability als eigene Diagnosedimension. | `SOURCE_REVIEW_PASS` |
-| 19 | UPDATED | S3 opt-in und konfigurierbare Tagesprofile ersetzen hardcoded-only-Altmodell. | `SOURCE_REVIEW_PASS` |
-| 20 | NEW | Opt-in/Saisonpolicy gegenüber V0.4 erforderlich. | `SOURCE_REVIEW_PASS` |
-| 21 | NEW | Sourcepoll vs. Regler- und Minigraph-Takt unterscheidbar. | `SOURCE_REVIEW_PASS` |
-| 22 | NEW | Stale-Ereignis-Debounce und Controllerunabhängigkeit. | `SOURCE_REVIEW_PASS` |
+- 01: **UPDATED** – Source-review: startup_mode statt erfundenem Modus; HOLD kann Target halten; getrennte Care-/Harvest-/Fast-Ebenen; Richtungsabbau und qualifizierte Nacht-Recovery.
+- 02: **UPDATED** – Source-review: vollständige run_once-Reihenfolge einschließlich Care-Grid-Arbitration vor Reserve-/Harvest- und Cross-Charge-Guards sowie Care-Rückkehr bei Deadband/Import.
+- 03: **UPDATED** – Source-review: getrennte Low-Surplus-Pfade, physische Referenz/Fallback, S3-Override, isoliertes B, absolute Care-PV vor Fast und Cross-Charge-Neuberechnung.
+- 04: **UPDATED** – Source-review: tatsächliche Reason-Priorität, optionale Primary-SOC-Frische, distinct Token-Tupel/Gap, ablaufender Hold und weiter gelatchter Band-Zweig.
+- 05: **UPDATED** – Source-review: vollständiges Token-Tupel, A400/R100, kontrollierter Release versus sofortiges Unknown-Zero, kontextgebundener Cap, Care- und CC-Gates.
+- 06: **UPDATED** – Source-review: Stale-export-Veto separat von symmetrischer Korrektur, genaue Engage-/Release-Regel, Vorzeichengrenze, drei Aufrufkontexte und enger Notlade-Bypass.
+- 07: **UPDATED** – Source-review: Clamp/Late-Effect-Guard, explizites Neutralisieren versus IDLE, aktiver Flash-/Retry-Gate, READY/Dedupe; Resync erneut über Batch-Gate.
+- 08: **UPDATED** – Source-review: Command-State-Verifikation vor aktiver Wirkung, originale Live-Beobachtung, Richtungskonflikt, High-SOC-Reklassifikation, Resync ohne Wirkungsbehauptung und getrennte Care-Incident-Recovery.
+- 09: **UPDATED** – Source-review: Geräte-/Readback-Bindung, Status-/Historienpfade, B1/B01 und Primary-Limits, Care-Journal/Write-through; Live-GET filtert Kontext-Mismatch ohne State-Invalidierung.
+- 10: **UPDATED** – Source-review: Manual-Target-Clamps und Config-Persistenz, feste Nachtreserve vs. AUTO/Care-Floor, Fensterexit und qualifizierte Stale-Recovery.
+- 11: **UPDATED** – Source-review: AUTO inkrementell, isoliertes B, getrennte Stale-/Low-Surplus-Pfade, absolute Care-PV vor Fast und CC-Neubewertung.
+- 12: **UPDATED** – Source-review: Care-Floor vs. MIN, Richtungsschutz und Mode-Lock, signed Target, CC-Neutralisierung und Command-Return.
+- 13: **UPDATED** – Source-review: getrennte Harvest/Fast FULL-Kriterien, unterschiedliche Exportgrößen/Token-Zeitbasis, qualifizierte Referenz, Care-Fast-Arbitration.
+- 14: **UPDATED** – Source-review: konfigurierbare Near-Schwelle, S3-Share-Override, Roh- vs. effective_export, Fast-Reserve/Headroom und Care/CC-Override.
+- 15: **UPDATED** – Source-review: lokale statt globale Prioritäten, PV vor Grid-Care, persistierter Grid-Dispatch mit enger ökonomischer Ausnahme, absolute PV-Care-Allokation vor Fast und Cross-Charge-Neubewertung von B.
+- 16: **UPDATED** – Source-review: getrennte Prozess-, Kalender-, Harvest-/Fast-Receipt- und Care-Zykluszeitachsen; keine physische Wirkung aus Bestätigung.
+- 17: **UPDATED** – Source-review: synthetische Methodenrechnung mit expliziten Guards und isolierter Baseline; keine Feld-/Command-Wirkung.
+- 18: **UPDATED** – Source-review: Rohtext vs. normalisierte V4-Reasons, Zielstufen-Aliasse, Command- und unabhängige Wirkungsevidenz.
+- 19: **UPDATED** – Source-review: alle Harvest-Reasons durch physisches Referenzgate; Season-sma_priority erzwingt ExportCapture; Zeitgrenzen und Fallback sowie Share/Export-Auswahl ohne Wirkungsbehauptung.
+- 20: **UPDATED** – Source-review: striktes Opt-in, inklusive Kalendergrenzen inkl. Jahreswechsel, 29. Februar ungültig, Fallback und branch-/referenzgebundene Anwendbarkeit.
+- 21: **UPDATED** – Source-review: unabhängige Property-Frische, getrennte Watermarks, Multiunit-SoC, Mini-Zeitfenster und Primary-Limits; read-only GET prüft MQTT-Kontext rein lesend, Producer/Control invalidieren.
+- 22: **UPDATED** – Source-review: Diagnose- und Startup-Reconciliation; is_bad=false nicht als neuer physischer Sample-Nachweis bezeichnet.
+- 23: **UPDATED** – Source-review: exakte Cycle-/LIVE-Run-Korrelation, historischer Policy- und Barrierenvertrag, PV-HOLD-Retry nur mit gültigem bounded SoC-Trace; Journal-only-Fragmente bei fehlendem Run, keine Ursachen-/Effektaussage.
+- 24: **NEW** – Source-review: unabhängige Flash- und Vollständigkeitsprädikate, atomarer Desired-Vergleich, NOT_EVALUABLE getrennt.
+- 25: **NEW** – Source-review: unabhängige nullable Grenzen, Sample-/Konfigbindung, Live-Insert, fehlende monotone Zeit, Rebuild ohne Synthese, beide UI-Consumer.
+- 26: **NEW** – Source-review: bounded/redacted payload, Prozess-/Verbindungsbindung, UNKNOWN/UNKNOWN_HISTORY und deduplizierte beobachtete Journaländerung.
 
+CP192: PNG-Review 07/08/19/20 bestanden; kompaktes Layout 08/19.
 
-## CP19 – Entwicklung / 26.10.2026 (keine Releasefreigabe)
+CP195: fachlicher Abgleich 09/21/23; Bildreview der neuen Render ausstehend. Live-GET-Kontextinvalidierung als offener Vertragsbefund in privater Evidenz, keine Runtimeänderung.
 
-- **08 UPDATED:** bestätigter Stufe-3-Notlade-Command-Effect-Mismatch → einmaliger synchroner Incident-Commit → OPEN/Recovery; kurze SQLite-Fehler-/Retry-Semantik ist nun sichtbar.
-- **09 UPDATED:** OperationalEventJournal ist derselbe SQLite-Store; die seltene einmalige Write-through-Ausnahme zum sonst asynchronen Journal ist sichtbar. Kein neuer Publisher oder zweiter Controller-Owner.
-- **01–07, 10–22 REVIEWED_UNCHANGED:** CP19 ändert keine zusätzlichen Regler-Branches, Geräte-/BMS-Commandlimits, Pollintervalle oder übrige fachliche Diagrammpfade. Dies ist ein Entwicklungsabgleich, **keine** erneute visuelle Vollabnahme oder technische Releasefreigabe.
+CP196: GET-State-Mutation im engen WP2-Datenwahrheitsscope korrigiert; Producer-/Control-Invalidierung unverändert. CP195-Befund historisch erhalten, aktuelle Regression und neue Renderprüfung ausstehend.
 
-## CP26 – Battery Care / 27.10.2026 (nur Development-Sourceabgleich)
+CP197: CP196-Regression 177 fokussiert; WP2 832 + 7 Subtests PASS mit PYTHONPATH=.:tests und ResourceWarning=error. Erster Importfehlerlauf als Umgebungsbefund erhalten. Bildreview 09/21/23 bestanden; 01/02/15 Source-Review abgeschlossen, neue Renderprüfung ausstehend.
 
-Ausgang CP25: 22/22 Renderartefakte vorhanden, aber `CONTROLLER_SOURCE_MISMATCH` gegen veränderten Controllerkern; alte `SOURCE_REVIEW_PASS`-Einträge belegen nur V17.1.3-Basisreview. Nachstehende Entscheidungen sind **keine manuelle technische Releasefreigabe**.
+CP198: CP197 UML-Technik PASS; Safety-/Betriebsartenregression 286 + 63 Subtests PASS. Bildreview 01/15 PASS; 02 Layout-Optimierung; 03/04/05/06 Source-Review abgeschlossen, Bildreview 02–06 ausstehend.
 
-| Blatt | CP26-Impact | Code-/Fachbezug | Gate |
-|---|---|---|---|
-| 01 | UPDATED | Policy: Care R schützt AUTO/NIGHT vor Entladung; STOP bleibt absolut. Stufe 1 PV, Stufe 2 Netzpflege, Stufe 3 Notladung bis Episode-R. Kein neuer current_mode. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 02 | UPDATED | Care-Anforderung nur nach Safety-/Messfreigaben durch bestehenden Command-Owner. Abgeschlossener Zyklus markiert Stage-Provenienz; keine Beobachtungsabkürzung. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 03 | UPDATED | Care-PV ist ABSOLUTES Ziel inklusive bereits physischer Zendure-Ladung, nicht B+Fast-Overlay. Care-Import-Backoff; Netzpflege/Notladung mit separatem Powercap. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 04 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 05 | UPDATED | Battery-Care-PV-Absolutziel und Fast-Capture-Overlay dürfen denselben Export NICHT doppelt allokieren. Normaler Baselinepfad nach Care-Exit erhalten. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 06 | UPDATED | Einzige begrenzte Ausnahme: bestaetigte Care-NOTLADUNG umgeht wirtschaftliches Cross-Charge-Veto, nie Hardware-, BMS-, STOP-, SmartMode- oder Command-Safety. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 07 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 08 | UPDATED | Care-Notlade-Command-Mismatch: synchroner SQLite-Commit pro eindeutiger Failure-ID und ursprünglicher Reserve R; parallele offene Vorfälle unabhängig recoverbar. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 09 | UPDATED | Care Module: pure Policy, PV-Arbiter, Grid-Beobachtung, persistente Episoden. OperationalEventJournal: mehrere Notladevorfälle und bestätigte Stage-Transition nach 2 abgeschlossenen Zyklen; SOC-Graph read-only. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 10 | UPDATED | Care NIGHT-Untergrenze = max(MIN_SOC,R,ggf. höhere Nachtreserve). STOP hat Vorrang. Export-Laden bleibt bei Reservestop erlaubt. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 11 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 12 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 13 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 14 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 15 | UPDATED | Priorität: STOP/Safety vor Care. PV-Umlenkung vor moderater Netzpflege; Notladung mit eng begrenzter wirtschaftlicher Cross-Charge-Ausnahme. Einheitlicher Publisher. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 16 | UPDATED | Persistierte Care-Stufenmarker erst nach ZWEI unterschiedlichen abgeschlossenen Controllerzyklen. Ein einzelnes Statuspoll/SOC-Rauschen erzeugt kein Ereignis. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 17 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 18 | UPDATED | Evidenztrennung: Care-Policy/Shadow != gewähltes Commandziel != readback != physische AC-Wirkung. Stage-Marker belegen Zyklen, Notladefehler separate bestätigte Mismatches. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 19 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 20 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 21 | UPDATED | Care-Status und historische Graph-Marker verwenden belegte abgeschlossene Reglerzyklen und persistierte Events; 1-s-Browserpoll ist KEIN 1-s-Physiksample. | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
-| 22 | REVIEWED_UNCHANGED | keine unmittelbare Care-Diagrammpflicht im entsprechenden Altpfad; Source-Trace im Manifest weiterhin vorhanden | `DEVELOPMENT_SOURCE_REVIEW_PENDING` |
+CP199: CP198 Technik PASS; 87 Tests + 13 Subtests PASS. 02 Bildreview PASS; 03–06 präzisierte Terminologie und neu gerendert. 10–14 Source-Review abgeschlossen, neue Renderprüfung 03–06/10–14 offen.
 
-## V18.0.1 Korrekturscope – Quelländerungen, fachliche Nachprüfung OFFEN
+CP200: CP199 Technik PASS; 72 Tests + 16 Subtests PASS. 03–06/10–14 Bildreview PASS; 16–18 Source-Review abgeschlossen; neue Renderprüfung offen.
 
-01 und 02: `controller_logic.py` Nacht-SOC-Stale-Battery-Care-Reserve SAFE_STATE→HOLD neu nur nach neutralem Ist/Readback. 07/08/09 (je nach Atlasbelegung) Command-/Safety-Readback auf geänderten Pfad prüfen; `operational_events.py` Schutzreserve-Journal als eigener Diagnosepfad, keine Hardwareänderung. Status/Settings/Diagnose mit dem Realstand V18.0.1 abgleichen. Die übrigen 22 Blätter bleiben bis zur tatsächlichen individuellen fachlichen Prüfung Entwicklungsstände, nicht `SOURCE_REVIEW_PASS`.
+CP201: CP200 Technik PASS; 16 Tests + 5 Subtests PASS. 16–18 Bildreview PASS. 26/26 Source- und Bildreview vollständig, mit SHA-Bindung; frühere Zwischenstände oben bleiben historische Provenienz. Review durch Assistenten, keine unabhängige menschliche Auditbehauptung. Vollständiger Gate-Lauf nach Checkpoint.
 
-## V18.0.1 – CP12 versioned diagram refresh (release expert review STILL PENDING)
-
-Exact release candidate `v18.0.1-20261102`: updated diagram IDs 01, 02, 03, 04, 05, 06, 08, 09, 10, 13, 14, 15, 16, 18, 19, 20, 21, 22. Version labels, stale CP26 pre-field caveats and 2 confirmed reserve episodes now distinguish `RESERVE_NEUTRALIZATION_FIELD_PASS` from PV partial and N/E unknown.
-
-- 01: explicit SAFE_STATE→HOLD recovery gate after independent 0-W readback/effect in Care R night window, no fresh discharge authorization.
-- 02: nighttime Care-R/import branch and guarded SAFE_STATE→HOLD/0-W early return.
-- 09: episode-scoped reserve journal with request vs physical confirmation, no second command owner.
-- 10: Night/Care-R vs global MIN_SOC and conditional stale recovery.
-- All other modified DOTs: source-version/field-evidence provenance updated; no behavior claim beyond their branch.
-
-22/22 current source tracers and render hashes checked by technical gate. **Full semantic manual review, final README/datasheet/docs consistency and installer release gate are not passed by this refresh.**
-
-## V18.0.1 – fachlicher Quellen-/Bildreview 22/22
-
-22 individuelle Diagrammentscheidungen mit aktuellen Source- und Asset-Hashes sind in `SOURCE_REVIEW_V18_0_1_20261102.md` dokumentiert. Dies erlaubt ausschließlich den UML-As-built-Reviewstatus, nicht das Produktrelease oder den Pi-Feld-PASS.
+CP272: gezielter Source-Review der durch CP271 betroffenen 09/21/23/25/26. 09 und 21: bestehende Writer-/Query-/UI-Einstiegspunkte und Live-/History-Trennung bleiben korrekt; zusätzliche Legacy-Provenienzpfade in der Source-Trace ergänzt. 23: keine Änderung an Care-Episoden/Run-Barrieren. 25: Primärgrenzen, Capture/Continuity und V3-Persistenz unverändert. 26: Herstellerstatus/Journal/Mapping unverändert. Alle DOT-, SVG- und PNG-Dateien byteidentisch; bestehender Bildreview gilt für dieselben Artefakte. Keine neue visuelle oder unabhängige menschliche Prüfung behauptet.

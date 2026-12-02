@@ -20,6 +20,7 @@ from graph_config_timeline import (
 from graph_query_service import GRAPH_QUERY_SERVICE, GraphQueryError
 from measurement_db import (
     detect_measurement_db_backend,
+    historical_soc_status,
     query_graph_points,
     query_measurement_date_range,
     resolve_measurement_db_path,
@@ -133,6 +134,7 @@ def _entity_minute_maps(entity_payload: Mapping[str, Any], day_start: datetime) 
     series = dict(entity_payload.get("series") or {})
     soc_values = list(series.get("soc_percent") or [])
     power_values = list(series.get("power_w") or [])
+    soc_validity = list(entity_payload.get("sample_soc_validity") or [])
     result: Dict[int, Dict[str, Any]] = {}
     for index, ts in enumerate(timestamps):
         minute = _minute_index(int(ts), day_start)
@@ -140,6 +142,7 @@ def _entity_minute_maps(entity_payload: Mapping[str, Any], day_start: datetime) 
             continue
         result[minute] = {
             "soc": soc_values[index] if index < len(soc_values) else None,
+            "soc_valid": soc_validity[index] if index < len(soc_validity) else None,
             "power_w": power_values[index] if index < len(power_values) else None,
         }
     return result
@@ -194,6 +197,7 @@ def _v3_storage_day(
                 end_ms,
                 series_ids=ENTITY_STORAGE_SERIES,
                 resolution="1min",
+                include_storage_soc_quality=True,
             )
         except Exception as exc:
             entities_payload = {"entities": {}, "meta": {"error": str(exc), "status": "UNAVAILABLE"}}
@@ -228,9 +232,14 @@ def _v3_storage_day(
             "minute": minute,
             "time": datetime.fromtimestamp(int(point["epoch_ms"]) / 1000.0).strftime("%H:%M"),
             "zendure_soc": point.get("soc"),
+            "zendure_soc_valid": point.get("soc_valid"),
+            "zendure_soc_data_status": historical_soc_status(point.get("soc_valid")),
+            "zendure_unit_1_soc_valid": None,
+            "zendure_unit_2_soc_valid": None,
             "zendure_power_w": point.get("zendure_actual_power_w"),
             "primary_soc": point.get("primary_soc"),
             "primary_power_w": point.get("primary_power_w"),
+            "primary_limits": point.get("primary_limits"),
             "mode": point.get("mode"),
             "reason": point.get("control_reason") or point.get("limit_reason") or "",
             "safe_state": bool(point.get("safe_state_active")),
@@ -239,16 +248,27 @@ def _v3_storage_day(
         if physical_maps:
             unit_one = physical_maps[0].get(minute) or {}
             item["zendure_unit_1_soc"] = unit_one.get("soc")
+            item["zendure_unit_1_soc_valid"] = unit_one.get("soc_valid")
             item["zendure_unit_1_power_w"] = unit_one.get("power_w")
             if len(physical_maps) > 1:
                 unit_two = physical_maps[1].get(minute) or {}
                 item["zendure_unit_2_soc"] = unit_two.get("soc")
+                item["zendure_unit_2_soc_valid"] = unit_two.get("soc_valid")
                 item["zendure_unit_2_power_w"] = unit_two.get("power_w")
         else:
             item["zendure_unit_1_soc"] = point.get("soc")
+            if len(list(unit_labels_hint or [])) <= 1:
+                item["zendure_unit_1_soc_valid"] = point.get("soc_valid")
             item["zendure_unit_1_power_w"] = point.get("zendure_actual_power_w")
             item["zendure_unit_2_soc"] = None
             item["zendure_unit_2_power_w"] = None
+        # Wall-clock day axis is retained for existing status charts. The
+        # actual sample timestamp and its local UTC offset distinguish the
+        # repeated autumn DST hour without conflating primary-limit evidence.
+        sample = (item.get("primary_limits") or {}).get("sample_epoch_ms")
+        if type(sample) is int:
+            instant = datetime.fromtimestamp(sample / 1000.0).astimezone()
+            item["primary_limit_sample_time"] = instant.strftime("%H:%M:%S UTC%z")
         result_points.append(item)
 
     coverage: Dict[str, Any]
@@ -321,6 +341,13 @@ def _legacy_storage_day(
             "minute": minute,
             "time": datetime.fromtimestamp(int(point["epoch_ms"]) / 1000.0).strftime("%H:%M"),
             "zendure_soc": point.get("soc"),
+            "zendure_soc_source": point.get("zendure_soc_source"),
+            "zendure_actual_power_source": point.get("zendure_actual_power_source"),
+            "zendure_actual_power_valid": point.get("zendure_actual_power_valid"),
+            "zendure_soc_valid": point.get("soc_valid"),
+            "zendure_soc_data_status": historical_soc_status(point.get("soc_valid")),
+            "zendure_unit_1_soc_valid": point.get("soc_valid"),
+            "zendure_unit_2_soc_valid": None,
             "zendure_unit_1_soc": point.get("soc"),
             "zendure_unit_2_soc": None,
             "primary_soc": point.get("primary_soc"),

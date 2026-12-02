@@ -517,24 +517,69 @@
     const total = category.sections.reduce((n, section) => n + section.settings.length, 0);
     return `<section class="empty-state category-empty-state"><strong>Derzeit keine sichtbaren Einstellungen</strong><p>${total ? 'Die Einstellungen dieser Kategorie sind aufgrund der aktuellen Konfiguration oder Abhängigkeiten momentan nicht editierbar.' : 'Für diese Kategorie sind keine editierbaren Parameter registriert.'}</p></section>`;
   }
+  // Navigation is a view of the actual rendered registry sections, not a second
+  // settings model. Measure the two overlays on the real scroll owner.
+  let sectionNavObserver = null;
+  function settingsScrollBehavior() { return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'; }
+  function bindSectionNavigation(content, previousChoice, previousFocus) {
+    sectionNavObserver?.disconnect();
+    const main = $('.settings-main');
+    const header = $('.settings-category-sticky', content);
+    const select = $('#settingsSectionJump', content);
+    const jump = $('#settingsSectionGo', content);
+    const save = $('.save-bar');
+    if (!main) return;
+    const syncOffsets = () => {
+      main.style.setProperty('--settings-category-offset', `${header ? Math.ceil(header.getBoundingClientRect().height) + 8 : 0}px`);
+      main.style.setProperty('--settings-save-offset', `${save ? Math.ceil(save.getBoundingClientRect().height) + 8 : 0}px`);
+    };
+    syncOffsets();
+    if (typeof ResizeObserver === 'function') {
+      sectionNavObserver = new ResizeObserver(syncOffsets);
+      if (header) sectionNavObserver.observe(header);
+      if (save) sectionNavObserver.observe(save);
+    }
+    if (!select || !jump) return;
+    if (Array.from(select.options).some(o => o.value === previousChoice)) select.value = previousChoice;
+    jump.onclick = () => {
+      const target = document.getElementById(select.value);
+      if (!target || !content.contains(target)) return;
+      syncOffsets();
+      const heading = $('h2', target);
+      heading?.focus({preventScroll:true});
+      target.scrollIntoView({block:'start', inline:'nearest', behavior:'auto'});
+    };
+    // Input-triggered re-renders must not steal focus from a navigation control.
+    if (previousFocus === select.id) select.focus({preventScroll:true});
+    if (previousFocus === jump.id) jump.focus({preventScroll:true});
+  }
   function renderCategory() {
     const content = $('#settingsContent');
+    const previousChoice = $('#settingsSectionJump', content)?.value;
+    const previousFocus = content.contains(document.activeElement) ? document.activeElement.id : null;
     content.classList.remove('loading');
     const c = app.model.categories.find(x => x.name === app.category) || app.model.categories[0];
     if (!c) {
       content.innerHTML = '<div class="empty-state">Keine Einstellungen.</div>';
+      bindSectionNavigation(content, null, null);
       return;
     }
-    let body = `<div class="category-panel"><div class="category-head"><div class="category-icon">${icon(c.name)}</div><div class="category-head-copy"><div class="category-title-line"><h1>${esc(c.name)}</h1>${helpButton('category', c.name, c.name)}</div><p>${esc(c.description)}</p></div></div>`;
+    const navigation = [];
+    let body = `<div class="category-panel"><p class="settings-category-description">${esc(c.description)}</p>`;
     if (app.model.status.startup_mode === 'FIRST_INSTALL_SETUP') body += `<div class="status-banner"><b>Erstinbetriebnahme:</b> ZEC bleibt fail-closed und sendet keine Gerätekommandos, bis alle Pflichtwerte ausdrücklich festgelegt, geprüft und gespeichert wurden.</div>`;
     else if (app.model.status.config_health !== 'valid') body += `<div class="status-banner"><b>Konfigurationsstatus:</b> ${esc(app.model.status.config_health)}. Configured bleibt reparierbar; effective nutzt den letzten gültigen Snapshot.</div>`;
     if (app.model.status.pending_restart) body += `<div class="status-banner"><b>Dienstneustart ausstehend.</b> ${app.model.status.pending_restart_keys.map(esc).join(', ')}</div>`;
     body += categoryGuidanceHtml(c.name);
     let renderedSettings = 0;
-    c.sections.forEach(section => {
+    c.sections.forEach((section, index) => {
       const rowParts = section.settings.map(settingHtml).filter(Boolean);
       renderedSettings += rowParts.length;
-      if (rowParts.length) body += `<section class="section-block"><div class="section-title-line"><h2>${esc(section.name)}</h2>${section.help ? helpButton('section', `${c.name}|||${section.name}`, section.name) : ''}</div>${section.help ? `<p class="section-purpose">${esc(section.help)}</p>` : ''}<div class="settings-grid">${rowParts.join('')}</div></section>`;
+      if (!rowParts.length) return;
+      // Registry position is stable across visibility filters; category identity
+      // and position prevent collisions even for equal section labels.
+      const anchor = `settings-section-${encodeURIComponent(c.name)}-${index}`;
+      navigation.push({anchor, name:section.name});
+      body += `<section class="section-block" id="${esc(anchor)}" aria-labelledby="${esc(anchor)}-title"><div class="section-title-line"><h2 id="${esc(anchor)}-title" tabindex="-1">${esc(section.name)}</h2>${section.help ? helpButton('section', `${c.name}|||${section.name}`, section.name) : ''}</div>${section.help ? `<p class="section-purpose">${esc(section.help)}</p>` : ''}<div class="settings-grid">${rowParts.join('')}</div></section>`;
     });
     const showAdmin = c.name === 'System & Diagnose' && app.mode === 'expert';
     if (renderedSettings === 0 && !showAdmin) body += emptyStateHtml(c);
@@ -547,7 +592,10 @@
       body += `</div></section>`;
     }
     body += '</div>';
-    content.innerHTML = body;
+    const nav = navigation.length > 1 ? `<nav class="settings-section-nav" aria-label="Rubriken dieser Kategorie"><select id="settingsSectionJump" aria-label="Rubrik auswählen">${navigation.map(section => `<option value="${esc(section.anchor)}">${esc(section.name)}</option>`).join('')}</select><button id="settingsSectionGo" type="button" aria-label="Zur ausgewählten Rubrik springen">Anzeigen</button></nav>` : '';
+    const header = `<header class="category-head settings-category-sticky"><div class="category-icon">${icon(c.name)}</div><div class="category-head-copy"><div class="category-title-line"><h1>${esc(c.name)}</h1>${helpButton('category', c.name, c.name)}</div></div>${nav}</header>`;
+    content.innerHTML = header + body;
+    bindSectionNavigation(content, previousChoice, previousFocus);
     bindInputs();
     bindHelpButtons();
     const showExpert = $('#showExpertMode');
@@ -557,7 +605,7 @@
       const key = button.dataset.primarySourceJump;
       const target = targetForSettingKey(key);
       if (!target) return;
-      target.scrollIntoView({behavior:'smooth', block:'center'});
+      target.scrollIntoView({behavior:settingsScrollBehavior(), block:'center'});
       target.classList.add('guided-target');
       setTimeout(() => target.classList.remove('guided-target'), 1400);
       target.querySelector('input,select,button')?.focus({preventScroll:true});
@@ -677,7 +725,7 @@
       render();
       setTimeout(() => {
         const target = targetForSettingKey(setting.key);
-        target?.scrollIntoView({behavior:'smooth',block:'center'});
+        target?.scrollIntoView({behavior:settingsScrollBehavior(),block:'center'});
         target?.classList.add('guided-target');
         setTimeout(()=>target?.classList.remove('guided-target'), 1800);
       }, 50);
@@ -855,7 +903,7 @@
     render();
     setTimeout(()=>{
       const el = targetForSettingKey(key);
-      el?.scrollIntoView({behavior:'smooth',block:'center'});
+      el?.scrollIntoView({behavior:settingsScrollBehavior(),block:'center'});
       el?.classList.add('guided-target');
       setTimeout(()=>el?.classList.remove('guided-target'),1800);
       el?.querySelector('input,select,button')?.focus({preventScroll:true});
@@ -870,7 +918,7 @@
       closeHelpModal();
       app.mode='expert'; storageSet('zecSettingsMode', app.mode);
       const target=settingByKey(key); app.category=target?._category || app.category; render();
-      setTimeout(()=>targetForSettingKey(key)?.scrollIntoView({behavior:'smooth',block:'center'}),60);
+      setTimeout(()=>targetForSettingKey(key)?.scrollIntoView({behavior:settingsScrollBehavior(),block:'center'}),60);
     });
   }
   function bindHelpButtons() {
@@ -1124,7 +1172,7 @@
     render();
     setTimeout(() => {
       const target = targetForSettingKey(key);
-      target?.scrollIntoView({behavior:'smooth', block:'center'});
+      target?.scrollIntoView({behavior:settingsScrollBehavior(), block:'center'});
       target?.querySelector('input,select,button')?.focus({preventScroll:true});
     }, 50);
   }

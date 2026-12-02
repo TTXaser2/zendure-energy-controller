@@ -94,20 +94,23 @@ class V129MeasurementCompatibilityTests(unittest.TestCase):
         state = ControllerState()
         cfg = {
             "MQTT_CONNECTED": True,
+            "DEVICE_ID": "synthetic-headunit",
             "ZENDURE_MQTT_CRITICAL_GROUP_STALE_SECONDS": 60,
             "ZENDURE_MQTT_AFTER_RESTART_GRACE_SECONDS": 60,
         }
-        state.mark_zendure_mqtt_connect(100.0)
-        state.track_zendure_mqtt_topic("Zendure/soc", "50", True, "soc", now=101.0)
-        state.track_zendure_mqtt_topic("Zendure/power", "0", True, "headunit_power", now=101.0)
-        state.update_zendure_mqtt_status(cfg, now=102.0)
+        state.mark_zendure_mqtt_connect(100.0, now_monotonic=100.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/electricLevel", "50", True, "soc", now=101.0, received_monotonic=101.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/gridInputPower", "0", True, "headunit_power", now=101.0, received_monotonic=101.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/outputHomePower", "0", True, "headunit_power", now=101.0, received_monotonic=101.0)
+        state.update_zendure_mqtt_status(cfg, now=102.0, now_monotonic=102.0)
         snap = state.snapshot()
         self.assertEqual(snap["zendure_mqtt_overall_status"], "ZENDURE_MQTT_RETAINED_ONLY")
         self.assertTrue(snap["zendure_mqtt_retained_only"])
 
-        state.track_zendure_mqtt_topic("Zendure/soc", "51", False, "soc", now=103.0)
-        state.track_zendure_mqtt_topic("Zendure/power", "10", False, "headunit_power", now=103.0)
-        state.update_zendure_mqtt_status(cfg, now=104.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/electricLevel", "51", False, "soc", now=103.0, received_monotonic=103.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/gridInputPower", "10", False, "headunit_power", now=103.0, received_monotonic=103.0)
+        state.track_zendure_mqtt_topic("Zendure/sensor/synthetic-headunit/outputHomePower", "0", False, "headunit_power", now=103.0, received_monotonic=103.0)
+        state.update_zendure_mqtt_status(cfg, now=104.0, now_monotonic=104.0)
         snap = state.snapshot()
         self.assertEqual(snap["zendure_mqtt_overall_status"], "ZENDURE_MQTT_OK")
         self.assertTrue(snap["zendure_mqtt_live_confirmed"])

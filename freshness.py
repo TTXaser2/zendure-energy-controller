@@ -13,6 +13,8 @@ machine-readable reason.
 """
 
 import time
+import math
+import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -112,3 +114,131 @@ def boolean_status(
         age_s=None,
         reason=ok_reason if valid else (false_reason or f"{name.upper()}_INVALID"),
     )
+
+
+class MqttRecoveryEvidence:
+    """Bounded diagnostic continuity proof for the existing critical groups.
+
+    Serialized by ControllerState.lock. The AC group needs independent live
+    receipts for both directions. Neither this state nor its count authorizes
+    commands, changes a polling deadline or resolves the existing incident.
+    """
+    required = {"electricLevel": "soc", "gridInputPower": "headunit_power",
+                "outputHomePower": "headunit_power"}
+
+    def __init__(self):
+        self.device = ""
+        self.timeout_s = 90
+        self.latest = {}
+        self.since = None
+        self.window_id = None
+        self.counts = {}
+        self.reason = "NO_CONTINUOUS_LIVE_EVIDENCE"
+
+    def break_window(self, reason):
+        self.since = None
+        self.window_id = None
+        self.counts.clear()
+        self.reason = reason
+
+    def reset(self, reason="CONTEXT_RESET"):
+        self.latest.clear()
+        self.break_window(reason)
+
+    def configure(self, device, timeout_s):
+        device = str(device or "").strip()
+        if (device, timeout_s) != (self.device, self.timeout_s):
+            self.reset("CONTEXT_CHANGED")
+            self.device, self.timeout_s = device, timeout_s
+
+    def _current(self, now, connected):
+        return bool(connected and self.device and self.timeout_s > 0
+                    and all(key in self.latest and self.latest[key][1]
+                            and 0 <= now - self.latest[key][0] <= self.timeout_s
+                            for key in self.required))
+
+    def observe(self, topic, group, valid, receipt, retained, connected):
+        prefix = f"Zendure/sensor/{self.device}/"
+        if not self.device or not topic.startswith(prefix) or retained:
+            return
+        prop = topic[len(prefix):]
+        if self.required.get(prop) != group:
+            return
+        if not connected:
+            self.reset("DISCONNECTED")
+            return
+        old = self.latest.get(prop)
+        if old is not None and receipt <= old[0]:
+            # Equal deliveries never increase distinct counts; a contradictory
+            # invalid delivery cannot be used to certify continuity either.
+            if receipt == old[0] and not valid:
+                self.latest[prop] = (receipt, False)
+                self.break_window("INVALID_REQUIRED_PROPERTY")
+            return
+        # Detect a gap even if no controller tick occurred during the gap.
+        if self.since is not None and not self._current(receipt, connected):
+            self.break_window("CRITICAL_GROUP_GAP")
+        self.latest[prop] = (receipt, bool(valid))
+        if not self._current(receipt, connected):
+            self.break_window("INVALID_REQUIRED_PROPERTY" if not valid else "CRITICAL_GROUP_NOT_CURRENT")
+            return
+        if self.since is None:
+            self.since = receipt
+            # Opaque per-window identity; not a device identifier or wall clock.
+            self.window_id = uuid.uuid4().hex
+            self.counts = {key: 1 for key in self.required}
+        else:
+            self.counts[prop] = min(2, self.counts.get(prop, 0) + 1)
+        self.reason = "CONTINUOUS_LIVE_OBSERVATION"
+
+    def snapshot(self, now, connected):
+        if not self._current(now, connected) or (self.since is not None and now < self.since):
+            self.break_window("DISCONNECTED" if not connected else "CRITICAL_GROUP_NOT_CURRENT")
+        elapsed = now - self.since if self.since is not None else 0.0
+        counts = {"soc": self.counts.get("electricLevel", 0),
+                  "headunit_power": min(self.counts.get("gridInputPower", 0), self.counts.get("outputHomePower", 0))}
+        stable = self.since is not None and elapsed >= self.timeout_s and min(counts.values()) >= 2
+        phase = "STABLE" if stable else "RECEIVING" if self.since is not None else "NOT_CURRENT"
+        ages = [now - self.latest[k][0] for k in self.required if k in self.latest]
+        critical_age = max(ages) if len(ages) == len(self.required) and min(ages) >= 0 else None
+        return {"phase": phase, "stable": stable, "continuous_s": elapsed,
+                "window_id": self.window_id, "critical_age_s": critical_age,
+                "required_s": self.timeout_s, "distinct_group_observations_min2": counts,
+                "reason": "STABLE_LIVE_WINDOW" if stable else self.reason,
+                "diagnostic_only": True}
+
+
+def mqtt_current_diagnostic_evidence(snapshot):
+    """Tri-state current critical MQTT evidence, diagnostic-only.
+
+    Cached controller classification is necessary, not sufficient. Require the
+    bounded live observation window at the snapshot's monotonic time. Unknown
+    is not a recovery; do not turn continuity proof into command authority.
+    """
+    status = snapshot.get("zendure_mqtt_overall_status")
+    if status in ("ZENDURE_MQTT_STALE", "ZENDURE_MQTT_PARTIAL_STALE",
+                  "ZENDURE_MQTT_RETAINED_ONLY", "ZENDURE_MQTT_AFTER_BROKER_RESTART_NO_LIVE_UPDATES"):
+        return False
+    if status != "ZENDURE_MQTT_OK":
+        return None
+    raw = snapshot.get("zendure_mqtt_recovery")
+    if not isinstance(raw, dict) or raw.get("diagnostic_only") is not True:
+        return None
+    if raw.get("phase") == "NOT_CURRENT" or snapshot.get("mqtt_connected") is False or snapshot.get("zendure_mqtt_live_confirmed") is False:
+        return False
+    if snapshot.get("mqtt_connected") is not True or snapshot.get("zendure_mqtt_live_confirmed") is not True:
+        return None
+    for key in ("zendure_mqtt_missing_critical_groups", "zendure_mqtt_stale_critical_groups"):
+        if any(g in str(snapshot.get(key) or "").split(",") for g in ("soc", "headunit_power")):
+            return False
+    def number(v):
+        return type(v) in (int, float) and math.isfinite(v) and v >= 0
+    age, limit = raw.get("critical_age_s"), raw.get("required_s")
+    if not number(age) or not number(limit) or limit <= 0:
+        return None
+    if age > limit:
+        return False
+    counts = raw.get("distinct_group_observations_min2")
+    if not isinstance(counts, dict) or not all(type(counts.get(g)) is int and counts[g] in (1, 2) for g in ("soc", "headunit_power")):
+        return None
+    return True if raw.get("phase") in ("RECEIVING", "STABLE") else None

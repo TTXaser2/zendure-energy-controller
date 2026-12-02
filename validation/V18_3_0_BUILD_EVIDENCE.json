@@ -1,0 +1,36 @@
+{
+  "format": "ZEC_BUILD_EVIDENCE_V1",
+  "release": {
+    "version": "18.3.0",
+    "label": "V18.3.0",
+    "build_id": "v18.3.0-20261201"
+  },
+  "status": "PASS",
+  "test_file_count": 334,
+  "full_regression": {
+    "status": "PASS",
+    "tests": 3082,
+    "subtests": 1226
+  },
+  "resourcewarning_regression": {
+    "status": "PASS",
+    "tests": 3082,
+    "subtests": 1226,
+    "warnings_mode": "error::ResourceWarning"
+  },
+  "scope": "Actual CP287 held correction dual regression; exact final staging regression and package/system/security evidence separately bound externally; no field/publication approval",
+  "qa_source_sha256": "0591da370a02693ba809c0eee72780fcc610c8e9f03dbbb7af9fcc69780d5a45",
+  "raw_evidence_sha256": {
+    "collection.log": "61f4fafcbe561d84b62f0dd4c785d82daab9a8c8f353bc8df6113c5e75dfb470",
+    "regular.run.json": "bc4a749db2c1e907dc295d7fea9e489c5d8485f43ec1d434397c2a1356bf6a8c",
+    "strict.run.json": "7c4f8380795d086e2f38ed551f0677eeb4e6946e182675e65b512cf0bf4a05ce",
+    "source_sha256.txt": "94027be7926bcc47e3a3a003d2f419584e43deac22da2804b1384951ec441579",
+    "DUAL.json": "828363bd91253ba4aa4953e18ef5a967b93c4b2dc20363c44153fb5b7b6b6fb4",
+    "strict.worker.json": "2bd8ba85d7b35a29dd19e8937ee96dc343d8a57ca54369002fd369584dc8c0f1",
+    "strict.log": "ad8789e6663669ed4c71afd6182e18cc02fab3ca0d5ae8f4bb98493168950eae",
+    "regular.worker.json": "b141e872fb837d7d229704ee4f2c8c8abd54ed3e9c2dfaf7f509c4099eb37503",
+    "regular.log": "654c934f462ca3dd716fe418babbfac6c11af706b326690fdd75c555ea160eda"
+  },
+  "field_status": "FIELD_PENDING",
+  "publication_status": "PUBLICATION_PENDING"
+}

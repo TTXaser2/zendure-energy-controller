@@ -5,7 +5,9 @@
 # See LICENSE, NOTICE and DISCLAIMER.md for license, attribution and warranty information.
 
 import time
+import math
 import uuid
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
@@ -39,6 +41,7 @@ from state import ControllerState
 from zendure_local_api import (
     ZendureLocalApiClient,
     ZendureLocalApiWorker,
+    local_api_identity_status,
     WORKER_BACKOFF,
     WORKER_DISABLED,
     WORKER_IDLE,
@@ -156,12 +159,12 @@ class ZendureController:
         self._last_physical_non_neutral_direction: str = ""
         # V12.12.2 Harvest time contract: elapsed monotonic time advances only
         # on distinct fresh source observations. Wall-clock changes never affect it.
-        self._harvest_last_observation_token: Optional[Tuple[Optional[float], Optional[float]]] = None
+        self._harvest_last_observation_token: Optional[tuple] = None
         self._harvest_last_observation_monotonic: Optional[float] = None
         # V17 Fast Capture has an independent distinct/fresh timeline. Harvest
         # persistence cannot be reused because its eligibility/reset contract is
         # deliberately different.
-        self._fast_capture_last_observation_token: Optional[Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]] = None
+        self._fast_capture_last_observation_token: Optional[tuple] = None
         self._fast_capture_last_observation_monotonic: Optional[float] = None
         self._fast_capture_last_mode: str = "off"
         self._fast_capture_return_to_baseline_pending: bool = False
@@ -652,6 +655,16 @@ class ZendureController:
         return True
 
     def _update_command_readback_diagnostics(self, cfg: Dict[str, Any]) -> None:
+        # Bound live comparisons are owned by State under its observation lock.
+        # The legacy diagnostic path remains for non-bound callers.
+        max_age_s = max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
+        with self.state.lock:
+            self.state.bind_command_readback_context(cfg.get("DEVICE_ID"))
+            if self.state.refresh_bound_command_match(max_age_s):
+                return
+            self._update_legacy_command_readback_diagnostics(cfg)
+
+    def _update_legacy_command_readback_diagnostics(self, cfg: Dict[str, Any]) -> None:
         batch = self._desired_command_batch
         if batch is None or batch.intent == INTENT_IDLE:
             matches = False
@@ -875,6 +888,8 @@ class ZendureController:
     def run_once(self, cfg: Dict[str, Any]) -> None:
         now = time.time()
         with self.state.lock:
+            if "DEVICE_ID" in cfg:
+                self.state.bind_command_readback_context(cfg.get("DEVICE_ID"))
             self.state.loop_counter += 1
             self.state.reset_active_limiters()
             self.state.update_mode_duration()
@@ -1054,6 +1069,8 @@ class ZendureController:
             # command/readback and fresh physical 0-W evidence; never publish a
             # new command or reopen discharge to effect the state transition.
             with self.state.lock:
+                self.state.bind_command_readback_context(cfg.get("DEVICE_ID"))
+                self.state.refresh_bound_command_match(max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30)))
                 recoverable_stale = (
                     self.state.current_mode == "SAFE_STATE"
                     and str(self.state.control_reason or "").startswith(
@@ -1157,30 +1174,36 @@ class ZendureController:
         integrated = bool(primary_storage_integration_enabled(cfg))
         command_ready, _ = self._fast_capture_command_ready()
         now = time.time()
+        now_monotonic = time.monotonic()
         with self.state.lock:
+            self.state._refresh_admitted_power_status_locked(now, now_monotonic)
             grid_epoch = self.state.grid_power_sample_epoch
-            zendure_epoch = self.state.zendure_power_observation_updated_epoch
-            primary_epoch = (self.state.last_sma_battery_update_epoch
-                             if integrated else None)
+            grid_age = (self.state.grid_observation_age(now_epoch=now, now_monotonic=now_monotonic)
+                        if self.state._grid_live_admission_seen else
+                        self.state._mqtt_observation_age(now, grid_epoch))
+            grid_token = self.state.observation_sample_token("grid", now_monotonic=now_monotonic)
+            ac_token = self.state.observation_sample_token("ac", now_monotonic=now_monotonic)
+            zendure_age = self.state.power_observation_age(now_epoch=now, now_monotonic=now_monotonic)
+            primary_age = self.state.primary_observation_age(now_epoch=now, now_monotonic=now_monotonic)
+            primary_token = self.state.observation_sample_token("primary", now_monotonic=now_monotonic)
             direction = str(self.state.zendure_power_observation_direction or "UNKNOWN").upper()
             signed = self.state.zendure_power_observation_signed_w
             # AC-grid physical neutrality/charge; never infer from sent target.
             independent = bool(self.state.actual_zendure_power_valid
                                and direction in {"CHARGE", "NEUTRAL"} and signed is not None)
             observation = PvSnapshot(
-                monotonic_s=time.monotonic(),
-                grid_w=self.state.raw_grid_power, grid_sample=str(grid_epoch) if grid_epoch is not None else None,
-                zendure_signed_w=signed, zendure_sample=str(zendure_epoch) if zendure_epoch is not None else None,
+                monotonic_s=now_monotonic,
+                grid_w=self.state.raw_grid_power, grid_sample=grid_token,
+                zendure_signed_w=signed, zendure_sample=ac_token,
                 primary_integrated=integrated,
                 primary_signed_w=self.state.sma_battery_display_power if integrated else None,
-                primary_sample=str(primary_epoch) if primary_epoch is not None else None,
-                grid_fresh=bool(self.state.grid_power_valid and grid_epoch is not None
-                                and 0 <= now - float(grid_epoch) <= 15),
-                zendure_fresh=bool(independent and zendure_epoch is not None
-                                   and 0 <= now - float(zendure_epoch) <= 15),
+                primary_sample=primary_token if integrated else None,
+                grid_fresh=bool(self.state.grid_power_valid and grid_age is not None and grid_age <= 15),
+                zendure_fresh=bool(independent and zendure_age is not None
+                                   and zendure_age <= 15),
                 primary_fresh=bool(not integrated or
-                                   (self.state.second_battery_data_valid and primary_epoch is not None
-                                    and 0 <= now - float(primary_epoch) <= 15)),
+                                   (self.state.second_battery_data_valid and primary_age is not None
+                                    and primary_age <= 15)),
                 direction_independent=independent,
                 command_ready=command_ready,
             )
@@ -1291,26 +1314,37 @@ class ZendureController:
             # emergency dispatch; device/SmartMode/safety gates still apply.
             integrated = bool(primary_storage_integration_enabled(cfg))
             now = time.time()
+            now_monotonic = time.monotonic()
             with self.state.lock:
+                self.state._refresh_admitted_power_status_locked(now, now_monotonic)
                 readings = GridInputs(
                     today=datetime.now().date(), now_epoch=now,
-                    monotonic_s=time.monotonic(),
+                    monotonic_s=now_monotonic,
                     manual_mode=str(cfg.get("MANUAL_MODE", "AUTO")),
-                    soc=self.state.battery_soc,
+                    soc=(self.state.battery_soc if not self.state._selected_soc_owner
+                         or self.state._soc_received_monotonic is not None else None),
                     soc_epoch=self.state.last_soc_update_epoch,
                     soc_timeout_s=float(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)),
+                    soc_received_monotonic=self.state._soc_received_monotonic,
                     grid_w=self.state.raw_grid_power,
                     grid_epoch=self.state.grid_power_sample_epoch,
+                    grid_received_monotonic=self.state.grid_power_sample_monotonic,
+                    grid_live_admitted=self.state._grid_live_admission_seen,
                     grid_valid=bool(self.state.grid_power_valid),
                     device_power_w=self.state.zendure_power_observation_signed_w,
                     device_power_epoch=self.state.zendure_power_observation_updated_epoch,
+                    device_power_received_monotonic=self.state._power_observation_received_monotonic,
+                    device_power_live_admitted=self.state._power_live_admission_seen,
                     device_power_valid=bool(self.state.actual_zendure_power_valid),
                     device_power_direction=str(self.state.zendure_power_observation_direction or "UNKNOWN"),
                     command_ready=command_ready,
                     primary_integrated=integrated,
                     primary_power_w=self.state.sma_battery_display_power if integrated else None,
-                    primary_soc=self.state.sma_battery_soc if integrated else None,
+                    primary_soc=self.state.primary_property_value("soc", 15, now_monotonic=now_monotonic) if integrated else None,
                     primary_epoch=self.state.last_sma_battery_update_epoch if integrated else None,
+                    primary_received_monotonic=self.state.last_sma_battery_update_monotonic,
+                    primary_floor_received_monotonic=self.state.primary_storage_current_discharge_floor_last_update_monotonic,
+                    primary_live_admitted=self.state.primary_storage_last_success_monotonic is not None,
                     primary_valid=bool(self.state.second_battery_data_valid and
                                        self.state.second_battery_data_fresh),
                     primary_floor_supported=bool(self.state.primary_storage_current_discharge_floor_supported),
@@ -1455,12 +1489,23 @@ class ZendureController:
         self.state.set_mode("CHARGE" if sent > 0 else "HOLD")
         return True
 
+    @staticmethod
+    def _grid_config_context(cfg: Dict[str, Any]) -> tuple:
+        source = str(cfg.get("GRID_METER_SOURCE", "shelly_http") or "shelly_http")
+        if source == "sma_energy_meter_udp":
+            return (source, *SmaEnergyMeterClient.configuration_key(cfg))
+        return (source, str(cfg.get("SHELLY_IP", "") or ""))
+
     def update_sma_energy_meter_status(self, cfg: Dict[str, Any]) -> None:
         """Keep the passive SMA direct source listener and status snapshot current."""
+        context = self._grid_config_context(cfg)
+        self.state.bind_grid_context(context)
         try:
             self.sma_energy_meter.ensure_started(cfg)
             snap = self.sma_energy_meter.snapshot()
             with self.state.lock:
+                if context[0] == "sma_energy_meter_udp":
+                    self.state.bind_grid_context(context, snap.generation)
                 self.state.sma_energy_meter_enabled = snap.enabled
                 self.state.sma_energy_meter_running = snap.running
                 self.state.sma_energy_meter_power_w = snap.last_power_w
@@ -1593,48 +1638,67 @@ class ZendureController:
         else:
             source_label = "Shelly-kompatible HTTP-Quelle"
             source_display = "Shelly-kompatible HTTP-Quelle"
+        context = self._grid_config_context(cfg)
+        self.state.bind_grid_context(context)
         stale_timeout_key = "SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS" if source == "sma_energy_meter_udp" else "SHELLY_STALE_TIMEOUT_SECONDS"
         limiter_code = "SMA_GRID_STALE" if source == "sma_energy_meter_udp" else "SHELLY_STALE"
         try:
             if source == "sma_energy_meter_udp":
-                raw = self.sma_energy_meter.read_grid_power(cfg)
-                source_sample_epoch = self.sma_energy_meter.snapshot().last_received_epoch
+                observation = self.sma_energy_meter.read_grid_observation(cfg)
+                self.state.bind_grid_context(context, observation.generation)
+                raw = float(observation.last_power_w)
+                source_sample_epoch = observation.last_received_epoch
+                source_sample_monotonic = observation.last_received_monotonic
             else:
                 raw = self.shelly.read_grid_power(cfg)
+                source_sample_monotonic = time.monotonic()
                 source_sample_epoch = time.time()
+            receipt_age = self.state._mqtt_observation_age(time.monotonic(), source_sample_monotonic)
+            if receipt_age is None:
+                raise RuntimeError("Netzleistungsdaten: ungültige monotone Empfangszeit")
             plausibility_limit = float(cfg.get("GRID_POWER_PLAUSIBILITY_MAX_ABS_W", 30000) or 30000)
             if plausibility_limit > 0 and abs(float(raw)) > plausibility_limit:
                 raise RuntimeError(
                     f"Netzleistungswert unplausibel: {float(raw):.1f} W überschreitet absolute Grenze {plausibility_limit:.0f} W"
                 )
-            smoothed = self.state.update_power_history(raw, int(cfg["MOVING_AVERAGE_SAMPLES"]))
             now = time.time()
             now_text = datetime.now().strftime("%H:%M:%S")
-            with self.state.lock:
+            guard = (self.sma_energy_meter.observation_guard(observation)
+                     if source == "sma_energy_meter_udp" else nullcontext())
+            with guard, self.state.lock:
+                smoothed = self.state.update_power_history(
+                    raw, int(cfg["MOVING_AVERAGE_SAMPLES"]), source=source,
+                    device_key=observation.selected_device_key if source == "sma_energy_meter_udp" else "",
+                    received_monotonic=source_sample_monotonic,
+                )
                 self.state.raw_grid_power = raw
                 self.state.grid_power = smoothed
                 self.state.current_rule_deviation = round(smoothed, 1)
                 self.state.last_shelly_update_epoch = now
-                self.state.grid_power_sample_epoch = float(source_sample_epoch or now)
+                self.state.grid_power_sample_epoch = float(source_sample_epoch)
+                self.state.grid_power_sample_monotonic = source_sample_monotonic
+                self.state._grid_live_admission_seen = True
                 self.state.last_shelly_update_time = now_text
                 self.state.grid_meter_source = source
                 self.state.raw_grid_source = source_display
                 self.state.grid_power_valid = True
                 self.state.grid_power_used_for_control = bool(for_control)
-                self.state.grid_power_age_seconds = 0
+                self.state.grid_power_age_seconds = int(receipt_age)
                 self.state.grid_power_validity_reason = "OK"
             if cfg.get("LOG_VALUES", False):
                 suffix = "Regelung" if for_control else "Anzeige"
                 self.log(f"[GRID/{suffix}/{source_label}] Rohwert: {raw:.1f} W | Mittelwert: {smoothed:.1f} W")
             return True
         except Exception as exc:
+            if source == "sma_energy_meter_udp":
+                self.state.bind_grid_context(context, getattr(self.sma_energy_meter, "generation", None))
             self.state.set_error(f"{source_label} Fehler: {exc}")
             with self.state.lock:
                 self.state.grid_meter_source = source
                 self.state.raw_grid_source = source_display
                 self.state.grid_power_used_for_control = False
-                if self.state.last_shelly_update_epoch is not None:
-                    self.state.grid_power_age_seconds = max(0, int(time.time() - self.state.last_shelly_update_epoch))
+                age = self.state.grid_observation_age()
+                self.state.grid_power_age_seconds = int(age) if age is not None else None
                 exc_text = str(exc)
                 if "unplausibel" in exc_text.lower():
                     self.state.grid_rejected_count_since_start += 1
@@ -1646,11 +1710,11 @@ class ZendureController:
                         self.state.grid_last_rejected_value_w = None
                 self.state.grid_power_validity_reason = exc_text if "unplausibel" in exc_text.lower() else f"{source_label} nicht aktuell"
             with self.state.lock:
-                last_update = self.state.last_shelly_update_epoch
+                grid_age = self.state.grid_observation_age()
             if not for_control:
                 return False
             if cfg.get("SAFE_STATE_ON_SHELLY_ERROR", True):
-                if last_update is None or time.time() - last_update > cfg.get(stale_timeout_key, 15):
+                if grid_age is None or grid_age > cfg.get(stale_timeout_key, 15):
                     self.state.add_limiter(limiter_code)
                     self.safe_state(f"{source_label} Netzleistungsdaten nicht aktuell")
                     return False
@@ -1669,17 +1733,12 @@ class ZendureController:
     def mqtt_soc_is_fresh(self, cfg: Dict[str, Any]) -> bool:
         with self.state.lock:
             soc = self.state.mqtt_battery_soc
-            last_soc = self.state.last_mqtt_soc_update_epoch
-        if soc is None or last_soc is None:
-            return False
-        return (time.time() - last_soc) <= cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)
+            age = self.state.soc_observation_age("MQTT")
+        return soc is not None and age is not None and age <= cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)
 
     def zendure_power_is_fresh(self, cfg: Dict[str, Any]) -> bool:
-        with self.state.lock:
-            last_power = self.state.last_zendure_power_update_epoch
-        if last_power is None:
-            return False
-        return (time.time() - last_power) <= cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)
+        age = self.state.selected_ac_power_age()
+        return age is not None and age <= cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)
 
     def update_zendure_telemetry_from_local_api(self, cfg: Dict[str, Any]) -> None:
         """Compatibility wrapper for the RC18 immutable snapshot apply."""
@@ -1689,34 +1748,70 @@ class ZendureController:
         """Apply at most one new worker snapshot in the controller thread.
 
         The method performs no network I/O and never waits for the worker. It
-        returns ``True`` only when a new worker snapshot/attempt was processed.
+        returns ``True`` for a new worker snapshot/attempt or a changed selection.
         """
         worker = self.zendure_api_worker
         if worker is None:
             return False
 
-        snapshot = worker.latest_snapshot()
-        current_generation = worker.config_generation
+        # State -> worker-config -> immutable snapshot. The HTTP worker never
+        # acquires State. Queue diagnostics and flush only after both locks.
+        events = []
+        with self.state.lock, worker.admission_context() as (worker_cfg, accepting):
+            snapshot = worker.latest_snapshot()
+            processed = self._apply_local_api_snapshot_locked(cfg, snapshot, worker_cfg, accepting, events)
+        for event_type, values in events:
+            self._write_local_api_runtime_event(cfg, event_type, values)
+        return processed
+
+    def _apply_local_api_snapshot_locked(self, cfg, snapshot, worker_cfg, accepting, events):
+        """Commit report/selection atomically under the state and worker-config guards."""
+        def emit(event_type, values):
+            events.append((event_type, values))
+
+        current_generation = worker_cfg.generation
         now_monotonic = time.monotonic()
         stale_after_s = max(
             30.0,
             3.0 * max(1.0, float(cfg.get("ZENDURE_LOCAL_API_POLL_INTERVAL_SECONDS", 5) or 5)),
         )
         success_age_s = (
-            max(0.0, now_monotonic - float(snapshot.last_success_monotonic))
+            now_monotonic - float(snapshot.last_success_monotonic)
             if snapshot.last_success_monotonic is not None else None
         )
-        snapshot_valid = bool(
-            snapshot.successful_data is not None
+        # Generation alone cannot prove that a report belongs to our Zendure.
+        # Check the actual reported identity again at the point of consumption.
+        identity_status = (
+            local_api_identity_status(snapshot.successful_data.device_sn, cfg.get("DEVICE_ID"))
+            if snapshot.successful_data is not None else "NO_REPORT"
+        )
+        generation_valid = bool(
+            accepting and worker_cfg.enabled
+            and snapshot.worker_state not in (WORKER_DISABLED, WORKER_STOPPING, WORKER_STOPPED)
+            and cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False)
+            and worker_cfg.device_id == cfg.get("DEVICE_ID")
+            and worker_cfg.local_ip == str(cfg.get("ZENDURE_LOCAL_IP", "") or "").strip()
+            and worker_cfg.soc_priority == str(cfg.get("ZENDURE_LOCAL_API_SOC_PRIORITY", "properties_first") or "properties_first")
+            and snapshot.successful_data is not None
             and snapshot.successful_data_config_generation == current_generation
         )
+        snapshot_valid = generation_valid and identity_status == "MATCHED"
+        try:
+            wall_receipt = float(snapshot.last_success_wall_epoch)
+            datetime.fromtimestamp(wall_receipt)
+        except (TypeError, ValueError, OverflowError, OSError):
+            wall_receipt = None
         snapshot_stale = bool(
             not snapshot_valid
+            or wall_receipt is None
             or success_age_s is None
-            or success_age_s > stale_after_s
+            or not math.isfinite(success_age_s)
+            or not 0 <= success_age_s <= stale_after_s
         )
 
         with self.state.lock:
+            self.state.bind_command_readback_context(cfg.get("DEVICE_ID"), current_generation,
+                reject_http=not snapshot_valid)
             self.state.zendure_local_api_worker_state = snapshot.worker_state
             self.state.zendure_local_api_worker_config_generation = current_generation
             self.state.zendure_local_api_snapshot_sequence = snapshot.snapshot_sequence
@@ -1727,6 +1822,7 @@ class ZendureController:
             self.state.zendure_local_api_last_success_epoch = snapshot.last_success_wall_epoch
             self.state.zendure_local_api_last_success_monotonic = snapshot.last_success_monotonic
             self.state.zendure_local_api_snapshot_valid = snapshot_valid
+            self.state.zendure_local_api_identity_status = identity_status
             self.state.zendure_local_api_snapshot_stale = snapshot_stale
             self.state.zendure_local_api_snapshot_stale_after_s = stale_after_s
             self.state.zendure_local_api_last_request_duration_ms = snapshot.request_duration_ms
@@ -1736,25 +1832,25 @@ class ZendureController:
             self.state.zendure_local_api_parse_warning_count = snapshot.parse_warning_count
 
         if snapshot.snapshot_sequence == self._last_seen_local_api_snapshot_sequence:
-            return False
+            return self._reselect_admitted_http_headunit(cfg, snapshot, current_generation, snapshot_valid and not snapshot_stale, emit)
         self._last_seen_local_api_snapshot_sequence = snapshot.snapshot_sequence
 
         previous_worker_state = self._last_local_api_worker_state
         self._last_local_api_worker_state = snapshot.worker_state
         if snapshot.worker_state == WORKER_BACKOFF and previous_worker_state != WORKER_BACKOFF:
-            self._write_local_api_runtime_event(cfg, "local_api_backoff_entered", {
+            emit("local_api_backoff_entered", {
                 "snapshot_sequence": snapshot.snapshot_sequence,
                 "success_sequence": snapshot.data_success_sequence,
                 "backoff_remaining_s": round(snapshot.backoff_remaining_s(now_monotonic), 3),
                 "error_code": snapshot.latest_error_code,
             })
         elif previous_worker_state == WORKER_BACKOFF and snapshot.worker_state != WORKER_BACKOFF:
-            self._write_local_api_runtime_event(cfg, "local_api_backoff_left", {
+            emit("local_api_backoff_left", {
                 "snapshot_sequence": snapshot.snapshot_sequence,
                 "success_sequence": snapshot.data_success_sequence,
             })
         if snapshot.worker_state == WORKER_STOPPED and previous_worker_state != WORKER_STOPPED:
-            self._write_local_api_runtime_event(cfg, "local_api_worker_stopped", {
+            emit("local_api_worker_stopped", {
                 "snapshot_sequence": snapshot.snapshot_sequence,
             })
 
@@ -1770,6 +1866,7 @@ class ZendureController:
                 "snapshot_sequence": snapshot.snapshot_sequence,
                 "success_sequence": snapshot.data_success_sequence,
                 "worker_config_generation": snapshot.config_generation,
+                "identity_status": identity_status,
                 "attempt_ok": snapshot.latest_attempt_ok,
                 "request_duration_ms": None if snapshot.request_duration_ms is None else round(snapshot.request_duration_ms, 3),
                 "consecutive_errors": snapshot.consecutive_error_count,
@@ -1777,18 +1874,22 @@ class ZendureController:
                 "error_code": snapshot.latest_error_code,
                 "parse_warning_count": snapshot.parse_warning_count,
             }
-            self._write_local_api_runtime_event(cfg, "local_api_attempt_completed", attempt_event)
+            emit("local_api_attempt_completed", attempt_event)
             if snapshot.latest_error_code == "SUPERSEDED_CONFIG":
-                self._write_local_api_runtime_event(cfg, "local_api_snapshot_discarded_generation_mismatch", attempt_event)
+                emit("local_api_snapshot_discarded_generation_mismatch", attempt_event)
             elif snapshot.latest_attempt_ok is False:
-                self._write_local_api_runtime_event(cfg, "local_api_worker_error", attempt_event)
+                emit("local_api_worker_error", attempt_event)
             if snapshot.parse_warning_count:
-                self._write_local_api_runtime_event(cfg, "local_api_parse_warning", attempt_event)
+                emit("local_api_parse_warning", attempt_event)
 
             with self.state.lock:
                 if snapshot.latest_attempt_ok:
-                    self.state.last_local_api_error = "none"
-                    self.state.last_local_api_error_time = "-"
+                    self.state.last_local_api_error = (
+                        "none" if identity_status == "MATCHED" else "HTTP_IDENTITY_" + identity_status
+                    )
+                    self.state.last_local_api_error_time = (
+                        "-" if identity_status == "MATCHED" else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    )
                 elif snapshot.latest_error_code != "SUPERSEDED_CONFIG":
                     self.state.last_local_api_error = snapshot.latest_error_text or snapshot.latest_error_code
                     if snapshot.last_attempt_wall_epoch is not None:
@@ -1796,16 +1897,27 @@ class ZendureController:
                             snapshot.last_attempt_wall_epoch
                         ).strftime("%Y-%m-%d %H:%M:%S")
 
+        # A rejected identity must not reach ANY active SOC, power, pack or
+        # command property update below. Transport success remains separate.
+        if snapshot.data_success_sequence <= self._last_applied_local_api_success_sequence:
+            self._reselect_admitted_http_headunit(cfg, snapshot, current_generation, snapshot_valid and not snapshot_stale, emit)
+            return True
         if (
-            snapshot.data_success_sequence <= self._last_applied_local_api_success_sequence
-            or not snapshot_valid
+            not snapshot_valid
             or snapshot_stale
             or snapshot.successful_data is None
         ):
+            self.state.reselect_zendure_soc(cfg, http_eligible=False, now_monotonic=now_monotonic)
+            self.state.reselect_zendure_ac(cfg, http_eligible=False, now_monotonic=now_monotonic)
+            self.state.reselect_zendure_aux_power(cfg, http_eligible=False, now_monotonic=now_monotonic)
+            self.state.reselect_zendure_pack_properties(cfg, now_monotonic=now_monotonic)
             return True
 
         data = snapshot.successful_data
-        success_epoch = float(snapshot.last_success_wall_epoch or time.time())
+        # Explicit malformed observations revoke only their own selected-source
+        # property. Missing fields retain their original observation age.
+        invalid = set(data.invalid_telemetry_properties)
+        success_epoch = wall_receipt
         success_text = datetime.fromtimestamp(success_epoch).strftime("%H:%M:%S")
 
         command_properties = {
@@ -1818,11 +1930,15 @@ class ZendureController:
             "gridOffMode": data.grid_off_mode,
         }
         for property_name, value in command_properties.items():
-            if value is not None:
-                self.state.update_zendure_command_property(property_name, value, "Lokale API", success_epoch)
+            self.state.update_zendure_command_property(property_name, value, "Lokale API", success_epoch,
+                device_id=data.device_sn, received_monotonic=snapshot.last_success_monotonic,
+                generation=current_generation)
 
+        self.state.update_http_pack_inventory(data.device_sn, current_generation,
+            (p.pack_sn for p in data.packs), complete=data.pack_inventory_complete,
+            received_monotonic=snapshot.last_success_monotonic, timeout_s=stale_after_s)
         pack_metrics = []
-        if data.headunit_temperature_c is not None:
+        if data.headunit_temperature_c is not None or "hyperTmp" in invalid:
             pack_metrics.append({
                 "pack_sn": data.device_sn or str(cfg.get("DEVICE_ID", "headunit")),
                 "temperature_c": data.headunit_temperature_c,
@@ -1830,103 +1946,125 @@ class ZendureController:
             })
         for pack in data.packs:
             item: Dict[str, Any] = {"pack_sn": pack.pack_sn}
-            if pack.temperature_c is not None:
+            if pack.temperature_c is not None or "maxTemp" in pack.present_metric_properties:
                 item["temperature_c"] = pack.temperature_c
                 item["temperature_raw"] = pack.temperature_raw
-            if pack.power_w is not None:
+            if "power" in pack.present_metric_properties or pack.power_w is not None:
                 item["power_w"] = pack.power_w
-            if pack.soc_percent is not None:
+            if "socLevel" in pack.present_metric_properties or pack.soc_percent is not None:
                 item["soc_percent"] = pack.soc_percent
-            if pack.state is not None:
+            if "state" in pack.present_metric_properties or pack.state is not None:
                 item["state"] = pack.state
             pack_metrics.append(item)
 
-        mqtt_fresh = self.mqtt_soc_is_fresh(cfg)
         fallback_only = bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True))
-        use_api_as_active_soc = bool(
-            data.selected_api_soc is not None and (not fallback_only or not mqtt_fresh)
-        )
-        has_power = any(value is not None for value in (
-            data.pack_input_power_w,
-            data.output_home_power_w,
-            data.grid_input_power_w,
-            data.output_pack_power_w,
-            data.grid_off_power_w,
-            data.solar_input_power_w,
-        ))
-        use_api_as_active_power = bool(
-            has_power and (not fallback_only or not self.zendure_power_is_fresh(cfg))
-        )
-
         with self.state.lock:
             self.state.local_api_electric_level = data.electric_level
             self.state.local_api_pack_soc_level = data.pack_soc_level
             self.state.local_api_soc = data.selected_api_soc
+            self.state._api_soc_received_monotonic = snapshot.last_success_monotonic
+            self.state._api_soc_context = self.state.http_soc_context(cfg, current_generation)
             self.state.last_local_api_update_epoch = success_epoch
             self.state.last_local_api_update_time = success_text
             self.state.last_local_api_error = "none"
             self.state.last_local_api_error_time = "-"
             self.state.zendure_local_api_new_success_applied = True
 
-            if use_api_as_active_soc:
-                self.state.battery_soc = int(data.selected_api_soc)
-                self.state.last_soc_update_epoch = success_epoch
-                self.state.last_soc_update_time = success_text
-                self.state.zendure_telemetry_source = "Lokale API"
-                self.state.zendure_local_api_fallback_active = fallback_only
+            self.state.observe_http_soc(data, cfg, update_epoch=success_epoch,
+                received_monotonic=snapshot.last_success_monotonic, generation=current_generation)
+            self.state.reselect_zendure_soc(cfg, http_eligible=True, now_monotonic=now_monotonic)
+            use_api_as_active_soc = bool(data.selected_api_soc is not None
+                and self.state._selected_soc_owner == "Lokale API"
+                and self.state._soc_received_monotonic == snapshot.last_success_monotonic)
 
-        if use_api_as_active_power:
-            self.state.update_zendure_headunit_power(
-                "Lokale API",
-                pack_input=data.pack_input_power_w,
-                output_home=data.output_home_power_w,
-                grid_input=data.grid_input_power_w,
-                output_pack=data.output_pack_power_w,
-                grid_off=data.grid_off_power_w,
-                solar_input=data.solar_input_power_w,
-                update_epoch=success_epoch,
-            )
-            if not use_api_as_active_soc and not fallback_only:
-                with self.state.lock:
-                    self.state.zendure_telemetry_source = "Lokale API"
+        ac_values = {prop: value for prop, value in (
+            ("gridInputPower", data.grid_input_power_w), ("outputHomePower", data.output_home_power_w))
+            if value is not None or prop in invalid}
+        # Always admit both raw sources, even when the other source is selected.
+        self.state.observe_zendure_ac("Lokale API", ac_values, cfg, update_epoch=success_epoch,
+            received_monotonic=snapshot.last_success_monotonic, generation=current_generation)
+        aux_values = {prop: value for prop, value in (
+            ("packInputPower", data.pack_input_power_w), ("outputPackPower", data.output_pack_power_w),
+            ("gridOffPower", data.grid_off_power_w), ("solarInputPower", data.solar_input_power_w))
+            if value is not None or prop in invalid}
+        self.state.observe_zendure_aux_power("Lokale API", aux_values, cfg, update_epoch=success_epoch,
+            received_monotonic=snapshot.last_success_monotonic, generation=current_generation)
+        if not use_api_as_active_soc and not fallback_only and any(
+                self.state._selected_power_owners.get(attr) == "Lokale API"
+                for attr, _ in self.state._headunit_power_fields()):
+            self.state.zendure_telemetry_source = "Lokale API"
 
+        ac_http_selected = any(self.state._selected_power_owners.get(attr) == "Lokale API"
+            for attr, _ in self.state._ac_property_fields().values())
         if use_api_as_active_soc and fallback_only:
             self.state.add_limiter("ZENDURE_API_FALLBACK")
         if pack_metrics:
-            self.state.update_zendure_battery_metrics("Lokale API", pack_metrics, update_epoch=success_epoch)
+            self.state.update_zendure_battery_metrics("Lokale API", pack_metrics, update_epoch=success_epoch,
+                received_monotonic=snapshot.last_success_monotonic, cfg=cfg, generation=current_generation)
+        self.state.reselect_zendure_pack_properties(cfg, now_monotonic=now_monotonic)
 
         self._last_applied_local_api_success_sequence = snapshot.data_success_sequence
-        self._write_local_api_runtime_event(cfg, "local_api_snapshot_applied", {
+        emit("local_api_snapshot_applied", {
             "snapshot_sequence": snapshot.snapshot_sequence,
             "success_sequence": snapshot.data_success_sequence,
             "worker_config_generation": snapshot.successful_data_config_generation,
             "success_epoch": success_epoch,
             "soc_fallback_active": bool(use_api_as_active_soc and fallback_only),
-            "power_fallback_active": bool(use_api_as_active_power and fallback_only),
+            "power_fallback_active": bool(ac_http_selected and fallback_only),
         })
         return True
 
-    def _primary_storage_age_seconds(self) -> Optional[int]:
-        """Return source-neutral primary-storage age using monotonic time when available."""
+    def _reselect_admitted_http_headunit(self, cfg, snapshot, generation, eligible, emit):
+        """Re-evaluate selection, not report admission. Never refresh old evidence.
+
+        Raw HTTP receipt is revoked by identity/generation invalidation. Only
+        a previously admitted, still current report may supply missing SOC/AC.
+        No replay of commands, pack metrics, success flags or attempt events.
+        """
+        data = snapshot.successful_data
+        receipt = snapshot.last_success_monotonic
+        epoch = snapshot.last_success_wall_epoch
+        fallback_only = bool(cfg.get("ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY", True))
         with self.state.lock:
-            last_mono = self.state.last_sma_battery_update_monotonic
-            last_epoch = self.state.last_sma_battery_update_epoch
-        if last_mono is not None:
-            try:
-                return max(0, int(time.monotonic() - float(last_mono)))
-            except Exception:
-                pass
-        if last_epoch is None:
-            return None
-        try:
-            return max(0, int(time.time() - float(last_epoch)))
-        except Exception:
-            return None
+            state = self.state
+            http_current = bool(eligible and data is not None and receipt is not None and epoch is not None
+                and snapshot.data_success_sequence == self._last_applied_local_api_success_sequence
+                and cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False)
+                and state._command_http_admitted and state._command_bound_device == data.device_sn
+                and state._command_http_generation == generation
+                and state._api_soc_received_monotonic == receipt and state.last_local_api_update_epoch == epoch)
+            now_mono = time.monotonic()
+            soc_changed = state.reselect_zendure_soc(cfg, http_eligible=http_current, now_monotonic=now_mono)
+            soc_http_changed = soc_changed and state._selected_soc_owner == "Lokale API"
+            if soc_changed and not soc_http_changed:
+                emit("zendure_soc_source_reselected", {"source": "MQTT", "success_epoch": state.last_soc_update_epoch})
+            # AC has its own admitted per-property records; a missing SOC in
+            # the latest HTTP report neither authorizes nor suppresses them.
+            power_changed = state.reselect_zendure_ac(cfg, http_eligible=eligible, now_monotonic=now_mono)
+            auxiliary_changed = state.reselect_zendure_aux_power(cfg, http_eligible=eligible, now_monotonic=now_mono)
+            pack_changed = state.reselect_zendure_pack_properties(cfg, now_monotonic=now_mono)
+            if soc_http_changed and fallback_only:
+                state.add_limiter("ZENDURE_API_FALLBACK")
+        if soc_http_changed or power_changed or auxiliary_changed:
+            emit("local_api_headunit_reselected", {
+                "success_sequence": snapshot.data_success_sequence,
+                "worker_config_generation": generation,
+                "success_epoch": epoch,
+                "soc_reselected": soc_http_changed,
+                "ac_reselected": power_changed,
+                "auxiliary_reselected": auxiliary_changed,
+            })
+        return soc_changed or power_changed or auxiliary_changed or pack_changed
+
+    def _primary_storage_age_seconds(self) -> Optional[float]:
+        """Exact age for control decisions; round only for presentation."""
+        return self.state.primary_observation_age()
 
     def second_battery_data_is_fresh(self, cfg: Dict[str, Any]) -> bool:
         """Return whether the configured primary-storage snapshot is control-fresh."""
         if not primary_storage_integration_enabled(cfg):
             return False
+        self.state.sync_primary_mqtt_context(cfg)
         age_s = self._primary_storage_age_seconds()
         try:
             timeout = float(cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30)
@@ -1962,6 +2100,7 @@ class ZendureController:
             "SECOND_BATTERY_DISCHARGE_SIGN", cfg.get("EVCC_SMA_DISCHARGE_SIGN", 1)
         )
         with self.state.lock:
+            self.state.sync_primary_mqtt_context(cfg)
             sma_power = self.state.sma_battery_power
             last_epoch = self.state.last_sma_battery_update_epoch
             last_mono = self.state.last_sma_battery_update_monotonic
@@ -1972,18 +2111,21 @@ class ZendureController:
                 or last_mono is not None
             )
 
-        fresh = self.second_battery_data_is_fresh(cfg)
-        sma_discharge = normalize_discharge_power_w(sma_power, sign)
-        sma_display_power = display_power_w(sma_power, sign)
-        age_s = self._primary_storage_age_seconds()
+            age_s = self._primary_storage_age_seconds()
+            try:
+                timeout = float(cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30)
+            except (ValueError, TypeError, OverflowError):
+                timeout = 30.0
+            fresh = age_s is not None and age_s <= timeout
+            sma_discharge = normalize_discharge_power_w(sma_power, sign)
+            sma_display_power = display_power_w(sma_power, sign)
 
-        with self.state.lock:
             self.state.sma_battery_discharge_power = sma_discharge
             self.state.sma_battery_display_power = sma_display_power
             self.state.second_battery_data_available = source_available
             self.state.second_battery_data_fresh = fresh
             self.state.second_battery_data_valid = bool(source_available and fresh)
-            self.state.second_battery_data_age_seconds = age_s
+            self.state.second_battery_data_age_seconds = int(age_s) if age_s is not None else None
             if not source_available:
                 self.state.second_battery_validity_reason = "SECOND_BATTERY_MISSING"
             elif fresh:
@@ -2056,10 +2198,8 @@ class ZendureController:
     def soc_is_fresh(self, cfg: Dict[str, Any]) -> bool:
         with self.state.lock:
             soc = self.state.battery_soc
-            last_soc = self.state.last_soc_update_epoch
-        if soc is None or last_soc is None:
-            return False
-        return (time.time() - last_soc) <= cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)
+            age = self.state.soc_observation_age()
+        return soc is not None and age is not None and age <= cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)
 
     def sma_guard_blocks_existing_charge(self, cfg: Dict[str, Any]) -> bool:
         # Backward-compatible method name kept for older tests; RC6 uses the
@@ -2183,6 +2323,9 @@ class ZendureController:
 
     def _command_state_snapshot(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         max_age_s = max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
+        binder = getattr(self.state, "bind_command_readback_context", None)
+        if callable(binder):
+            binder(cfg.get("DEVICE_ID"))
         snapshotter = getattr(self.state, "zendure_command_state_snapshot", None)
         if callable(snapshotter):
             return snapshotter(max_age_s=max_age_s)
@@ -2352,6 +2495,8 @@ class ZendureController:
             and neutral_signature != previous_neutral_signature
         )
 
+        cfg = self.config_manager.get() if self.config_manager is not None else {}
+        max_age_s = max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
         with self.state.lock:
             self.state.command_desired_sequence_id = batch.sequence_id
             self.state.command_desired_intent = batch.intent
@@ -2362,6 +2507,7 @@ class ZendureController:
             self.state.command_desired_signed_target_w = batch.signed_target_w
             self.state.command_desired_reason = batch.reason
             self.state.command_desired_safety_relevant = batch.safety_relevant
+            self.state.refresh_bound_command_match(max_age_s)
             self.state.command_publish_event = publish_event or (
                 "FULL_STATE_RESYNC_SENT" if forced and published_fields
                 else "COMMAND_BATCH_PUBLISHED" if published_fields
@@ -2826,7 +2972,11 @@ class ZendureController:
     def _command_power_observation(self, now: float, cfg: Dict[str, Any]) -> Dict[str, Any]:
         actual_timeout_s = max(1, int(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90) or 90))
         with self.state.lock:
+            live_power = self.state._power_live_admission_seen
+            if live_power:
+                self.state._refresh_zendure_headunit_power_locked(now=now)
             obs_epoch = self.state.zendure_power_observation_updated_epoch
+            obs_age = self.state.power_observation_age(now_epoch=now)
             obs_signed = self.state.zendure_power_observation_signed_w
             obs_magnitude = int(self.state.zendure_power_observation_magnitude_w or 0)
             obs_direction = str(self.state.zendure_power_observation_direction or "UNKNOWN")
@@ -2836,15 +2986,15 @@ class ZendureController:
             legacy_valid = bool(self.state.actual_zendure_power_valid and self.state.last_zendure_power_update_epoch is not None)
             legacy_epoch = self.state.last_zendure_power_update_epoch
 
-        if obs_epoch is not None:
-            age_s = max(0.0, now - float(obs_epoch))
+        if live_power or obs_epoch is not None:
+            age_s = obs_age
             return {
                 "signed": int(obs_signed) if obs_signed is not None else None,
                 "magnitude": obs_magnitude,
                 "direction": obs_direction,
                 "confidence": obs_confidence,
                 "reason": obs_reason,
-                "valid": age_s <= actual_timeout_s,
+                "valid": bool(age_s is not None and age_s <= actual_timeout_s and (not live_power or (age_s <= 15 and (obs_signed is not None or obs_direction == "CONFLICT")))),
                 "age_s": age_s,
                 "source": "independent_observation",
             }
@@ -3663,8 +3813,9 @@ class ZendureController:
 
     def _update_harvest_capacity_diagnostics(self, cfg: Dict[str, Any]) -> None:
         with self.state.lock:
-            primary_soc = self.state.sma_battery_soc
-            primary_capacity = self.state.sma_battery_capacity_kwh
+            timeout = cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30
+            primary_soc = self.state.primary_property_value("soc", timeout)
+            primary_capacity = self.state.primary_property_value("capacity", timeout)
             zendure_soc = self.state.battery_soc
         zendure_capacity = 0.0
         try:
@@ -3700,7 +3851,7 @@ class ZendureController:
         self._update_harvest_capacity_diagnostics(cfg)
         with self.state.lock:
             second_power = float(self.state.sma_battery_display_power or 0.0)
-            second_soc = self.state.sma_battery_soc
+            second_soc = self.state.primary_property_value("soc", cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30)
             second_valid = bool(self.state.second_battery_data_valid and self.state.second_battery_data_fresh)
             zendure_soc = self.state.battery_soc
             active = bool(self.state.rest_surplus_harvest_active)
@@ -3803,7 +3954,8 @@ class ZendureController:
         ))
         now_monotonic = time.monotonic()
         with self.state.lock:
-            observation_token = (self.state.grid_power_sample_epoch, self.state.last_sma_battery_update_epoch)
+            observation_token = (self.state.observation_sample_token("grid", now_monotonic=now_monotonic),
+                                 self.state.observation_sample_token("primary", now_monotonic=now_monotonic))
         observation_complete = observation_token[0] is not None and observation_token[1] is not None
         distinct_observation = observation_complete and observation_token != self._harvest_last_observation_token
         elapsed_observation_s = 0.0
@@ -3910,13 +4062,13 @@ class ZendureController:
         if config_limit <= 0:
             return 0
         max_age_s = max(5.0, float(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
-        now = time.time()
+        now, mono = time.time(), time.monotonic()
         with self.state.lock:
             device_limit = self.state.zendure_device_charge_max_limit_w
-            device_epoch = self.state.zendure_device_charge_max_limit_updated_epoch
+            device_age = self.state._selected_command_observation_age_locked("chargeMaxLimit", now, mono)
         try:
             device_limit = int(device_limit) if device_limit is not None else None
-            device_fresh = device_epoch is not None and max(0.0, now - float(device_epoch)) <= max_age_s
+            device_fresh = device_age is not None and device_age <= max_age_s
         except Exception:
             device_limit = None
             device_fresh = False
@@ -3925,16 +4077,19 @@ class ZendureController:
         return config_limit
 
     def _fast_capture_zendure_power_fresh(self) -> bool:
+        now, now_monotonic = time.time(), time.monotonic()
         with self.state.lock:
+            self.state._refresh_admitted_power_status_locked(now, now_monotonic)
             valid = bool(self.state.actual_zendure_power_valid)
-            epoch = self.state.zendure_power_observation_updated_epoch
+            age = self.state.power_observation_age(now_epoch=now, now_monotonic=now_monotonic)
             direction = str(self.state.zendure_power_observation_direction or "UNKNOWN").upper()
-        if not valid or epoch is None or direction == "CONFLICT":
-            return False
-        try:
-            return max(0.0, time.time() - float(epoch)) <= FAST_CAPTURE_ZENDURE_POWER_MAX_AGE_S
-        except Exception:
-            return False
+            # Live admission requires complete independent AC evidence. Keep the
+            # pre-admission direct-state compatibility used by older callers.
+            complete = (not self.state._power_live_admission_seen
+                        or (direction in {"CHARGE", "DISCHARGE", "NEUTRAL"}
+                            and self.state.zendure_power_observation_signed_w is not None))
+        return bool(valid and complete and direction != "CONFLICT"
+                    and age is not None and age <= FAST_CAPTURE_ZENDURE_POWER_MAX_AGE_S)
 
     def _fast_capture_command_ready(self) -> Tuple[bool, str]:
         eligible, reason = self._harvest_command_path_diagnostics()
@@ -4007,10 +4162,10 @@ class ZendureController:
         now_monotonic = time.monotonic()
         with self.state.lock:
             token = (
-                self.state.grid_power_sample_epoch,
-                self.state.last_sma_battery_update_epoch,
-                self.state.last_soc_update_epoch,
-                self.state.zendure_power_observation_updated_epoch,
+                self.state.observation_sample_token("grid", now_monotonic=now_monotonic),
+                self.state.observation_sample_token("primary", now_monotonic=now_monotonic),
+                self.state.observation_sample_token("soc", now_monotonic=now_monotonic),
+                self.state.observation_sample_token("ac", now_monotonic=now_monotonic),
             )
         complete = all(value is not None for value in token)
         distinct = bool(complete and token != self._fast_capture_last_observation_token)
@@ -4076,10 +4231,12 @@ class ZendureController:
         with self.state.lock:
             grid_valid = bool(self.state.grid_power_valid)
             grid_epoch = self.state.grid_power_sample_epoch
+            grid_live = self.state._grid_live_admission_seen
+            grid_age = self.state.grid_observation_age() if grid_live else None
             primary_valid = bool(
                 self.state.second_battery_data_valid and self.state.second_battery_data_fresh
             )
-            primary_soc = self.state.sma_battery_soc
+            primary_soc = self.state.primary_property_value("soc", cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)) or 30)
             primary_power = float(self.state.sma_battery_display_power or 0.0)
             zendure_soc = self.state.battery_soc
         grid_timeout_key = (
@@ -4089,7 +4246,9 @@ class ZendureController:
         )
         try:
             grid_timeout_s = float(cfg.get(grid_timeout_key, 15) or 15)
-            grid_fresh = grid_epoch is not None and max(0.0, time.time() - float(grid_epoch)) <= grid_timeout_s
+            grid_fresh = ((grid_age is not None and grid_age <= grid_timeout_s)
+                          if grid_live else (grid_epoch is not None and
+                              max(0.0, time.time() - float(grid_epoch)) <= grid_timeout_s))
         except Exception:
             grid_fresh = False
 
@@ -4245,7 +4404,13 @@ class ZendureController:
         accepted as substitutes.
         """
         evidence_max_age_s = 15.0
+        now_monotonic = time.monotonic()
         with self.state.lock:
+            live_power = self.state._power_live_admission_seen
+            if live_power:
+                self.state._refresh_admitted_power_status_locked(now, now_monotonic)
+            reference_age_s = self.state.power_observation_age(now_epoch=now, now_monotonic=now_monotonic)
+            ac_pair_age_s = self.state.selected_ac_power_age(now_epoch=now, now_monotonic=now_monotonic)
             grid_valid = bool(self.state.grid_power_valid)
             grid_epoch = self.state.last_shelly_update_epoch
             obs_epoch = self.state.zendure_power_observation_updated_epoch
@@ -4255,11 +4420,16 @@ class ZendureController:
             grid_input_epoch = self.state.actual_zendure_grid_input_update_epoch
             output_home_epoch = self.state.actual_zendure_output_home_update_epoch
 
-        reference_age_s = max(0.0, now - float(obs_epoch)) if obs_epoch is not None else None
-        input_time_skew_s = (
-            abs(float(grid_epoch) - float(obs_epoch))
-            if grid_epoch is not None and obs_epoch is not None else None
-        )
+            grid_age_s = self.state.grid_observation_age(now_epoch=now, now_monotonic=now_monotonic)
+            if self.state._grid_live_admission_seen and live_power:
+                # Both ages refer to the same monotonic now and original receipts.
+                input_time_skew_s = (abs(grid_age_s - reference_age_s)
+                                     if grid_age_s is not None and reference_age_s is not None else None)
+            else:
+                # Compatibility for direct, epoch-only state fixtures. Runtime
+                # grid and AC producers both provide monotonic receipts.
+                input_time_skew_s = (abs(float(grid_epoch) - float(obs_epoch))
+                                     if grid_epoch is not None and obs_epoch is not None else None)
         grid_stale_timeout_s = max(1.0, float(
             cfg.get(
                 "SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS"
@@ -4268,7 +4438,6 @@ class ZendureController:
                 15,
             ) or 15
         ))
-        grid_age_s = max(0.0, now - float(grid_epoch)) if grid_epoch is not None else None
 
         result = {
             "valid": False,
@@ -4304,14 +4473,19 @@ class ZendureController:
                 "confidence": "HIGH",
             })
         elif obs_direction == "NEUTRAL" and obs_confidence == "MEDIUM":
-            grid_input_fresh = (
-                grid_input_epoch is not None
-                and (now - float(grid_input_epoch)) <= evidence_max_age_s
-            )
-            output_home_fresh = (
-                output_home_epoch is not None
-                and (now - float(output_home_epoch)) <= evidence_max_age_s
-            )
+            if live_power:
+                grid_input_fresh = output_home_fresh = (
+                    ac_pair_age_s is not None and ac_pair_age_s <= evidence_max_age_s
+                )
+            else:
+                grid_input_fresh = (
+                    grid_input_epoch is not None
+                    and 0 <= (now - float(grid_input_epoch)) <= evidence_max_age_s
+                )
+                output_home_fresh = (
+                    output_home_epoch is not None
+                    and 0 <= (now - float(output_home_epoch)) <= evidence_max_age_s
+                )
             if grid_input_fresh and output_home_fresh:
                 result.update({
                     "valid": True,

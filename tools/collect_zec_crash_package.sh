@@ -14,4 +14,4 @@ done
 ZIP="$(python3 "$SCRIPT_DIR/zec_support_bundle.py" collect --label crash --output-dir "$OUT_DIR" --stage manual_crash | tail -n1)"
 echo "Crash-/Supportpaket erstellt:"
 echo "$ZIP"
-[[ $PAUSE -eq 1 ]] && read -r -p "Enter drücken zum Schließen..."
+if [[ $PAUSE -eq 1 ]]; then read -r -p "Enter drücken zum Schließen..."; fi

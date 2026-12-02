@@ -8,12 +8,14 @@
   const MAX_WINDOW_MS = 48 * 60 * 60 * 1000;
   const DAY_MS = 24 * 60 * 60 * 1000;
   const MAX_DETAIL_HALF_MS = 5*60000;
+  const CURSOR_CARD_GAP_PX = 28; // V18.2.0: left/right, never clamp across the cursor line.
   const PRESETS = {'2h':2*3600000, '6h':6*3600000, '24h':24*3600000, '48h':48*3600000};
   const INVESTIGATIONS = {
     grid:{label:'Netzregelung verstehen',power:['grid_power_w','zendure_actual_power_w','primary_power_w','target_final_w'],soc:['zendure_soc_percent','primary_soc_percent'],order:['power','soc','state','comparison'],titles:{power:'Leistungsfluss & Regelziel',soc:'SOC & historische Grenzen',state:'Zustände & Ereignisse'}},
     storage:{label:'Speicher verstehen',power:['zendure_actual_power_w','primary_power_w'],soc:['zendure_soc_percent','primary_soc_percent'],order:['soc','power','state','comparison'],titles:{power:'Speicherleistungen',soc:'Speicher-SOC & historische Grenzen',state:'Speicherzustände & Ereignisse'}},
     control:{label:'Regelentscheidung verfolgen',power:['grid_power_w','control_grid_power_w','control_grid_power_smoothed_w','target_raw_w','target_limited_w','target_filtered_w','target_step_limited_w','target_final_w'],soc:['zendure_soc_percent','primary_soc_percent'],order:['power','state','soc','comparison'],titles:{power:'Zielwertpipeline & Netzreaktion',soc:'SOC im Regelkontext',state:'Regelzustände & Ereignisse'}},
-    free:{label:'Freies Lagebild',power:['grid_power_w','zendure_actual_power_w','primary_power_w'],soc:['zendure_soc_percent','primary_soc_percent'],order:['power','soc','state','comparison'],titles:{power:'Freies Leistungsbild',soc:'Freies SOC-Bild',state:'Zustände & Ereignisse'}}
+    free:{label:'Freies Lagebild',power:['grid_power_w','zendure_actual_power_w','primary_power_w'],soc:['zendure_soc_percent','primary_soc_percent'],order:['power','soc','state','comparison'],titles:{power:'Freies Leistungsbild',soc:'Freies SOC-Bild',state:'Zustände & Ereignisse'}},
+    care:{label:'Battery Care verstehen',power:['grid_power_w','zendure_actual_power_w','target_final_w','primary_power_w'],soc:['zendure_soc_percent','primary_soc_percent'],order:['power','soc','state','care','comparison'],titles:{power:'Care-Kontext: Netz, Istleistung & Sollziel',soc:'SOC & historische Care-Grenzen',state:'Controllerzustände & Ereignisse'}}
   };
   const COLOR_VARS = {
     grid_power_w:'--gf-series-grid',raw_grid_power_w:'--gf-series-grid',control_grid_power_w:'--gf-series-control',control_grid_power_smoothed_w:'--gf-series-control',
@@ -41,7 +43,8 @@
     selection:null,selectionDraft:null,selectionMode:false,drag:null,
     triggers:[],comparison:null,comparisonKind:'periods',comparisonMode:'side',compareHoverRelMs:null,compareFocusSeries:null,
     loading:false,reloadPending:false,hoverFrame:null,freeReloadTimer:null,freeLoading:false,freeReloadPending:false,pendingLabel:'',
-    laneOrder:[],collapsed:new Set(),commandHoverMs:null,similarTriggerSignature:null
+    laneOrder:[],collapsed:new Set(),commandHoverMs:null,similarTriggerSignature:null,commandRequestSeq:0,commandNeighbors:null,commandEventId:null,
+    careEpisodes:null,careRequestSeq:0,careProofSeq:0,careSelected:null
   };
 
   function css(name){return getComputedStyle(q('.gf-page')).getPropertyValue(name).trim();}
@@ -77,16 +80,65 @@
   function selectedPower(){return selectedSeries().filter(id=>unit(id)!=='%'&&!id.endsWith('_soc_percent'));}
   function selectedSoc(){return selectedSeries().filter(id=>unit(id)==='%'||id.endsWith('_soc_percent'));}
 
-  const LANE_IDS=['power','soc','state','comparison'];
+  // Keep the existing per-investigation storage keys. The investigation's
+  // own default order is also its allow-list (Care is never a hidden slot).
   const laneStorageKey=kind=>`zec:graph:v14.1.3:layout:${kind}`;
-  function defaultLaneLayout(kind=state.investigation){return {order:[...(INVESTIGATIONS[kind]?.order||LANE_IDS)],collapsed:[]};}
-  function readLaneLayout(kind=state.investigation){try{const raw=localStorage.getItem(laneStorageKey(kind));if(!raw)return defaultLaneLayout(kind);const parsed=JSON.parse(raw),order=Array.isArray(parsed.order)?parsed.order.filter(id=>LANE_IDS.includes(id)):[];LANE_IDS.forEach(id=>{if(!order.includes(id))order.push(id);});return {order,collapsed:Array.isArray(parsed.collapsed)?parsed.collapsed.filter(id=>LANE_IDS.includes(id)):[]};}catch(_){return defaultLaneLayout(kind);}}
-  function writeLaneLayout(){try{localStorage.setItem(laneStorageKey(state.investigation),JSON.stringify({order:state.laneOrder,collapsed:Array.from(state.collapsed)}));}catch(_){/* local layout is a UX preference only */}}
-  function applyLaneLayout({reset=false}={}){const layout=reset?defaultLaneLayout():readLaneLayout();state.laneOrder=[...layout.order];state.collapsed=new Set(layout.collapsed);const workspace=q('.gf-temporal-workspace');state.laneOrder.forEach(id=>{const lane=q(`[data-gf-lane="${id}"]`,workspace);if(lane)workspace.appendChild(lane);});qa('[data-gf-lane]',workspace).forEach(lane=>{const id=lane.dataset.gfLane,collapsed=state.collapsed.has(id),body=q('.gf-lane-body',lane),button=q('[data-gf-lane-toggle]',lane);lane.classList.toggle('is-collapsed',collapsed);if(body)body.hidden=collapsed;if(button){button.textContent=collapsed?'▸':'▾';button.setAttribute('aria-expanded',String(!collapsed));button.setAttribute('aria-label',collapsed?'Lane ausklappen':'Lane einklappen');}});if(reset)writeLaneLayout();}
-  function moveLane(id,delta){const idx=state.laneOrder.indexOf(id),next=idx+delta;if(idx<0||next<0||next>=state.laneOrder.length)return;[state.laneOrder[idx],state.laneOrder[next]]=[state.laneOrder[next],state.laneOrder[idx]];writeLaneLayout();applyLaneLayout();}
-  function toggleLane(id){if(state.collapsed.has(id))state.collapsed.delete(id);else state.collapsed.add(id);writeLaneLayout();applyLaneLayout();if(!state.collapsed.has(id)){requestAnimationFrame(()=>{state.charts.power?.resize();state.charts.soc?.resize();if(state.comparison)Object.keys(state.charts).filter(k=>k.startsWith('compare')).forEach(k=>state.charts[k]?.resize());});}}
+  const laneSessionLayouts=new Map();
+  function defaultLaneLayout(kind=state.investigation){return {order:[...(INVESTIGATIONS[kind]||INVESTIGATIONS.grid).order],collapsed:[]};}
+  function normalizeLaneLayout(kind,parsed){
+    const defaults=defaultLaneLayout(kind),allowed=defaults.order;
+    const known=value=>Array.isArray(value)?[...new Set(value.filter(id=>allowed.includes(id)))]:[];
+    const order=known(parsed?.order);
+    return {order:[...order,...allowed.filter(id=>!order.includes(id))],collapsed:known(parsed?.collapsed)};
+  }
+  function persistLaneLayout(kind,layout){
+    laneSessionLayouts.set(kind,layout);
+    try{localStorage.setItem(laneStorageKey(kind),JSON.stringify(layout));}catch(_){/* session fallback if storage is denied */}
+  }
+  function readLaneLayout(kind=state.investigation){
+    if(laneSessionLayouts.has(kind))return laneSessionLayouts.get(kind);
+    try{
+      const raw=localStorage.getItem(laneStorageKey(kind));
+      if(!raw)return defaultLaneLayout(kind);
+      const parsed=JSON.parse(raw),layout=normalizeLaneLayout(kind,parsed);
+      // Migrate only the currently opened Care view, without touching the four old views.
+      if(kind==='care'&&JSON.stringify(parsed)!==JSON.stringify(layout))persistLaneLayout(kind,layout);
+      return layout;
+    }catch(_){return defaultLaneLayout(kind);}
+  }
+  function writeLaneLayout(){persistLaneLayout(state.investigation,{order:[...state.laneOrder],collapsed:Array.from(state.collapsed)});}
+  function applyLaneLayout({reset=false}={}){
+    const layout=reset?defaultLaneLayout():readLaneLayout();
+    state.laneOrder=[...layout.order];state.collapsed=new Set(layout.collapsed);
+    const workspace=q('.gf-temporal-workspace'),focused=document.activeElement;
+    const lanes=qa('[data-gf-lane]',workspace),byId=new Map(lanes.map(lane=>[lane.dataset.gfLane,lane]));
+    const active=state.laneOrder.map(id=>byId.get(id)).filter(Boolean);
+    // DOM order (not CSS order) follows visual/tab order. Hidden lanes stay out of the active sequence.
+    [...active,...lanes.filter(lane=>!active.includes(lane))].forEach((lane,index)=>{
+      if(workspace.children[index]!==lane)workspace.insertBefore(lane,workspace.children[index]||null);
+    });
+    lanes.forEach(lane=>{
+      const id=lane.dataset.gfLane,index=state.laneOrder.indexOf(id),collapsed=state.collapsed.has(id);
+      const body=q('.gf-lane-body',lane),button=q('[data-gf-lane-toggle]',lane);
+      const name=id==='care'?'Battery Care':(q('h2',lane)?.textContent||id);
+      lane.hidden=index<0;
+      lane.classList.toggle('is-collapsed',collapsed);
+      if(body){if(!body.id)body.id=`gfLaneBody-${id}`;body.hidden=collapsed;}
+      if(button){button.textContent=collapsed?'▸':'▾';button.setAttribute('aria-expanded',String(!collapsed));button.setAttribute('aria-label',`${name} ${collapsed?'ausklappen':'einklappen'}`);if(body)button.setAttribute('aria-controls',body.id);}
+      qa('[data-gf-lane-move]',lane).forEach(move=>{
+        const up=move.dataset.gfLaneMove==='up',blocked=index<0||(up?index===0:index===state.laneOrder.length-1);
+        move.setAttribute('aria-label',`${name} nach ${up?'oben':'unten'}`);
+        // Keep focus on the moved control even when it reaches an edge; the handler enforces the boundary.
+        move.setAttribute('aria-disabled',String(blocked));
+      });
+    });
+    if(focused&&workspace.contains(focused)&&!focused.closest('[hidden]')&&document.activeElement!==focused)focused.focus({preventScroll:true});
+    if(reset)writeLaneLayout();
+  }
+  function moveLane(id,delta){const idx=state.laneOrder.indexOf(id),next=idx+delta;if(idx<0||next<0||next>=state.laneOrder.length)return;[state.laneOrder[idx],state.laneOrder[next]]=[state.laneOrder[next],state.laneOrder[idx]];writeLaneLayout();applyLaneLayout();if(document.activeElement?.closest(`[data-gf-lane="${id}"]`))document.activeElement.scrollIntoView({block:'nearest',inline:'nearest'});}
+  function toggleLane(id){if(!state.laneOrder.includes(id))return;if(state.collapsed.has(id))state.collapsed.delete(id);else state.collapsed.add(id);writeLaneLayout();applyLaneLayout();if(!state.collapsed.has(id)){requestAnimationFrame(()=>{state.charts.power?.resize();state.charts.soc?.resize();if(state.comparison)Object.keys(state.charts).filter(k=>k.startsWith('compare')).forEach(k=>state.charts[k]?.resize());});}}
   function renderWorkspaceTitles(){const titles=INVESTIGATIONS[state.investigation]?.titles||INVESTIGATIONS.grid.titles;q('#gfPowerTitle').textContent=titles.power;q('#gfSocTitle').textContent=titles.soc;q('#gfStateTitle').textContent=titles.state;q('#gfPowerKicker').textContent=state.investigation==='control'?'Regelung':state.investigation==='storage'?'Speicher':'Leistung';q('#gfSocKicker').textContent='Speicher';q('#gfStateKicker').textContent='Controller';}
-  function resetInspectorContext(){state.cursorMs=null;state.hoverMs=null;q('#gfInspectorTime').textContent='kein Punkt gewählt';q('#gfInspectorEmpty').hidden=false;q('#gfInspectorEmpty').textContent='Klicke in einen Graphen oder eine Zustandsspur. Alle Lanes bleiben dabei zeitlich synchron.';q('#gfInspectorContent').hidden=true;q('#gfCommandEmpty').hidden=false;q('#gfCommandContent').hidden=true;q('#gfCommandBadge').textContent='kein Command';destroyChart('command');}
+  function resetInspectorContext(){state.commandRequestSeq++;state.commandEventId=null;state.commandNeighbors=null;state.cursorMs=null;state.hoverMs=null;q('#gfInspectorTime').textContent='kein Punkt gewählt';q('#gfInspectorEmpty').hidden=false;q('#gfInspectorEmpty').textContent='Klicke in einen Graphen oder eine Zustandsspur. Alle Lanes bleiben dabei zeitlich synchron.';q('#gfInspectorContent').hidden=true;q('#gfCommandEmpty').hidden=false;q('#gfCommandContent').hidden=true;q('#gfCommandBadge').textContent='kein Command';destroyChart('command');}
   function setToolbarBusy(active,text='Ansicht wird geladen…'){const badge=q('#gfBusyBadge');if(badge){badge.hidden=!active;if(active)q('#gfBusyText').textContent=text;}}
   function setBusy(active,text='Ansicht wird geladen…'){setToolbarBusy(active,text);qa('[data-gf-lane]').forEach(lane=>{lane.classList.toggle('is-loading',active);const busy=q('.gf-lane-busy',lane);if(busy){busy.hidden=!active;const label=q('span:last-child',busy);if(label&&active)label.textContent=text;}});}
   function setLaneBusy(id,active,text='wird geladen…'){const lane=q(`[data-gf-lane="${id}"]`);if(!lane)return;lane.classList.toggle('is-loading',active);const busy=q('.gf-lane-busy',lane);if(busy){busy.hidden=!active;const label=q('span:last-child',busy);if(label&&active)label.textContent=text;}}
@@ -94,7 +146,7 @@
   async function reloadFreeSelection(){if(state.investigation!=='free'||!state.overview){setBusy(false);return loadAll(true);}if(state.loading){state.reloadPending=true;return;}if(state.freeLoading){state.freeReloadPending=true;return;}const ids=selectedSeries(),loaded=state.overview.series||{},added=ids.filter(id=>!(id in loaded));if(!added.length){renderMainCharts();renderQuality();renderInvestigations();setToolbarBusy(false);setLaneBusy('power',false);setLaneBusy('soc',false);return;}state.freeLoading=true;const text=`${added.length} Datenreihe${added.length===1?'':'n'} wird nachgeladen…`;setToolbarBusy(true,text);setLaneBusy('power',true,text);setLaneBusy('soc',true,text);const range=currentRange(),params=new URLSearchParams({start_ms:String(Math.round(range.start)),end_ms:String(Math.round(range.end)),series:added.join(','),resolution:'auto',include_context:'false'}),evidenceResolution=range.end-range.start<=2*3600000?'highres':'1min';try{const [overview,coverage,evidence]=await Promise.all([api('/api/graph/v1/overview?'+params.toString(),30000),api('/api/graph/v1/coverage?series='+encodeURIComponent(added.join(',')),20000),api(`/api/graph/v1/evidence?start_ms=${Math.round(range.start)}&end_ms=${Math.round(range.end)}&resolution=${evidenceResolution}&series=${encodeURIComponent(added.join(','))}`,20000)]);if(!sameTimeline(state.overview.timestamps_ms||[],overview.timestamps_ms||[])){state.pendingLabel='Freies Lagebild wird vollständig synchronisiert…';await loadAll(true);return;}state.overview={...state.overview,series:{...(state.overview.series||{}),...(overview.series||{})}};state.coverage={...(state.coverage||{}),series:{...(state.coverage?.series||{}),...(coverage.series||{})}};state.evidence={...(state.evidence||{}),series:{...(state.evidence?.series||{}),...(evidence.series||{})}};renderMainCharts();renderQuality();renderInvestigations();q('#gfLoadBadge').textContent=`${state.overview.meta?.row_count||state.overview.timestamps_ms?.length||0} Punkte · ${state.overview.resolution||'—'} · inkrementell +${added.length}`;}catch(error){showNotice('Datenreihe konnte nicht inkrementell geladen werden: '+error.message,'bad');state.pendingLabel='Freies Lagebild wird vollständig geladen…';await loadAll(true);}finally{state.freeLoading=false;setToolbarBusy(false);setLaneBusy('power',false);setLaneBusy('soc',false);if(state.freeReloadPending){state.freeReloadPending=false;scheduleFreeReload();}}}
   function scheduleFreeReload(){clearTimeout(state.freeReloadTimer);setToolbarBusy(true,'Datenreihen werden geladen…');setLaneBusy('power',true,'Datenreihen werden geladen…');setLaneBusy('soc',true,'Datenreihen werden geladen…');state.freeReloadTimer=setTimeout(()=>{state.freeReloadTimer=null;reloadFreeSelection();},250);}
 
-  function renderInvestigations(){qa('[data-gf-investigation]').forEach(button=>button.classList.toggle('is-active',button.dataset.gfInvestigation===state.investigation));q('#gfFreeSeries').hidden=state.investigation!=='free';q('#gfViewSummary').textContent=`${INVESTIGATIONS[state.investigation].label} · ${rangeSummaryLabel()}`;renderWorkspaceTitles();}
+  function renderInvestigations(){qa('[data-gf-investigation]').forEach(button=>button.classList.toggle('is-active',button.dataset.gfInvestigation===state.investigation));q('#gfFreeSeries').hidden=state.investigation!=='free';q('#gfCarePanel').hidden=state.investigation!=='care';q('#gfCareInspector').hidden=state.investigation!=='care'||state.careSelected===null;q('#gfRangeBadge').textContent=`Zeitraum: ${rangeSummaryLabel()}`;q('#gfViewSummary').textContent=`${INVESTIGATIONS[state.investigation].label} · ${rangeSummaryLabel()}`;renderWorkspaceTitles();}
   function renderSeriesPicker(){const needle=q('#gfSeriesSearch').value.trim().toLowerCase(),chosen=state.selected;const rows=catalog().filter(item=>!needle||`${item.label} ${item.series_id}`.toLowerCase().includes(needle)).map(item=>`<label class="gf-series-option"><input type="checkbox" data-gf-series="${esc(item.series_id)}" ${chosen.has(item.series_id)?'checked':''}><span>${esc(item.label)}<small>${esc(item.series_id)} · ${esc(item.unit||'')}</small></span></label>`).join('');q('#gfSeriesList').innerHTML=rows||'<div class="gf-help">Keine passende Reihe.</div>';qa('[data-gf-series]').forEach(input=>input.addEventListener('change',()=>{if(input.checked)state.selected.add(input.dataset.gfSeries);else state.selected.delete(input.dataset.gfSeries);scheduleFreeReload();}));}
 
   function activeCursorMs(){return Number.isFinite(state.hoverMs)?state.hoverMs:state.cursorMs;}
@@ -123,7 +175,7 @@
     afterDatasetsDraw(chart,_args,options){if(!options?.enabled||!chart.scales?.x)return;const meta=chart.$gfCompareMeta||{},ctx=chart.ctx;ctx.save();if(state.comparison?.kind==='episodes'&&chart.scales.x.min<=0&&chart.scales.x.max>=0){const zero=chart.scales.x.getPixelForValue(0);ctx.strokeStyle=css('--gf-series-target');ctx.lineWidth=1.2;ctx.globalAlpha=.65;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(zero,chart.chartArea.top);ctx.lineTo(zero,chart.chartArea.bottom);ctx.stroke();}ctx.setLineDash([]);if(Number.isFinite(state.compareHoverRelMs)){const value=meta.domain==='absolute'?Number(meta.source?.range?.start||0)+state.compareHoverRelMs:state.compareHoverRelMs,x=chart.scales.x.getPixelForValue(value);if(Number.isFinite(x)&&x>=chart.chartArea.left&&x<=chart.chartArea.right){ctx.strokeStyle=css('--gf-cursor');ctx.lineWidth=1;ctx.globalAlpha=.82;ctx.beginPath();ctx.moveTo(x,chart.chartArea.top);ctx.lineTo(x,chart.chartArea.bottom);ctx.stroke();ctx.globalAlpha=1;for(const dataset of chart.data.datasets||[]){const point=nearestDatasetPoint(dataset,value);if(!point)continue;const y=chart.scales.y.getPixelForValue(point.y);if(!Number.isFinite(y)||y<chart.chartArea.top||y>chart.chartArea.bottom)continue;ctx.fillStyle=dataset.borderColor||css('--gf-accent');ctx.beginPath();ctx.arc(x,y,3,0,Math.PI*2);ctx.fill();ctx.strokeStyle=css('--gf-panel');ctx.lineWidth=1.2;ctx.stroke();}}}ctx.restore();}
   };
   const localCursorPlugin={id:'gfLocalCursor',afterDatasetsDraw(chart,_args,options){if(!options?.enabled||!chart.scales?.x)return;const ctx=chart.ctx;ctx.save();if(Number.isFinite(chart.$gfPublishMs)){const px=chart.scales.x.getPixelForValue(chart.$gfPublishMs);if(Number.isFinite(px)&&px>=chart.chartArea.left&&px<=chart.chartArea.right){ctx.strokeStyle=css('--gf-series-target');ctx.lineWidth=1.2;ctx.setLineDash([5,4]);ctx.globalAlpha=.9;ctx.beginPath();ctx.moveTo(px,chart.chartArea.top);ctx.lineTo(px,chart.chartArea.bottom);ctx.stroke();}}ctx.setLineDash([]);if(Number.isFinite(chart.$gfLocalCursorMs)){const x=chart.scales.x.getPixelForValue(chart.$gfLocalCursorMs);if(Number.isFinite(x)&&x>=chart.chartArea.left&&x<=chart.chartArea.right){ctx.strokeStyle=css('--gf-cursor');ctx.lineWidth=1;ctx.globalAlpha=.82;ctx.beginPath();ctx.moveTo(x,chart.chartArea.top);ctx.lineTo(x,chart.chartArea.bottom);ctx.stroke();}}ctx.restore();}};
-  if(window.Chart?.register)Chart.register(syncPlugin,compareCursorPlugin,localCursorPlugin);
+  if(typeof window.Chart?.register === 'function')window.Chart.register(syncPlugin,compareCursorPlugin,localCursorPlugin);
 
   function destroyChart(key){if(state.charts[key]){state.charts[key].destroy();delete state.charts[key];}}
   function baseOptions(range,yTitle,pct=false,{sync=false,relative=false,legend=false}={}){
@@ -160,22 +212,109 @@
 
   function chartTimeFromPointer(chart,event){if(!chart?.scales?.x)return null;const rect=chart.canvas.getBoundingClientRect(),x=(event.clientX-rect.left)*(chart.width/rect.width),value=chart.scales.x.getValueForPixel(x);return Number.isFinite(value)?clamp(value,currentRange().start,currentRange().end):null;}
   function chartYRatioFromPointer(chart,event){if(!chart?.chartArea)return null;const rect=chart.canvas.getBoundingClientRect(),y=(event.clientY-rect.top)*(chart.height/rect.height),top=chart.chartArea.top,bottom=chart.chartArea.bottom;if(!Number.isFinite(y)||!(bottom>top))return null;return clamp((y-top)/(bottom-top),0,1);}
-  function bindMainCanvasInteractions(canvas,key){if(canvas.dataset.gfInteractionBound)return;canvas.dataset.gfInteractionBound='1';canvas.addEventListener('pointermove',event=>{const chart=state.charts[key],ts=chartTimeFromPointer(chart,event);if(!Number.isFinite(ts))return;if(state.selectionMode&&state.drag?.pointerId===event.pointerId){state.selectionDraft={start:state.drag.startMs,end:ts};redrawSynchronizedOverlays();return;}setHoverMsAt(ts,chartYRatioFromPointer(chart,event));});canvas.addEventListener('pointerleave',()=>{if(!state.drag)clearHover();});canvas.addEventListener('pointerdown',event=>{if(!state.selectionMode||event.button>0)return;const chart=state.charts[key],ts=chartTimeFromPointer(chart,event);if(!Number.isFinite(ts))return;event.preventDefault();canvas.setPointerCapture?.(event.pointerId);state.drag={pointerId:event.pointerId,startMs:ts,startX:event.clientX};state.selectionDraft={start:ts,end:ts};redrawSynchronizedOverlays();});canvas.addEventListener('pointerup',event=>{if(state.selectionMode&&state.drag?.pointerId===event.pointerId){const chart=state.charts[key],ts=chartTimeFromPointer(chart,event)??state.drag.startMs,wide=Math.abs(event.clientX-state.drag.startX)>=8;state.selectionDraft=null;if(wide){state.selection={start:Math.min(state.drag.startMs,ts),end:Math.max(state.drag.startMs,ts)};renderSelectionBar();}else{selectCursor(ts);}state.drag=null;redrawSynchronizedOverlays();return;}if(!state.selectionMode){const chart=state.charts[key],ts=chartTimeFromPointer(chart,event);if(Number.isFinite(ts))selectCursor(ts);}});}
-  function bindStateHover(root){root.onpointermove=event=>{const track=event.target.closest('.gf-state-track')||q('.gf-state-track',root);if(!track)return;const rect=track.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right)return;const range=currentRange(),ts=range.start+(event.clientX-rect.left)/rect.width*(range.end-range.start);setHoverMsAt(ts,.5);};root.onpointerleave=()=>clearHover();}
+  function cancelSelectionDrag(pointerId=null){
+    if(!state.drag||(pointerId!==null&&state.drag.pointerId!==pointerId))return;
+    const drag=state.drag;state.drag=null;state.selectionDraft=null;
+    if(drag.canvas?.hasPointerCapture?.(drag.pointerId))drag.canvas.releasePointerCapture(drag.pointerId);
+    redrawSynchronizedOverlays();
+  }
+  function bindMainCanvasInteractions(canvas,key){
+    if(canvas.dataset.gfInteractionBound)return;canvas.dataset.gfInteractionBound='1';
+    canvas.addEventListener('pointermove',event=>{
+      const chart=state.charts[key],ts=chartTimeFromPointer(chart,event);
+      if(!Number.isFinite(ts))return;
+      if(state.selectionMode){
+        if(state.drag?.pointerId===event.pointerId){state.selectionDraft={start:state.drag.startMs,end:ts};redrawSynchronizedOverlays();}
+        return; // No floating cards while selecting, including before pointerdown.
+      }
+      setHoverMsAt(ts,chartYRatioFromPointer(chart,event));
+    });
+    canvas.addEventListener('pointerleave',()=>{if(!state.drag)clearHover();});
+    canvas.addEventListener('pointerdown',event=>{
+      if(!state.selectionMode||event.button>0||state.drag)return;
+      const chart=state.charts[key],ts=chartTimeFromPointer(chart,event);
+      if(!Number.isFinite(ts))return;
+      event.preventDefault();
+      state.drag={pointerId:event.pointerId,startMs:ts,startX:event.clientX,canvas};
+      canvas.setPointerCapture?.(event.pointerId);
+      state.selectionDraft={start:ts,end:ts};redrawSynchronizedOverlays();
+    });
+    canvas.addEventListener('pointerup',event=>{
+      if(state.selectionMode&&state.drag?.pointerId===event.pointerId){
+        const chart=state.charts[key],drag=state.drag,ts=chartTimeFromPointer(chart,event)??drag.startMs;
+        const wide=Math.abs(event.clientX-drag.startX)>=8;
+        state.drag=null;state.selectionDraft=null;
+        if(canvas.hasPointerCapture?.(event.pointerId))canvas.releasePointerCapture(event.pointerId);
+        if(wide){state.selection={start:Math.min(drag.startMs,ts),end:Math.max(drag.startMs,ts)};renderSelectionBar();}
+        else selectCursor(ts);
+        redrawSynchronizedOverlays();return;
+      }
+      if(!state.selectionMode){const chart=state.charts[key],ts=chartTimeFromPointer(chart,event);if(Number.isFinite(ts))selectCursor(ts);}
+    });
+    canvas.addEventListener('pointercancel',event=>cancelSelectionDrag(event.pointerId));
+    canvas.addEventListener('lostpointercapture',event=>cancelSelectionDrag(event.pointerId));
+  }
+  function bindStateHover(root){root.onpointermove=event=>{if(state.selectionMode)return;const track=event.target.closest('.gf-state-track')||q('.gf-state-track',root);if(!track)return;const rect=track.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right)return;const range=currentRange(),ts=range.start+(event.clientX-rect.left)/rect.width*(range.end-range.start);setHoverMsAt(ts,.5);};root.onpointerleave=()=>clearHover();}
   function setHoverMs(ts){setHoverMsAt(ts,null);}
-  function setHoverMsAt(ts,yRatio=null){if(!Number.isFinite(ts))return;state.hoverMs=Math.round(ts);if(Number.isFinite(yRatio))state.hoverYRatio=clamp(Number(yRatio),0,1);if(state.hoverFrame)return;state.hoverFrame=requestAnimationFrame(()=>{state.hoverFrame=null;redrawSynchronizedOverlays();});}
+  function setHoverMsAt(ts,yRatio=null){if(state.selectionMode||state.drag||!Number.isFinite(ts))return;state.hoverMs=Math.round(ts);if(Number.isFinite(yRatio))state.hoverYRatio=clamp(Number(yRatio),0,1);if(state.hoverFrame)return;state.hoverFrame=requestAnimationFrame(()=>{state.hoverFrame=null;redrawSynchronizedOverlays();});}
   function clearHover(){state.hoverMs=null;state.hoverYRatio=null;redrawSynchronizedOverlays();}
 
   function configAt(ts){const rows=(state.overview?.config_timeline||[]).slice().sort((a,b)=>Number(a.effective_from_ms)-Number(b.effective_from_ms));let current=null;for(const row of rows){if(Number(row.effective_from_ms)<=ts)current=row;else break;}return current;}
+  function historicalCareRows(config){
+    // A legacy unknown row is never reconstructed from current Settings.
+    const known=config&&[true,1,'1'].includes(config.known);
+    const enabled=known&&config.care_enabled!=null?(Number(config.care_enabled)===1?'aktiviert':Number(config.care_enabled)===0?'deaktiviert':'unbekannt'):'unbekannt';
+    const seasonDate=value=>{if(typeof value!=='string'||!/^\d{2}-\d{2}$/.test(value))return '—';const [month,day]=value.split('-').map(Number);return month>=1&&month<=12&&day>=1&&day<=31?`${String(day).padStart(2,'0')}.${String(month).padStart(2,'0')}.`:'—';};
+    const rawSeason=known&&config.care_start!=null&&config.care_end!=null;
+    const season=rawSeason?`${seasonDate(config.care_start)} – ${seasonDate(config.care_end)}`:'—';
+    const pct=value=>known&&value!=null&&Number.isFinite(Number(value))?fmtValue(value,'%'):'—';
+    const capKnown=known&&[true,1,'1'].includes(config.care_grid_cap_known);
+    const cap=capKnown?(config.care_grid_cap_w==null?'kein Cap hinterlegt':fmtValue(config.care_grid_cap_w,'W')):'— (historisch unbekannt)';
+    const rows=[['Care-Aktivierung',enabled],['Care-Saison',season],['Schutzreserve R',pct(config?.care_r)],['Netzpflege N',pct(config?.care_n)],['Notladung E',pct(config?.care_e)],['Netzlade-Cap',cap]];
+    if(known&&config.source)rows.push(['Config-Herkunft',config.source]);
+    return rows;
+  }
   function seriesEvidenceGapAt(id,ts){return evidenceGapAtSegments(evidenceSegments(id),ts);}
   function commonEvidenceGapAt(ids,ts){const unique=Array.from(new Set((ids||[]).filter(Boolean)));if(!unique.length)return null;const gaps=unique.map(id=>seriesEvidenceGapAt(id,ts));if(gaps.some(gap=>!gap))return null;const statuses=Array.from(new Set(gaps.map(gap=>String(gap.status||'UNKNOWN_EVIDENCE'))));return {status:statuses.length===1?statuses[0]:'UNKNOWN_EVIDENCE',from_ms:Math.max(...gaps.map(gap=>Number(gap.from_ms))),to_ms:Math.min(...gaps.map(gap=>Number(gap.to_ms))),series:unique};}
   function cursorRows(ids,index,ts){const series=state.overview?.series||{};return ids.map(id=>({id,value:series[id]?.[index],gap:seriesEvidenceGapAt(id,ts)})).filter(item=>!item.gap&&item.value!==null&&item.value!==undefined&&Number.isFinite(Number(item.value)));}
   function cursorCardHtml(ts,rows,extraRows=[]){return `<strong>${esc(fmtTime(ts))}</strong>${rows.map(item=>`<div class="gf-cursor-row"><span><i style="background:${esc(color(item.id))}"></i>${esc(label(item.id))}</span><b>${esc(fmtValue(item.value,unit(item.id)))}</b></div>`).join('')}${extraRows.map(([name,value])=>`<div class="gf-cursor-row"><span>${esc(name)}</span><b>${esc(value)}</b></div>`).join('')}`;}
   function cursorGapHtml(ts,gap){return cursorCardHtml(ts,[],[['Evidence',evidenceGapLabel(gap)],['Messwert','—']]);}
-  function placeChartCard(card,chart,ts,{top=10,gap=12}={}){if(!card||!chart)return;const x=chart.scales.x.getPixelForValue(ts),margin=8,rect=card.getBoundingClientRect(),width=Math.min(rect.width||240,Math.max(120,chart.width-margin*2)),height=rect.height||80;let left=x+gap,side='right';if(left+width>chart.width-margin){left=x-gap-width;side='left';}if(left<margin){left=x+gap;side='right';}left=clamp(left,margin,Math.max(margin,chart.width-width-margin));let resolvedTop=top;if(Number.isFinite(state.hoverYRatio)&&chart.chartArea){const center=chart.chartArea.top+state.hoverYRatio*(chart.chartArea.bottom-chart.chartArea.top);resolvedTop=clamp(center-height/2,margin,Math.max(margin,chart.height-height-margin));}card.dataset.gfSide=side;card.style.left=`${left}px`;card.style.top=`${resolvedTop}px`;}
-  function updateCursorCards(){const ts=activeCursorMs(),payload=state.overview,timestamps=payload?.timestamps_ms||[];const cards=[q('#gfPowerCursorCard'),q('#gfSocCursorCard'),q('#gfStateCursorCard')];if(!Number.isFinite(ts)||!timestamps.length){cards.forEach(card=>{if(card)card.hidden=true;});renderStateMagnifier(null);return;}const powerIds=selectedPower(),socIds=selectedSoc(),powerGap=commonEvidenceGapAt(powerIds,ts),socGap=commonEvidenceGapAt(socIds,ts),allGap=commonEvidenceGapAt([...powerIds,...socIds],ts),index=nearestIndex(timestamps,ts),actual=Number(timestamps[index]);const powerRows=cursorRows(powerIds,index,ts),socRows=cursorRows(socIds,index,ts);const cfg=configAt(actual),thresholdRows=cfg?[['Grenzen',`Min ${fmtValue(cfg.min_soc,'%')} · Max ${fmtValue(cfg.max_soc,'%')} · Reserve ${fmtValue(cfg.reserve_soc,'%')}`]]:[];const powerCard=q('#gfPowerCursorCard'),socCard=q('#gfSocCursorCard'),stateCard=q('#gfStateCursorCard');if(powerGap&&state.charts.power){powerCard.innerHTML=cursorGapHtml(ts,powerGap);powerCard.hidden=false;placeChartCard(powerCard,state.charts.power,ts);}else if(powerRows.length&&state.charts.power){powerCard.innerHTML=cursorCardHtml(actual,powerRows);powerCard.hidden=false;placeChartCard(powerCard,state.charts.power,actual);}else powerCard.hidden=true;if(socGap&&state.charts.soc){socCard.innerHTML=cursorGapHtml(ts,socGap);socCard.hidden=false;placeChartCard(socCard,state.charts.soc,ts);}else if(socRows.length&&state.charts.soc){socCard.innerHTML=cursorCardHtml(actual,socRows,thresholdRows);socCard.hidden=false;placeChartCard(socCard,state.charts.soc,actual);}else socCard.hidden=true;if(allGap){stateCard.innerHTML=cursorGapHtml(ts,allGap);stateCard.hidden=false;renderStateMagnifier(null);return;}const states=[['Modus',activeStateAt(payload,'OPERATING_MODE',actual)||'—'],['Intent',activeStateAt(payload,'CONTROL_INTENT',actual)||'—'],['Grund',activeStateAt(payload,'CONTROL_REASON',actual)||'—']];stateCard.innerHTML=cursorCardHtml(actual,[],states);stateCard.hidden=false;renderStateMagnifier(actual);}
+  function clearInlineCursorCards(){qa('[data-gf-cursor-inline]').forEach(el=>{el.hidden=true;el.innerHTML='';});}
+  function placeChartCard(card,chart,ts,{top=10,gap=CURSOR_CARD_GAP_PX}={}){
+    if(!card||!chart)return;
+    const x=chart.scales.x.getPixelForValue(ts),margin=8;
+    const rect=card.getBoundingClientRect(),width=rect.width||240,height=rect.height||80;
+    const inline=q(`#${card.id.replace('CursorCard','CursorInline')}`);
+    const rightFits=x+gap+width<=chart.width-margin;
+    const leftFits=x-gap-width>=margin;
+    const dock=matchMedia('(max-width:760px)').matches||(!rightFits&&!leftFits);
+    if(dock&&inline){card.hidden=true;inline.innerHTML=card.innerHTML;inline.hidden=false;return;}
+    if(inline){inline.hidden=true;inline.innerHTML='';}
+    const side=rightFits||!leftFits?'right':'left',left=side==='right'?x+gap:x-gap-width;
+    let resolvedTop=top;
+    if(Number.isFinite(state.hoverYRatio)&&chart.chartArea){const center=chart.chartArea.top+state.hoverYRatio*(chart.chartArea.bottom-chart.chartArea.top);resolvedTop=clamp(center-height/2,margin,Math.max(margin,chart.height-height-margin));}
+    card.hidden=false;card.dataset.gfSide=side;card.style.left=`${left}px`;card.style.top=`${resolvedTop}px`;
+  }
+  function primaryLimitRows(item,{details=false}={}){
+    const v=item||{},low=v.minimum,high=v.maximum;
+    const fmt=entry=>entry?.value_percent==null?'—':fmtValue(entry.value_percent,'%');
+    const rows=[['Primärspeicher · Entladeboden',fmt(low)],['Primärspeicher · Anzeige-Max',fmt(high)]];
+    if(details){rows.push(['Entladeboden · Quelle / ab',low?`Modbus · ${fmtTime(low.observed_from_ms)}`:'nicht historisiert'],['Anzeige-Max · Quelle / ab',high?`Anzeige-Konfiguration · ${fmtTime(high.observed_from_ms)}`:'nicht historisiert']);}
+    if(v.sample_epoch_ms!=null)rows.push(['Primärgrenzen · Messzeit',fmtTime(v.sample_epoch_ms)]);
+    return rows;
+  }
+  function updateCursorCards(){const ts=activeCursorMs(),payload=state.overview,timestamps=payload?.timestamps_ms||[];const cards=[q('#gfPowerCursorCard'),q('#gfSocCursorCard'),q('#gfStateCursorCard')];if(state.selectionMode||state.drag||!Number.isFinite(ts)||!timestamps.length){cards.forEach(card=>{if(card)card.hidden=true;});clearInlineCursorCards();renderStateMagnifier(null);return;}clearInlineCursorCards();const powerIds=selectedPower(),socIds=selectedSoc(),powerGap=commonEvidenceGapAt(powerIds,ts),socGap=commonEvidenceGapAt(socIds,ts),allGap=commonEvidenceGapAt([...powerIds,...socIds],ts),index=nearestIndex(timestamps,ts),actual=Number(timestamps[index]);const powerRows=cursorRows(powerIds,index,ts),socRows=cursorRows(socIds,index,ts);const cfg=configAt(actual),thresholdRows=cfg?[['Grenzen',`Min ${fmtValue(cfg.min_soc,'%')} · Max ${fmtValue(cfg.max_soc,'%')} · Reserve ${fmtValue(cfg.reserve_soc,'%')}`]]:[];if(socIds.includes('primary_soc_percent')&&!seriesEvidenceGapAt('primary_soc_percent',ts)){const h=payload.primary_limits||{};thresholdRows.push(...primaryLimitRows({minimum:h.limits?.MIN?.[index],maximum:h.limits?.MAX?.[index],sample_epoch_ms:h.sample_timestamps_ms?.[index]}));}const powerCard=q('#gfPowerCursorCard'),socCard=q('#gfSocCursorCard'),stateCard=q('#gfStateCursorCard');if(powerGap&&state.charts.power){powerCard.innerHTML=cursorGapHtml(ts,powerGap);powerCard.hidden=false;placeChartCard(powerCard,state.charts.power,ts);}else if(powerRows.length&&state.charts.power){powerCard.innerHTML=cursorCardHtml(actual,powerRows);powerCard.hidden=false;placeChartCard(powerCard,state.charts.power,actual);}else powerCard.hidden=true;if(socGap&&state.charts.soc){socCard.innerHTML=cursorGapHtml(ts,socGap);socCard.hidden=false;placeChartCard(socCard,state.charts.soc,ts);}else if(socRows.length&&state.charts.soc){socCard.innerHTML=cursorCardHtml(actual,socRows,thresholdRows);socCard.hidden=false;placeChartCard(socCard,state.charts.soc,actual);}else socCard.hidden=true;if(allGap){stateCard.innerHTML=cursorGapHtml(ts,allGap);stateCard.hidden=false;renderStateMagnifier(null);return;}const states=[['Modus',activeStateAt(payload,'OPERATING_MODE',actual)||'—'],['Intent',activeStateAt(payload,'CONTROL_INTENT',actual)||'—'],['Grund',activeStateAt(payload,'CONTROL_REASON',actual)||'—']];stateCard.innerHTML=cursorCardHtml(actual,[],states);stateCard.hidden=false;renderStateMagnifier(actual);}
 
-  function setSelectionMode(enabled){state.selectionMode=Boolean(enabled);q('#gfSelectMode').classList.toggle('is-active',state.selectionMode);q('#gfSelectMode').setAttribute('aria-pressed',String(state.selectionMode));q('.gf-page').classList.toggle('gf-selection-mode',state.selectionMode);if(!state.selectionMode){state.drag=null;state.selectionDraft=null;redrawSynchronizedOverlays();}}
+  function setSelectionMode(enabled){
+    const next=Boolean(enabled);
+    if(state.drag)cancelSelectionDrag();
+    state.selectionMode=next;
+    state.hoverMs=null;state.hoverYRatio=null;
+    q('#gfSelectMode').classList.toggle('is-active',next);
+    q('#gfSelectMode').setAttribute('aria-pressed',String(next));
+    q('.gf-page').classList.toggle('gf-selection-mode',next);
+    redrawSynchronizedOverlays();
+  }
   function renderSelectionBar(){const bar=q('#gfSelectionBar');if(!state.selection){bar.hidden=true;return;}bar.hidden=false;q('#gfSelectionSummary').textContent=`${fmtTime(state.selection.start)} – ${fmtTime(state.selection.end)} · ${fmtDuration(state.selection.end-state.selection.start)}`;}
   function clearSelection(){state.selection=null;state.selectionDraft=null;renderSelectionBar();redrawSynchronizedOverlays();}
   function zoomSelection(){if(!state.selection)return;setCustomRange(state.selection.start,state.selection.end,'Auswahl');q('#gfCustomRange').hidden=true;loadAll(true);}
@@ -193,10 +332,65 @@
   function stateValues(payload,kind){return (payload.active_states?.[kind]||[]).map(item=>item.value_code).filter(Boolean);}
   function renderInspectorGap(ts,gap){q('#gfInspectorTime').textContent=`${fmtTime(ts)} · ${evidenceGapLabel(gap)}`;q('#gfInspectorEmpty').hidden=false;q('#gfInspectorContent').hidden=true;q('#gfInspectorEmpty').textContent=`${evidenceGapLabel(gap)}: Für diesen Zeitpunkt liegen keine bestätigten Messwerte vor. Es wird kein benachbarter Messpunkt als Ersatz angezeigt.`;}
   async function selectCursor(ts){state.cursorMs=Number(ts);redrawSynchronizedOverlays();openContext('inspector',true);const gap=commonEvidenceGapAt(selectedSeries(),state.cursorMs);if(gap){renderInspectorGap(state.cursorMs,gap);return;}q('#gfInspectorTime').textContent='lädt…';try{const tolerance=Number(state.manifest?.inspector?.default_tolerance_ms||10000),payload=await api(`/api/graph/v1/inspector?ts_ms=${Math.round(state.cursorMs)}&tolerance_ms=${tolerance}`,15000);renderInspector(payload);}catch(error){q('#gfInspectorEmpty').hidden=false;q('#gfInspectorContent').hidden=true;q('#gfInspectorEmpty').textContent='Inspector konnte nicht geladen werden: '+error.message;q('#gfInspectorTime').textContent='Fehler';}}
-  function renderInspector(payload){const values=payload.values||{},actual=payload.actual_ms===null||payload.actual_ms===undefined?NaN:Number(payload.actual_ms);q('#gfInspectorTime').textContent=Number.isFinite(actual)?fmtTime(actual):'kein Punkt';q('#gfInspectorEmpty').hidden=true;q('#gfInspectorContent').hidden=false;const measurements=['grid_power_w','raw_grid_power_w','control_grid_power_w','control_grid_power_smoothed_w','zendure_actual_power_w','primary_power_w','zendure_soc_percent','primary_soc_percent'].filter(id=>id in values).map(id=>[label(id),fmtValue(values[id],unit(id))]);q('#gfInspectorMeasurements').innerHTML=kvRows(measurements);q('#gfInspectorPipeline').innerHTML=pipelineHtml(values);q('#gfInspectorStates').innerHTML=kvRows([['Modus',stateValues(payload,'OPERATING_MODE').join(', ')||'—'],['Intent',stateValues(payload,'CONTROL_INTENT').join(', ')||'—'],['Grund',stateValues(payload,'CONTROL_REASON').join(', ')||'—'],['Limiter',stateValues(payload,'LIMITER').join(', ')||'—'],['Command Effect',stateValues(payload,'COMMAND_EFFECT').join(', ')||'—']]);const config=payload.config||{};q('#gfInspectorConfig').innerHTML=kvRows([['Gültig ab',config.effective_from_ms?fmtTime(config.effective_from_ms):'—'],['Min-SOC',config.min_soc==null?'—':config.min_soc+' %'],['Max-SOC',config.max_soc==null?'—':config.max_soc+' %'],['Nachtreserve',config.reserve_soc==null?'—':config.reserve_soc+' %'],['Nachtfenster',(config.night_start||'—')+' – '+(config.night_end||'—')]]);q('#gfInspectorEntities').innerHTML=(payload.entities||[]).map(entity=>{const valuesText=Object.entries(entity.values||{}).filter(([,value])=>value!=null).slice(0,4).map(([id,value])=>`${id}=${fmtValue(value)}`).join(' · ');return `<div class="gf-kv"><span>${esc(entity.display_name||entity.source_identity||entity.stable_id)}</span><b>${esc(valuesText||'keine Punktwerte')}</b></div>`;}).join('')||'<div class="gf-help">Keine Entity am Cursor.</div>';const linked=payload.linked_command_event;q('#gfInspectorCommandLink').innerHTML=linked?.event_id?`<button type="button" class="gf-button full" id="gfFollowLinked">Command #${esc(linked.event_id)} verfolgen</button>`:'<div class="gf-help">Kein persistierter Publish direkt korreliert.</div>';if(linked?.event_id)q('#gfFollowLinked').addEventListener('click',()=>loadCommand(Number(linked.event_id)));}
+  function renderInspector(payload){const values=payload.values||{},actual=payload.actual_ms===null||payload.actual_ms===undefined?NaN:Number(payload.actual_ms);q('#gfInspectorTime').textContent=Number.isFinite(actual)?fmtTime(actual):'kein Punkt';q('#gfInspectorEmpty').hidden=true;q('#gfInspectorContent').hidden=false;const measurements=['grid_power_w','raw_grid_power_w','control_grid_power_w','control_grid_power_smoothed_w','zendure_actual_power_w','primary_power_w','zendure_soc_percent','primary_soc_percent'].filter(id=>id in values).map(id=>[label(id),fmtValue(values[id],unit(id))]);q('#gfInspectorMeasurements').innerHTML=kvRows(measurements);q('#gfInspectorPipeline').innerHTML=pipelineHtml(values);q('#gfInspectorStates').innerHTML=kvRows([['Modus',stateValues(payload,'OPERATING_MODE').join(', ')||'—'],['Intent',stateValues(payload,'CONTROL_INTENT').join(', ')||'—'],['Grund',stateValues(payload,'CONTROL_REASON').join(', ')||'—'],['Limiter',stateValues(payload,'LIMITER').join(', ')||'—'],['Command Effect',stateValues(payload,'COMMAND_EFFECT').join(', ')||'—']]);const config=payload.config||{};q('#gfInspectorConfig').innerHTML=kvRows([['Gültig ab',config.effective_from_ms?fmtTime(config.effective_from_ms):'—'],['Min-SOC',config.min_soc==null?'—':config.min_soc+' %'],['Max-SOC',config.max_soc==null?'—':config.max_soc+' %'],['Nachtreserve',config.reserve_soc==null?'—':config.reserve_soc+' %'],['Nachtfenster',(config.night_start||'—')+' – '+(config.night_end||'—')]])+'<div class="gf-care-config-heading">Battery Care · historische Config</div>'+kvRows(historicalCareRows(config))+'<div class="gf-care-config-heading">Primärspeicher · historische Grenzen</div>'+kvRows(primaryLimitRows(payload.primary_limits,{details:true}));q('#gfInspectorEntities').innerHTML=(payload.entities||[]).map(entity=>{const valuesText=Object.entries(entity.values||{}).filter(([,value])=>value!=null).slice(0,4).map(([id,value])=>`${id}=${fmtValue(value)}`).join(' · ');return `<div class="gf-kv"><span>${esc(entity.display_name||entity.source_identity||entity.stable_id)}</span><b>${esc(valuesText||'keine Punktwerte')}</b></div>`;}).join('')||'<div class="gf-help">Keine Entity am Cursor.</div>';const linked=payload.linked_command_event;q('#gfInspectorCommandLink').innerHTML=linked?.event_id?`<button type="button" class="gf-button full" id="gfFollowLinked">Command #${esc(linked.event_id)} verfolgen</button>`:'<div class="gf-help">Kein persistierter Publish direkt korreliert.</div>';if(linked?.event_id)q('#gfFollowLinked').addEventListener('click',()=>loadCommand(Number(linked.event_id)));}
 
-  async function loadCommand(eventId){openContext('command',true);q('#gfCommandBadge').textContent='lädt…';try{const config=state.manifest?.command_follow||{},payload=await api(`/api/graph/v1/command-follow?event_id=${encodeURIComponent(eventId)}&before_ms=${config.default_before_ms||15000}&after_ms=${config.default_after_ms||180000}`,20000);renderCommand(payload);}catch(error){q('#gfCommandEmpty').hidden=false;q('#gfCommandContent').hidden=true;q('#gfCommandEmpty').textContent='Command-Follow konnte nicht geladen werden: '+error.message;q('#gfCommandBadge').textContent='Fehler';}}
-  function renderCommand(payload){q('#gfCommandEmpty').hidden=true;q('#gfCommandContent').hidden=false;q('#gfCommandBadge').textContent=`#${payload.publish_event?.event_id||payload.event_id||'—'}`;const diagnosis=payload.diagnosis||payload.summary||{};q('#gfCommandSummary').innerHTML=kvRows([['Publish',payload.publish_event?.event_type||'PUBLISHED'],['Richtungsreaktion',diagnosis.direction_status||payload.direction_status||'—'],['Tracking',diagnosis.tracking_status||payload.tracking_status||'—'],['Systemwirkung',diagnosis.system_effect_status||payload.system_effect_status||'NOT_EVALUABLE'],['Zensiert',payload.censored_by_next_publish?'ja':'nein']]);const timeline=payload.timeline||{},timestamps=timeline.timestamps_ms||[],series=timeline.series||{},commandIds=['command_desired_target_w','command_readback_target_w','zendure_actual_power_w','grid_power_w'],datasets=commandIds.map(id=>lineDataset(id,timestamps,series[id]||[],{evidenceSegments:payload.evidence?.[id]||[]})).filter(hasValues);destroyChart('command');renderLegend('#gfCommandLegend',datasets);const canvas=q('#gfCommandChart'),card=q('#gfCommandCursorCard');const renderCommandValues=(ts=null)=>{if(!card)return;const current=state.charts.command,datasetMap=new Map((current?.data.datasets||[]).map(dataset=>[dataset.gfSeriesId,dataset]));const rows=commandIds.map(id=>{const dataset=datasetMap.get(id),point=Number.isFinite(ts)&&dataset?nearestDatasetPoint(dataset,ts):null;return [label(id),point?fmtValue(point.y,'W'):'—',dataset?.borderColor||color(id)];});card.innerHTML=`<div class="gf-command-values-head"><strong>Cursorwerte</strong><span>${Number.isFinite(ts)?esc(fmtTime(ts)):'Cursor über den Mini-Graph bewegen.'}</span></div>${rows.map(([name,value,c])=>`<div class="gf-cursor-row"><span><i style="background:${esc(c)}"></i>${esc(name)}</span><b>${esc(value)}</b></div>`).join('')}`;};renderCommandValues();if(datasets.length&&timestamps.length){const min=Math.min(...timestamps),max=Math.max(...timestamps),options=baseOptions({start:min,end:max},'W',false,{legend:false});options.plugins.gfLocalCursor.enabled=true;options.scales.x.ticks.maxTicksLimit=4;state.charts.command=new Chart(canvas.getContext('2d'),{type:'line',data:{datasets},options});const chart=state.charts.command;chart.$gfPublishMs=Number(payload.publish_event?.ts_ms??payload.publish_event?.timestamp_ms??payload.publish_ts_ms);if(!canvas.dataset.gfCommandHoverBound){canvas.dataset.gfCommandHoverBound='1';canvas.addEventListener('pointermove',event=>{const current=state.charts.command;if(!current?.scales?.x)return;const rect=canvas.getBoundingClientRect(),x=(event.clientX-rect.left)*(current.width/rect.width),ts=current.scales.x.getValueForPixel(x);if(!Number.isFinite(ts))return;current.$gfLocalCursorMs=ts;current.draw();renderCommandValues(ts);});canvas.addEventListener('pointerleave',()=>{const current=state.charts.command;if(current){current.$gfLocalCursorMs=null;current.draw();}renderCommandValues();});}}else{canvas.hidden=true;q('#gfCommandLegend').innerHTML='';renderCommandValues();}q('#gfCommandEvidence').textContent='Publish und gleiche Richtung allein gelten nicht als Wirksamkeitsnachweis. Systemwirkung bleibt ohne branchenspezifischen historischen Zielvertrag NOT_EVALUABLE.';}
+  function renderCommandNavigation(){
+    const previous=q('#gfCommandPrevious'),next=q('#gfCommandNext'),position=q('#gfCommandPosition');
+    const info=state.commandNeighbors,ready=Boolean(info&&state.commandEventId===info.event_id);
+    previous.disabled=!ready||!info.previous;
+    next.disabled=!ready||!info.next;
+    position.textContent=ready?`Publish #${info.event_id} · ${info.previous?'← verfügbar':'Anfang'} / ${info.next?'→ verfügbar':'Ende'} · gleicher Run und dieselbe Entity`:'Keine weitere persistierte Publish-Aufzeichnung im Zeitraum';
+  }
+  function navigateCommand(direction){
+    const info=state.commandNeighbors;
+    if(!info||state.commandEventId!==info.event_id)return;
+    const item=direction==='previous'?info.previous:info.next;
+    if(item&&Number.isSafeInteger(Number(item.event_id)))loadCommand(Number(item.event_id));
+  }
+  async function loadCommand(eventId){
+    const token=++state.commandRequestSeq;
+    state.commandEventId=null;state.commandNeighbors=null;
+    openContext('command',true);q('#gfCommandBadge').textContent='lädt…';renderCommandNavigation();
+    const range=currentRange(),config=state.manifest?.command_follow||{};
+    try{
+      const payload=await api(`/api/graph/v1/command-follow?event_id=${encodeURIComponent(eventId)}&before_ms=${config.default_before_ms||15000}&after_ms=${config.default_after_ms||180000}`,20000);
+      if(token!==state.commandRequestSeq)return;
+      // Preserve the existing Command-Follow detailrenderer. The canonical V3
+      // API returns `event`/`stages`/`window`; historical UI fixtures return
+      // `publish_event`/`diagnosis`. Adapt at the boundary, never infer effect.
+      const publishEvent=payload.publish_event||payload.event||null;
+      if(publishEvent && (Number(publishEvent.event_id)!==Number(eventId)||
+          (publishEvent.event_type && String(publishEvent.event_type).toUpperCase()!=='PUBLISHED'))){
+        throw new Error('COMMAND_PUBLISH_IDENTITY_MISMATCH');
+      }
+      const canonicalStages=payload.stages||{};
+      const followDisplay={...payload,
+        publish_event:publishEvent,
+        diagnosis:payload.diagnosis||payload.summary||{
+          direction_status:canonicalStages.direction_reaction?.status||'NOT_EVALUABLE',
+          tracking_status:canonicalStages.tracking?.status||'NOT_EVALUABLE',
+          system_effect_status:canonicalStages.system_effect?.status||'NOT_EVALUABLE',
+        },
+        censored_by_next_publish:payload.censored_by_next_publish??
+          payload.window?.censored_by_next_publish??false,
+      };
+      state.commandEventId=Number(publishEvent?.event_id??eventId);
+      renderCommand(followDisplay);
+      // Navigation is ancillary. Failure never falsifies the existing follow.
+      try{
+        const nav=await api(`/api/graph/v1/command-publish-neighbors?event_id=${encodeURIComponent(state.commandEventId)}&start_ms=${Math.round(range.start)}&end_ms=${Math.round(range.end)}`,15000);
+        if(token!==state.commandRequestSeq)return;
+        if(Number(nav.event_id)===state.commandEventId)state.commandNeighbors=nav;
+      }catch(error){if(token===state.commandRequestSeq){q('#gfCommandPosition').textContent='Publish-Navigation nicht verfügbar ('+error.message+')';}}
+      if(token===state.commandRequestSeq&&state.commandNeighbors)renderCommandNavigation();
+    }catch(error){
+      if(token!==state.commandRequestSeq)return;
+      q('#gfCommandEmpty').hidden=false;q('#gfCommandContent').hidden=true;
+      q('#gfCommandEmpty').textContent='Command-Follow konnte nicht geladen werden: '+error.message;
+      q('#gfCommandBadge').textContent='Fehler';renderCommandNavigation();
+    }
+  }
+  function renderCommand(payload){q('#gfCommandEmpty').hidden=true;q('#gfCommandContent').hidden=false;q('#gfCommandBadge').textContent=`#${payload.publish_event?.event_id||payload.event_id||'—'}`;const diagnosis=payload.diagnosis||payload.summary||{};q('#gfCommandSummary').innerHTML=kvRows([['Publish',payload.publish_event?.event_type||'PUBLISHED'],['Richtungsreaktion',diagnosis.direction_status||payload.direction_status||'—'],['Tracking',diagnosis.tracking_status||payload.tracking_status||'—'],['Numerische Registerübereinstimmung',careReadbackLabel(payload.stages?.readback?.status)],['Historische Command-State-Bewertung',recordedReadbackLabel(payload.stages?.recorded_readback)],['Neuer unabhängiger Readback','Historisch nicht nachweisbar'],['Systemwirkung',diagnosis.system_effect_status||payload.system_effect_status||'NOT_EVALUABLE'],['Zensiert',payload.censored_by_next_publish||payload.window?.censored_by_run_boundary?'ja':'nein'],['Run-Grenze',payload.window?.censored_by_run_boundary?'Auswertung auf eigenen Run begrenzt':'—']]);const timeline=payload.timeline||{},timestamps=timeline.timestamps_ms||[],series=timeline.series||{},commandIds=['command_desired_target_w','command_readback_target_w','zendure_actual_power_w','grid_power_w'],datasets=commandIds.map(id=>lineDataset(id,timestamps,series[id]||[],{evidenceSegments:payload.evidence?.[id]||[]})).filter(hasValues);destroyChart('command');renderLegend('#gfCommandLegend',datasets);const canvas=q('#gfCommandChart'),card=q('#gfCommandCursorCard');const renderCommandValues=(ts=null)=>{if(!card)return;const current=state.charts.command,datasetMap=new Map((current?.data.datasets||[]).map(dataset=>[dataset.gfSeriesId,dataset]));const rows=commandIds.map(id=>{const dataset=datasetMap.get(id),point=Number.isFinite(ts)&&dataset?nearestDatasetPoint(dataset,ts):null;return [label(id),point?fmtValue(point.y,'W'):'—',dataset?.borderColor||color(id)];});card.innerHTML=`<div class="gf-command-values-head"><strong>Cursorwerte</strong><span>${Number.isFinite(ts)?esc(fmtTime(ts)):'Cursor über den Mini-Graph bewegen.'}</span></div>${rows.map(([name,value,c])=>`<div class="gf-cursor-row"><span><i style="background:${esc(c)}"></i>${esc(name)}</span><b>${esc(value)}</b></div>`).join('')}`;};renderCommandValues();if(datasets.length&&timestamps.length){const min=Math.min(...timestamps),max=Math.max(...timestamps),options=baseOptions({start:min,end:max},'W',false,{legend:false});options.plugins.gfLocalCursor.enabled=true;options.scales.x.ticks.maxTicksLimit=4;state.charts.command=new Chart(canvas.getContext('2d'),{type:'line',data:{datasets},options});const chart=state.charts.command;chart.$gfPublishMs=Number(payload.publish_event?.ts_ms??payload.publish_event?.timestamp_ms??payload.publish_ts_ms);if(!canvas.dataset.gfCommandHoverBound){canvas.dataset.gfCommandHoverBound='1';canvas.addEventListener('pointermove',event=>{const current=state.charts.command;if(!current?.scales?.x)return;const rect=canvas.getBoundingClientRect(),x=(event.clientX-rect.left)*(current.width/rect.width),ts=current.scales.x.getValueForPixel(x);if(!Number.isFinite(ts))return;current.$gfLocalCursorMs=ts;current.draw();renderCommandValues(ts);});canvas.addEventListener('pointerleave',()=>{const current=state.charts.command;if(current){current.$gfLocalCursorMs=null;current.draw();}renderCommandValues();});}}else{canvas.hidden=true;q('#gfCommandLegend').innerHTML='';renderCommandValues();}q('#gfCommandEvidence').textContent='Publish und gleiche Richtung allein gelten nicht als Wirksamkeitsnachweis. Systemwirkung bleibt ohne branchenspezifischen historischen Zielvertrag NOT_EVALUABLE.';}
   function triggerText(trigger){if(!trigger)return '—';const type=trigger.trigger_type==='PUBLISHED_EVENT'?`Publish #${trigger.event_id||'—'}`:`${trigger.interval_kind||'Intervall'} → ${trigger.value_code||'—'}`;return `${fmtTime(trigger.trigger_ms)} · ${type}`;}
   function triggerKind(trigger){return trigger?.trigger_type==='PUBLISHED_EVENT'?'PUBLISH':String(trigger?.interval_kind||'INTERVALL');}
   function triggerSignature(trigger){return trigger?.trigger_type==='PUBLISHED_EVENT'?'PUBLISH':`${triggerKind(trigger)}:${String(trigger?.value_code||'')}`;}
@@ -230,13 +424,202 @@
 
   function openContext(tab='inspector',mobile=false){qa('[data-gf-context-tab]').forEach(button=>button.classList.toggle('is-active',button.dataset.gfContextTab===tab));qa('[data-gf-context-body]').forEach(body=>body.classList.toggle('is-active',body.dataset.gfContextBody===tab));if(mobile&&matchMedia('(max-width:760px)').matches)q('#gfContextPanel').classList.add('is-open');}
 
-  async function loadAll(_force=false){if(!state.manifest||!state.runtime)return;if(state.loading){state.reloadPending=true;return;}const range=currentRange();if(range.end<=range.start||range.end-range.start>MAX_WINDOW_MS){showNotice('Ungültiger Zeitraum. Interaktive Ansichten sind auf maximal 48 Stunden begrenzt.');return;}if(state.runtime.read_mode!=='V3_NATIVE'||!state.runtime.workspace_ready){showNotice(`Graph Core V3 ist nicht bereit (${state.runtime.read_mode||'UNAVAILABLE'}).`,'bad');return;}state.loading=true;const busyText=state.pendingLabel||`${INVESTIGATIONS[state.investigation].label} wird geladen…`;state.pendingLabel='';setBusy(true,busyText);showNotice('');q('#gfLoadBadge').textContent='Daten werden geladen…';const ids=selectedSeries(),params=new URLSearchParams({start_ms:String(Math.round(range.start)),end_ms:String(Math.round(range.end)),series:ids.join(','),resolution:'auto',include_context:'true'}),evidenceResolution=range.end-range.start<=2*3600000?'highres':'1min';try{const [overview,coverage,evidence]=await Promise.all([api('/api/graph/v1/overview?'+params.toString(),30000),api('/api/graph/v1/coverage?series='+encodeURIComponent(ids.join(',')),20000),api(`/api/graph/v1/evidence?start_ms=${Math.round(range.start)}&end_ms=${Math.round(range.end)}&resolution=${evidenceResolution}&series=${encodeURIComponent(ids.join(','))}`,20000)]);state.overview=overview;state.coverage=coverage;state.evidence=evidence;renderMainCharts();renderQuality();renderInvestigations();loadTriggers(range);q('#gfLoadBadge').textContent=`${overview.meta?.row_count||0} Punkte · ${overview.resolution||'—'} · Cache ${overview.meta?.cache||'—'}`;}catch(error){q('#gfLoadBadge').textContent='Fehler';showNotice('Graphdaten konnten nicht geladen werden: '+error.message,'bad');}finally{state.loading=false;setBusy(false);if(state.reloadPending){state.reloadPending=false;queueMicrotask(()=>loadAll(true));}}}
+
+  const CARE_STAGE_LABELS={PV_PRIORITY_REQUESTED:'PV-Vorrang angefordert',GRID_REQUESTED:'Netzpflege angefordert',EMERGENCY_REQUESTED:'Notladung angefordert',RESERVE_POLICY:'Reserve geschützt',STOP_HOLD:'Unterbrochen',NONE:'Anforderung beendet'};
+  const CARE_CONTEXT_LABELS={UNKNOWN_CONFIG:'Historische Battery-Care-Konfiguration unbekannt',DISABLED:'Battery Care deaktiviert',OUTSIDE_SEASON:'Außerhalb der Battery-Care-Saison',ENABLED_MONITORING:'Care aktiv: Überwachungsbetrieb (keine Wirkung daraus ableitbar)'};
+  function carePhaseLabel(phase){
+    return phase?.phase_kind==='PV_HOLD_PAUSE' ? 'PV-Pause im HOLD (SoC-Verlauf, Quellenfrische offen)' : careStageLabel(phase?.stage_to);
+  }
+  function careStageLabel(stage){return CARE_STAGE_LABELS[stage]||'Care-Stufe unbekannt';}
+  function careReadbackLabel(status){
+    if(status==='MATCH_OBSERVED')return 'Numerische Zielregisterübereinstimmung im Publish-Fenster (kein Empfangsnachweis)';
+    if(status==='PREEXISTING_MATCH')return 'Numerische Zielregister bereits vor Publish passend (kein Empfangsnachweis)';
+    return status==='NO_MATCH_OBSERVED'?'Keine Übereinstimmung im beobachteten Fenster':'Nicht auswertbar';
+  }
+  function recordedReadbackLabel(snapshot){
+    const status=snapshot?.status;
+    const note=' · gespeicherter Snapshot, kein neuer Empfangsnachweis';
+    if(status==='RECORDED_COMPLETE_MATCH')return 'Vollständig und übereinstimmend gespeichert'+note;
+    if(status==='PREEXISTING_COMPLETE_MATCH')return 'Bereits vor Publish vollständig und übereinstimmend gespeichert'+note;
+    if(status==='RECORDED_INCOMPLETE_OR_MISMATCH')return 'Unvollständigkeit oder Abweichung gespeichert'+note;
+    return 'Nicht auswertbar · historische Flags fehlen oder sind nicht eindeutig';
+  }
+  function carePowerLabel(status){
+    if(status==='OBSERVED_AFTER_PUBLISH')return 'Istleistungsrichtung nach Publish beobachtet, Ursache unbewiesen';
+    if(status==='PREEXISTING_DIRECTION')return 'Istleistungsrichtung bereits vor Publish vorhanden';
+    return status==='NO_OBSERVATION'?'Keine passende Istleistungsrichtung im Fenster beobachtet':'Nicht auswertbar';
+  }
+  // Conservative on-demand observation against the existing V3 Command-Follow
+  // columnar history. It never diagnoses Care-caused energy or episode success.
+  function carePhysicalObservation(details){
+    const none=reason=>`NICHT AUSWERTBAR · ${reason}`;
+    const event=details?.event||{},window=details?.window||{},stages=details?.stages||{};
+    const history=details?.timeline||{},series=history.series||{};
+    const ts=history.timestamps_ms||[],actual=series.zendure_actual_power_w||[];
+    const quality=history.quality_flags||[];
+    const eventTs=Number(event.ts_ms),target=event.desired_target_w;
+    if(details?.evidence_quality!=='AVAILABLE')return none('Messabdeckung nicht vollständig belegt');
+    if(window.same_timestamp_publish_ambiguity)return none('Folge-Publish mit gleichem Zeitstempel');
+    if(!Number.isSafeInteger(eventTs)||!Number.isFinite(target)||!Array.isArray(ts)||!Array.isArray(actual)||
+       !Array.isArray(quality)||ts.length!==actual.length||ts.length!==quality.length)
+      return none('unvollständiger Zeitreihen-, Qualitäts- oder Sollwertvertrag');
+    const recorded=stages.recorded_readback;
+    if(recorded?.status!=='RECORDED_COMPLETE_MATCH'||recorded.recorded_complete!==true||recorded.recorded_match!==true||recorded.evidence_kind!=='PERSISTED_SNAPSHOT_FLAGS_ONLY')
+      return none('kein vollständiger übereinstimmender Snapshot nach Publish belegt');
+    const readbackMs=recorded.matched_ms,endMs=Number(window.to_ms);
+    if(!Number.isSafeInteger(readbackMs)||readbackMs<=eventTs||!Number.isSafeInteger(endMs)||endMs<eventTs)
+      return none('Snapshot nicht nachweislich nach Publish gespeichert oder Zensurzeitpunkt fehlt');
+    if(target!==0&&target<=0)return none('kein Lade- oder Neutralisierungsziel');
+    // Require an independent, recent pre-publish measurement. A previously
+    // neutral/charging battery does not become a new effect of this publish.
+    const before=ts.map((t,i)=>({i,t:Number(t),v:actual[i],q:quality[i]}))
+      .filter(p=>Number.isSafeInteger(p.t)&&p.t<eventTs&&eventTs-p.t<=10000)
+      .sort((a,b)=>a.t-b.t);
+    const lastBefore=before[before.length-1];
+    // An invalid row closer to the publish invalidates the apparent baseline.
+    if(!lastBefore||!Number.isInteger(lastBefore.q)||(lastBefore.q&2)===0||
+       typeof lastBefore.v!=='number'||!Number.isFinite(lastBefore.v))
+      return none('frischer vorheriger Istwert fehlt oder ist ungültig');
+    const baseline=lastBefore.v,neutral=target===0;
+    if(neutral&&Math.abs(baseline)<=30)return '0-W-Istleistung bereits vor Publish beobachtet · keine neue Neutralisierung belegt';
+    if(!neutral&&baseline>30)return 'Ladung bereits vor Publish beobachtet · keine neue Ladewirkung belegt';
+    // V3 quality bit 1<<1 confirms Zendure power *validity*. Historical
+    // origin freshness beyond those recorded timestamps is not inferred.
+    const observed=ts.map((t,i)=>({i,t:Number(t),v:actual[i],q:quality[i]}))
+      .filter(p=>Number.isSafeInteger(p.t)&&p.t>eventTs&&p.t<=endMs&&
+        Number.isInteger(p.q)&&(p.q&2)!==0&&typeof p.v==='number'&&Number.isFinite(p.v))
+      .sort((a,b)=>a.t-b.t);
+    // Two distinct fresh observations close to one another, in the same
+    // uncensored window, with a recorded complete matching snapshot no later than the
+    // second observation. No integration, interpolation, or causal inference.
+    for(let i=1;i<observed.length;i++){
+      const a=observed[i-1],b=observed[i];
+      if(b.i!==a.i+1||b.t<=a.t||b.t-a.t>10000||readbackMs>b.t)continue;
+      const matches=v=>neutral?Math.abs(v)<=30:v>30;
+      if(matches(a.v)&&matches(b.v)){
+        const delay=Math.max(0,a.t-eventTs);
+        return neutral?
+          `Valide 0-W-Istleistung nach Publish beobachtet (ab +${delay} ms) · keine Care-Kausalität`:
+          `Valide positive Lade-Istleistung nach Publish beobachtet (ab +${delay} ms) · kein Care-Mehrertrag`;
+      }
+    }
+    return none('keine zwei zusammenhängenden passenden Istmessungen im zensierten Fenster');
+  }
+
+  async function loadCarePublishEvidence(button){
+    const eventId=Number(button.dataset.gfCareProofRequest);
+    if(!Number.isSafeInteger(eventId)||eventId<=0||state.investigation!=='care'||state.careSelected===null)return;
+    const box=button.closest('.gf-care-publish-row')?.querySelector('[data-gf-care-proof-result]');
+    if(!box)return;
+    const seq=++state.careProofSeq,careRequest=state.careRequestSeq,selected=state.careSelected;
+    button.disabled=true;box.textContent='Unabhängige Command-Follow-Evidenz laden…';
+    try{
+      // On-demand, at most one bounded 60-s V3 Command-Follow query per click.
+      // This is NOT a causal Battery-Care estimator or an additional poll.
+      const details=await api(`/api/graph/v1/command-follow?event_id=${eventId}&before_ms=10000&after_ms=60000`,15000);
+      if(seq!==state.careProofSeq||careRequest!==state.careRequestSeq||state.careSelected!==selected||state.investigation!=='care'||!box.isConnected)return;
+      if(Number(details?.event?.event_id)!==eventId||details?.stages?.publish?.status!=='OBSERVED'){
+        box.textContent='Command-Evidenz nicht eindeutig zuordenbar: NICHT AUSWERTBAR.';return;
+      }
+      const stage=details.stages,readback=stage.readback||{},power=stage.direction_reaction||{},assessment=stage.controller_assessment||{},window=details.window||{};
+      const rows=[['Publizierter Command',`#${eventId} · PUBLISHED belegt`],
+        ['Numerische Registerübereinstimmung',careReadbackLabel(readback.status)],
+        ['Historische Command-State-Bewertung',recordedReadbackLabel(stage.recorded_readback)],
+        ['Neuer unabhängiger Readback','Historisch nicht nachweisbar'],
+        ['Gemessene Istleistungsrichtung',carePowerLabel(power.status)],
+        ['Unabhängige Istbeobachtung',carePhysicalObservation(details)],
+        ['Controller-Effect-Historie',`${assessment.status||'UNKNOWN'} (nur gespeicherte Controllerbewertung)`],
+        ['Systemwirkung',stage.system_effect?.status||'NOT_EVALUABLE'],
+        ['Evidenzabdeckung',details.evidence_quality||'UNKNOWN'],
+        ['Folge-Publish',window.same_timestamp_publish_ambiguity?'gleicher Zeitstempel – Zuordnung unbestimmt':window.censored_by_next_publish?'Wirkungsfenster beim Folge-Publish zensiert':'keine Zensierung im Abfragefenster'],
+        ['Run-Grenze',window.censored_by_run_boundary?'Auswertung auf eigenen Run begrenzt':'keine Run-Grenze im Fenster'],
+        ['Care-Kausalität','NICHT NACHGEWIESEN']];
+      box.innerHTML=kvRows(rows);
+    }catch(_error){
+      if(seq===state.careProofSeq&&careRequest===state.careRequestSeq&&state.careSelected===selected&&state.investigation==='care'&&box.isConnected)
+        box.textContent='Command-Follow-Evidenz nicht verfügbar: NICHT AUSWERTBAR.';
+    }finally{if(box.isConnected)button.disabled=false;}
+  }
+  function renderCareEpisodeDetail(index){
+    state.careProofSeq++;
+    if(state.investigation!=='care')return;
+    const episode=state.careEpisodes?.episodes?.[index],panel=q('#gfCareInspector'),body=q('#gfCareInspectorBody');
+    state.careSelected=episode?index:null;panel.hidden=!episode;
+    if(!episode){body.innerHTML='';return;}
+    const rows=[['Beginn',fmtTime(episode.start_ms)],['Ende',episode.end_ms?fmtTime(episode.end_ms):'offen / rechts zensiert'],
+      ['Ergebnis',episode.outcome],['Kontinuität',episode.continuity],['Historischer Config-Hash',episode.config_control_hash||'—'],
+      ['Graph-Run',episode.run_id??'nicht zugeordnet'],['Gerät/Entity',episode.entity_id??'nicht eindeutig'],
+      ['Physische Care-Wirkung',episode.physical_success],['Zusätzliche Care-Energie','nicht kausal nachgewiesen']];
+    const attempts=(episode.phases||[]).map((phase,i)=>{
+      const candidates=(phase.publish_candidates||[]).map(item=>`<div class="gf-care-publish-row"><button type="button" class="gf-button compact secondary" data-gf-care-publish="${esc(item.event_id)}" aria-label="Publish ${esc(item.event_id)} mit Command-Follow untersuchen">Publish #${esc(item.event_id)} untersuchen</button><button type="button" class="gf-button compact secondary" data-gf-care-proof-request="${esc(item.event_id)}" aria-label="Readback und Istleistung für Publish ${esc(item.event_id)} lesen">Readback / Ist ansehen</button><div class="gf-care-proof-result" data-gf-care-proof-result role="status" aria-live="polite"></div></div>`).join('');
+      const levels=phase.evidence_levels||{},proofLabel=(key,fallback)=>esc(levels[key]||fallback||'NOT_EVALUABLE');
+      return `<div class="gf-care-attempt"><strong>${i+1}. ${esc(carePhaseLabel(phase))}</strong><small>${esc(fmtTime(phase.ts_ms))} · Anlass ${proofLabel('TRIGGER_OBSERVED','UNKNOWN_HISTORY')} · Anforderung ${proofLabel('CARE_REQUESTED',phase.request_evidence)} · Publish ${proofLabel('COMMAND_PUBLISHED','NOT_EVALUABLE')} · Readback ${proofLabel('DEVICE_READBACK_OBSERVED',phase.device_readback)} · Istleistung ${proofLabel('PHYSICAL_POWER_OBSERVED',phase.physical_power)}</small>${candidates||'<small>Kein eindeutig zugeordneter Publish dokumentiert.</small>'}</div>`;
+    }).join('');
+    body.innerHTML=kvRows(rows)+`<div class="gf-care-proof-warning">Publish-Kandidaten sind <strong>keine</strong> Care-Kausalbestätigung. Fehlende Readback-/Leistungsdaten sind NICHT AUSWERTBAR, nicht fehlgeschlagene Gerätewirkung.</div>${attempts}`;
+    qa('[data-gf-care-publish]',body).forEach(btn=>btn.addEventListener('click',()=>loadCommand(Number(btn.dataset.gfCarePublish))));
+    qa('[data-gf-care-proof-request]',body).forEach(btn=>btn.addEventListener('click',()=>loadCarePublishEvidence(btn)));
+    qa('[data-gf-care-episode]').forEach(button=>button.setAttribute('aria-pressed',String(Number(button.dataset.gfCareEpisode)===index)));
+    selectCursor(episode.start_ms);openContext('inspector',true);
+  }
+  function renderCareEpisodes(){
+    const data=state.careEpisodes,root=q('#gfCareEpisodeList'),track=q('#gfCarePhaseTrack'),summary=q('#gfCareContext'),badge=q('#gfCareStatus');
+    if(state.investigation!=='care'||!data)return;
+    const range=currentRange(),contexts=data.contexts||[],episodes=data.episodes||[];
+    const states=Array.from(new Set(contexts.map(s=>s.state)));
+    const texts=states.map(k=>CARE_CONTEXT_LABELS[k]||k);
+    summary.textContent=(texts.join(' · ')||'Historische Konfiguration unbekannt')+` · Journalabdeckung: ${data.journal_coverage||'UNKNOWN_HISTORY'} · Graphabdeckung: ${data.graph_coverage||'UNKNOWN_HISTORY'}`;
+    badge.textContent=data.truncated?'Teilweise Daten / gekürzt':`${episodes.length} beobachtete Fragmente`;
+    if(!episodes.length){root.innerHTML='<div class="gf-context-empty">Keine belegte Care-Episode in den verfügbaren Ereignissen. Dies ist weder der Beweis für 0 Eingriffe noch für einen vollständig überwachten Zeitraum.</div>';track.innerHTML='';renderCareEpisodeDetail(-1);return;}
+    const asPosition=ms=>clamp((Number(ms)-range.start)/(range.end-range.start)*100,0,100);
+    track.innerHTML=episodes.flatMap((episode,i)=>(episode.phases||[]).map(phase=>{
+      const end=phase.end_ms??Math.min(range.end,Number(phase.ts_ms)+120000);
+      const left=asPosition(phase.ts_ms),width=Math.max(.35,asPosition(end)-left);
+      return `<button type="button" class="gf-care-phase" data-care-stage="${esc(phase.stage_to)}" data-gf-care-episode="${i}" style="left:${left}%;width:${width}%" title="${esc(carePhaseLabel(phase))} · ${esc(fmtShortTime(phase.ts_ms))}" aria-label="${esc(carePhaseLabel(phase))} · ${esc(fmtTime(phase.ts_ms))}"></button>`;
+    })).join('');
+    root.innerHTML=episodes.map((episode,i)=>{
+      const stages=(episode.phases||[]).map(phase=>carePhaseLabel(phase)).join(' → ');
+      return `<button type="button" class="gf-care-episode" data-gf-care-episode="${i}" aria-pressed="false"><strong>${esc(fmtShortTime(episode.start_ms))} · ${esc(stages)}</strong><span>${esc(episode.outcome)} · ${esc(episode.classification)} · Wirkung nicht nachgewiesen</span></button>`;
+    }).join('');
+    qa('[data-gf-care-episode]').forEach(el=>el.addEventListener('click',()=>renderCareEpisodeDetail(Number(el.dataset.gfCareEpisode))));
+  }
+  async function loadCareEpisodes(range){
+    state.careProofSeq++;
+    const token=++state.careRequestSeq;
+    state.careEpisodes=null;state.careSelected=null;q('#gfCareInspector').hidden=true;
+    q('#gfCareStatus').textContent='Care-Historie laden…';q('#gfCareContext').textContent='Historischer Policy-Kontext wird geladen…';q('#gfCareEpisodeList').textContent='';q('#gfCarePhaseTrack').textContent='';
+    const query=new URLSearchParams({start_ms:String(Math.round(range.start)),end_ms:String(Math.round(range.end)),limit:'250'});
+    try{
+      const result=await api('/api/graph/v1/battery-care-episodes?'+query,20000);
+      if(token!==state.careRequestSeq||state.investigation!=='care')return;
+      state.careEpisodes=result;renderCareEpisodes();
+    }catch(error){
+      if(token!==state.careRequestSeq||state.investigation!=='care')return;
+      q('#gfCareStatus').textContent='nicht auswertbar';q('#gfCareContext').textContent='Historische Care-Evidenz konnte nicht geladen werden.';
+      q('#gfCareEpisodeList').textContent='Care-Episodenabfrage nicht verfügbar: '+error.message;
+    }
+  }
+
+  async function loadAll(_force=false){if(!state.manifest||!state.runtime)return;state.careProofSeq++;state.careRequestSeq++;state.commandRequestSeq++;state.commandEventId=null;state.commandNeighbors=null;renderCommandNavigation();if(state.loading){state.reloadPending=true;return;}const range=currentRange();if(range.end<=range.start||range.end-range.start>MAX_WINDOW_MS){setBusy(false);q('#gfLoadBadge').textContent='Ungültiger Zeitraum';showNotice('Ungültiger Zeitraum. Interaktive Ansichten sind auf maximal 48 Stunden begrenzt.');return;}if(state.runtime.read_mode!=='V3_NATIVE'||!state.runtime.workspace_ready){setBusy(false);q('#gfLoadBadge').textContent='Daten nicht verfügbar';showNotice(`Graph Core V3 ist nicht bereit (${state.runtime.read_mode||'UNAVAILABLE'}).`,'bad');return;}state.loading=true;const busyText=state.pendingLabel||`${INVESTIGATIONS[state.investigation].label} wird geladen…`;state.pendingLabel='';setBusy(true,busyText);showNotice('');q('#gfLoadBadge').textContent='Daten werden geladen…';const ids=selectedSeries(),params=new URLSearchParams({start_ms:String(Math.round(range.start)),end_ms:String(Math.round(range.end)),series:ids.join(','),resolution:'auto',include_context:'true'}),evidenceResolution=range.end-range.start<=2*3600000?'highres':'1min';try{const [overview,coverage,evidence]=await Promise.all([api('/api/graph/v1/overview?'+params.toString(),30000),api('/api/graph/v1/coverage?series='+encodeURIComponent(ids.join(',')),20000),api(`/api/graph/v1/evidence?start_ms=${Math.round(range.start)}&end_ms=${Math.round(range.end)}&resolution=${evidenceResolution}&series=${encodeURIComponent(ids.join(','))}`,20000)]);state.overview=overview;state.coverage=coverage;state.evidence=evidence;renderMainCharts();renderQuality();renderInvestigations();loadTriggers(range);if(state.investigation==='care')loadCareEpisodes(range);q('#gfLoadBadge').textContent=`${overview.meta?.row_count||0} Punkte · ${overview.resolution||'—'} · Cache ${overview.meta?.cache||'—'}`;}catch(error){q('#gfLoadBadge').textContent='Fehler';showNotice('Graphdaten konnten nicht geladen werden: '+error.message,'bad');}finally{state.loading=false;setBusy(false);if(state.reloadPending){state.reloadPending=false;queueMicrotask(()=>loadAll(true));}}}
 
   function initInfoPopovers(){const popover=q('#gfInfoPopover');function show(button){const text=INFO_TEXT[button.dataset.gfInfo];if(!text)return;popover.textContent=text;popover.hidden=false;const rect=button.getBoundingClientRect(),pageRect=q('.gf-page').getBoundingClientRect(),width=300,left=clamp(rect.left-pageRect.left+rect.width+8,8,Math.max(8,pageRect.width-width-8));popover.style.left=`${left}px`;popover.style.top=`${rect.bottom-pageRect.top+8}px`;}function hide(){popover.hidden=true;}qa('[data-gf-info]').forEach(button=>{button.addEventListener('mouseenter',()=>show(button));button.addEventListener('mouseleave',hide);button.addEventListener('focus',()=>show(button));button.addEventListener('blur',hide);button.addEventListener('click',event=>{event.stopPropagation();if(!popover.hidden&&popover.dataset.owner===button.dataset.gfInfo){hide();popover.dataset.owner='';}else{show(button);popover.dataset.owner=button.dataset.gfInfo;}});});document.addEventListener('click',event=>{if(!event.target.closest('[data-gf-info]'))hide();});}
 
-  async function init(){try{state.manifest=await api('/api/graph/v1/workspace',15000);state.runtime=state.manifest.runtime||await api('/api/graph/v1/runtime',10000);q('#gfRuntimeBadge').textContent=state.runtime.read_mode||'UNAVAILABLE';q('#gfRuntimeBadge').className='gf-badge '+(state.runtime.read_mode==='V3_NATIVE'&&state.runtime.workspace_ready?'ok':'warn');state.selected=new Set([...INVESTIGATIONS.grid.power,...INVESTIGATIONS.grid.soc]);renderSeriesPicker();renderInvestigations();applyLaneLayout();syncRangeInputs();syncComparisonPeriodDefaults();renderComparisonMode();renderSelectionBar();updateCalendarNavigation();renderStateMagnifier(null);renderCompareHoverCard();initInfoPopovers();await loadAll(true);}catch(error){q('#gfRuntimeBadge').textContent='nicht verfügbar';q('#gfRuntimeBadge').className='gf-badge bad';showNotice('Graph-Workspace konnte nicht initialisiert werden: '+error.message,'bad');}}
+  // A01: an unavailable CDN charting dependency must never look like a healthy
+  // or merely empty history. This is a UI-only fail-closed guard; no new API
+  // polls, controller commands or artificial series are introduced.
+  function chartDependencyAvailable(){
+    return typeof window.Chart === 'function' && typeof window.Chart.register === 'function';
+  }
+  function markMissingChartDependency(){
+    q('#gfRuntimeBadge').textContent='Diagrammbibliothek fehlt';
+    q('#gfRuntimeBadge').className='gf-badge bad';
+    q('#gfLoadBadge').textContent='Diagramme nicht verfügbar';
+    showNotice('Graph-Darstellung nicht verfügbar: Chart.js konnte nicht geladen werden. Bitte Netzwerk-/CDN-Zugriff prüfen und die Seite erneut laden. Es werden keine Diagrammdaten ausgewertet.','bad');
+  }
+  async function init(){if(!chartDependencyAvailable()){markMissingChartDependency();return;}try{state.manifest=await api('/api/graph/v1/workspace',15000);state.runtime=state.manifest.runtime||await api('/api/graph/v1/runtime',10000);q('#gfRuntimeBadge').textContent=state.runtime.read_mode||'UNAVAILABLE';q('#gfRuntimeBadge').className='gf-badge '+(state.runtime.read_mode==='V3_NATIVE'&&state.runtime.workspace_ready?'ok':'warn');state.selected=new Set([...INVESTIGATIONS.grid.power,...INVESTIGATIONS.grid.soc]);renderSeriesPicker();renderInvestigations();applyLaneLayout();syncRangeInputs();syncComparisonPeriodDefaults();renderComparisonMode();renderSelectionBar();updateCalendarNavigation();renderStateMagnifier(null);renderCompareHoverCard();initInfoPopovers();await loadAll(true);}catch(error){q('#gfRuntimeBadge').textContent='nicht verfügbar';q('#gfRuntimeBadge').className='gf-badge bad';showNotice('Graph-Workspace konnte nicht initialisiert werden: '+error.message,'bad');}}
 
-  qa('[data-gf-investigation]').forEach(button=>button.addEventListener('click',()=>{const next=button.dataset.gfInvestigation;if(next===state.investigation)return;state.investigation=next;state.pendingLabel=`${INVESTIGATIONS[next].label} wird geladen…`;setBusy(true,state.pendingLabel);if(state.investigation!=='free')state.selected=new Set([...INVESTIGATIONS[state.investigation].power,...INVESTIGATIONS[state.investigation].soc]);resetInspectorContext();renderInvestigations();applyLaneLayout();renderSeriesPicker();loadAll(true);}));
+  q('#gfCommandPrevious').addEventListener('click',()=>navigateCommand('previous'));
+  q('#gfCommandNext').addEventListener('click',()=>navigateCommand('next'));
+  qa('[data-gf-investigation]').forEach(button=>button.addEventListener('click',()=>{const next=button.dataset.gfInvestigation;if(next===state.investigation)return;if(state.selectionMode)setSelectionMode(false);state.careProofSeq++;state.careRequestSeq++;state.careSelected=null;state.careEpisodes=null;state.investigation=next;state.pendingLabel=`${INVESTIGATIONS[next].label} wird geladen…`;setBusy(true,state.pendingLabel);if(state.investigation!=='free')state.selected=new Set([...INVESTIGATIONS[state.investigation].power,...INVESTIGATIONS[state.investigation].soc]);resetInspectorContext();renderInvestigations();applyLaneLayout();renderSeriesPicker();loadAll(true);}));
   qa('[data-gf-preset]').forEach(button=>button.addEventListener('click',()=>setPreset(button.dataset.gfPreset)));
   qa('[data-gf-calendar-preset]').forEach(button=>button.addEventListener('click',()=>setCalendarPreset(button.dataset.gfCalendarPreset)));
   q('#gfCalendarPrev').addEventListener('click',()=>shiftCalendarWindow(-1));q('#gfCalendarNext').addEventListener('click',()=>shiftCalendarWindow(1));
@@ -244,6 +627,7 @@
   q('#gfApplyRange').addEventListener('click',()=>{const range=validRangeFromInputs('#gfFrom','#gfTo');if(!range){showNotice('Bitte einen gültigen Zeitraum bis maximal 48 Stunden wählen.');return;}setCustomRange(range.start,range.end);q('#gfCustomRange').hidden=true;loadAll(true);});
   q('#gfRefresh').addEventListener('click',()=>loadAll(true));
   q('#gfSelectMode').addEventListener('click',()=>setSelectionMode(!state.selectionMode));
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&(state.drag||state.selectionMode)){event.preventDefault();if(state.drag)cancelSelectionDrag();else setSelectionMode(false);}});
   q('#gfZoomSelection').addEventListener('click',zoomSelection);q('#gfCompareSelection').addEventListener('click',compareSelection);q('#gfClearSelection').addEventListener('click',clearSelection);
   q('#gfSeriesSearch').addEventListener('input',renderSeriesPicker);
   qa('[data-gf-context-tab]').forEach(button=>button.addEventListener('click',()=>openContext(button.dataset.gfContextTab,false)));
