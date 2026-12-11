@@ -77,6 +77,18 @@ def file_sha(path):
         return sha_stream(f)
 
 
+def private_command_marker_path(name):
+    return any(part.casefold() == '.zec_command_continuity.json'
+               or part.casefold().startswith('.zec_command_continuity.json.')
+               for part in PurePosixPath(name).parts)
+
+
+def private_protection_history_path(name):
+    return any(part.casefold() == '.zec_protection_history.json'
+               or part.casefold().startswith('.zec_protection_history.json.')
+               for part in PurePosixPath(name).parts)
+
+
 def inventory(root):
     root = Path(root)
     require(root.is_dir() and not root.is_symlink(), 'ROOT_NOT_REGULAR_DIRECTORY')
@@ -86,6 +98,8 @@ def inventory(root):
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
         for name in sorted(dirs + files):
             p = Path(directory) / name; rel = safe_path(p.relative_to(root).as_posix())
+            require(not private_command_marker_path(rel), f'PRIVATE_COMMAND_CONTINUITY:{rel}')
+            require(not private_protection_history_path(rel), f'PRIVATE_PROTECTION_HISTORY:{rel}')
             st = p.lstat()
             require(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode), f'NON_REGULAR:{rel}')
             if stat.S_ISDIR(st.st_mode):
@@ -136,6 +150,8 @@ def validate_plan(plan):
     check_paths(files)
     selected = {}; duplicates = {}
     for name, entry in files.items():
+        require(not private_command_marker_path(name), f'PRIVATE_COMMAND_CONTINUITY:{name}')
+        require(not private_protection_history_path(name), f'PRIVATE_PROTECTION_HISTORY:{name}')
         require(isinstance(entry, dict) and set(entry) == {'sha256','size','mode','disposition','reason'}, f'ENTRY_SCHEMA:{name}')
         require(isinstance(entry['sha256'], str) and SHA.fullmatch(entry['sha256'])
                 and type(entry['size']) is int and entry['size'] >= 0

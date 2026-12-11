@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# ZEC V18.3.0: release build; external technical approval required.
+# ZEC private correction staging after CP382: not an installable release.
 # Safety contract: no product mutation before preflight, build proof, manifest,
 # platform dependency checks and verified backup; on failure support+rollback.
 set -Eeuo pipefail
@@ -9,13 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=root_artifact_transaction.sh
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
+unset ZEC_STOPPED_OWNER_FD
 
-EXPECTED_VERSION_ARG="v18_3_0"
-EXPECTED_SOURCE_VERSION="18.2.0"
-EXPECTED_SOURCE_BUILD_ID="v18.2.0-20261112"
-EXPECTED_TARGET_VERSION="18.3.0"
-EXPECTED_TARGET_BUILD_ID="v18.3.0-20261201"
-SOURCE_MANIFEST="V18_3_0_SOURCE_MANIFEST.sha256"
+EXPECTED_VERSION_ARG="v18_4_3"
+EXPECTED_SOURCE_VERSION="18.3.0"
+EXPECTED_SOURCE_BUILD_ID="v18.3.0-20261201"
+EXPECTED_TARGET_VERSION="18.4.3"
+EXPECTED_TARGET_BUILD_ID="v18.4.3-20261211"
+SOURCE_MANIFEST="V18_4_3_SOURCE_MANIFEST.sha256"
 TARGET="/opt/zendure-controller"
 BOOTSTRAP="$TARGET/.zec_first_install_bootstrap.json"
 DOWNLOAD_DIR="/home/pi/Downloads"
@@ -30,11 +31,17 @@ shift || true
 
 # Hard development hold: never infer authorization from a candidate version.
 # No bypass flag. Final release change requires actual gate evidence.
-ZEC_V18_3_0_RELEASE_HOLD=0
-if [ "$ZEC_V18_3_0_RELEASE_HOLD" -eq 1 ]; then
-  echo "RELEASE_HOLD: V18.3.0 is not installable without its final package gates." >&2
+ZEC_V18_4_3_RELEASE_HOLD=0
+if [ "$ZEC_V18_4_3_RELEASE_HOLD" -eq 1 ]; then
+  echo "RELEASE_HOLD: V18.4.3 is not installable without its final package gates." >&2
   exit 78
 fi
+
+# The installed services use the local release tree. Ignore inherited shell
+# cache/alternate import-root settings during deployment; explicit compilation
+# below creates checked-hash caches from the verified source bytes.
+unset PYTHONPYCACHEPREFIX PYTHONHOME PYTHONPATH PYTHONOPTIMIZE
+export PYTHONDONTWRITEBYTECODE=1
 
 PREFLIGHT_ONLY=0
 ALLOW_DEGRADED_TELEMETRY=0
@@ -75,6 +82,8 @@ MAIN_BASHPID="$BASHPID"
 ZIP="$DOWNLOAD_DIR/zendure_controller_${VERSION}.zip"
 STAGE_BASE="/tmp/zec_${VERSION}_stage_$$"
 STAGED_ROOT="$STAGE_BASE/zendure_controller_${VERSION}"
+MANIFEST_FAILURE_REPORT="$STAGE_BASE/manifest_failure.json"
+STAGE_CREATED=0
 INSTALL_MODE="UNCLASSIFIED"
 EFFECTIVE_WEB_PORT=""
 PACKAGE_SHA256=""
@@ -86,8 +95,8 @@ ROLLBACK_STARTED=0
 SUPPORT_WORK=""
 SUPPORT_ZIP=""
 BACKUP="$DOWNLOAD_DIR/zendure-controller-backup-${STAMP}.tar.gz"
-CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.3.0.${STAMP}.json"
-ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.3.0-root-artifacts-${STAMP}"
+CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.4.3.${STAMP}.json"
+ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.4.3-root-artifacts-${STAMP}"
 INSTALL_REPORT="$DOWNLOAD_DIR/zec_${VERSION}_install_report_${STAMP}.json"
 INSTALL_REPORT_COMPAT="/tmp/zec_${VERSION}_install_report.json"
 BACKUP_SHA256=""
@@ -104,7 +113,7 @@ ROOT_ARTIFACTS=(
   "/etc/systemd/system/zendure-status-preview.service"
 )
 
-cleanup_stage() { rm -rf "$STAGE_BASE" 2>/dev/null || true; }
+cleanup_stage() { if [ "$STAGE_CREATED" -eq 1 ]; then rm -rf "$STAGE_BASE" 2>/dev/null || true; fi; }
 
 start_support_capture() {
   local stage="$1" code="$2"
@@ -112,8 +121,9 @@ start_support_capture() {
   local tool="$SCRIPT_DIR/zec_support_bundle.py"
   [ -f "$tool" ] || return 0
   SUPPORT_WORK="$(python3 "$tool" collect \
-    --label "v18.3.0-installer-failure" --output-dir "$DOWNLOAD_DIR" \
+    --label "v18.4.3-installer-failure" --output-dir "$DOWNLOAD_DIR" \
     --target "$TARGET" --config "$TARGET/config.json" --install-log "$INSTALL_LOG" \
+    --manifest-report "$MANIFEST_FAILURE_REPORT" \
     --since-epoch "$INSTALL_START_EPOCH" --stage "$stage" --error-code "$code" \
     --package-sha256 "$PACKAGE_SHA256" --source-version "$EXPECTED_SOURCE_VERSION" \
     --source-build-id "$EXPECTED_SOURCE_BUILD_ID" --target-version "$EXPECTED_TARGET_VERSION" \
@@ -140,7 +150,7 @@ post_rollback_diagnostics() {
     SUPPORT_WORK="$(mktemp -d "$DOWNLOAD_DIR/zec_${VERSION}_rollback_${STAMP}_XXXXXXXX" 2>/dev/null)" || return 1
     echo "WARNUNG: Vor-Rollback-Diagnose nicht verfügbar; Post-Rollback-Evidenz separat." >&2
   fi
-  result="$(timeout 40s python3 "$SCRIPT_DIR/zec_support_bundle.py" post-rollback \
+  result="$(timeout 120s python3 "$SCRIPT_DIR/zec_support_bundle.py" post-rollback \
     --work-dir "$SUPPORT_WORK" --target "$TARGET" --install-mode "$INSTALL_MODE" \
     --rollback-exit-code "$rollback_rc" --source-version "$EXPECTED_SOURCE_VERSION" \
     --source-build-id "$EXPECTED_SOURCE_BUILD_ID" --since-epoch "$since" \
@@ -162,23 +172,45 @@ restore_previous_services() {
 
 stop_update_services() {
   sudo systemctl stop zendure-controller.service || return 1
+  zec_verify_stopped_unit zendure-controller.service || return 1
   local unit
   for unit in zendure-replay.service zendure-status-preview.service; do
     if [ -e "/etc/systemd/system/$unit" ] || systemctl is-active --quiet "$unit"; then
       sudo systemctl stop "$unit" || return 1
     fi
+    zec_verify_stopped_unit "$unit" || return 1
   done
+  zec_acquire_stopped_owner_lock "$TARGET" || return 1
   return 0
+}
+
+rollback_safety_hold() {
+  # The stopped tree and backup remain available. Disable automatic startup;
+  # this does not claim physical neutralization or prevent a manual start.
+  if ! sudo systemctl disable zendure-controller.service; then
+    echo "WARNUNG: Automatischen ZEC-Start nicht nachweislich deaktiviert." >&2
+  fi
+  echo "ROLLBACK_SAFETY_HOLD: Keine automatische Aktivierung des Vorgängers. Originalbestand und Backup erhalten. Anlage vor Ort prüfen; Herstellerverfahren nur mit exklusiver Steuerungsautorität und bestätigten Schutzgrenzen. Nicht erneut installieren oder Marker löschen." >&2
+  return 79
 }
 
 rollback_update() {
   stop_update_services || return 1
+  if ! zec_command_history_absent "$TARGET"; then
+    rollback_safety_hold; return 79
+  fi
   if [ "$UPDATE_TREE_MUTATED" -eq 1 ]; then
     [ "$BACKUP_CREATED" -eq 1 ] && [ "$ROOT_ARTIFACTS_BACKED_UP" -eq 1 ] || return 1
-    zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1
+    local restore_rc=0
+    zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || restore_rc=$?
+    if [ "$restore_rc" -eq 79 ]; then
+      rollback_safety_hold; return 79
+    fi
+    [ "$restore_rc" -eq 0 ] || return 1
     zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1
     sudo systemctl daemon-reload || return 1
   fi
+  zec_release_stopped_owner_lock
   restore_previous_services || return 1
   return 0
 }
@@ -191,9 +223,17 @@ rollback_fresh() {
     if [ -e "/etc/systemd/system/$unit" ] || systemctl is-active --quiet "$unit"; then
       sudo systemctl disable --now "$unit" || return 1
     fi
+    zec_verify_stopped_unit "$unit" || return 1
   done
+  if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+    zec_acquire_stopped_owner_lock "$TARGET" || return 1
+    if ! zec_command_history_absent "$TARGET"; then
+      rollback_safety_hold; return 79
+    fi
+  fi
   zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1
   sudo rm -rf "$TARGET" || return 1
+  zec_release_stopped_owner_lock
   sudo systemctl daemon-reload || return 1
   return 0
 }
@@ -213,7 +253,7 @@ on_error() {
   trap - ERR EXIT
   set +e
   echo
-  echo "FEHLER: V18.3.0 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
+  echo "FEHLER: V18.4.3 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
   start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"
   local rollback_result="not_required_preflight" rollback_rc="" rollback_epoch
   ROLLBACK_VERIFICATION="NOT_APPLICABLE"
@@ -277,8 +317,24 @@ verify_manifest_at() {
   else
     echo "FEHLER: Unbekannter Manifest-Prüfpfad."; return 1
   fi
-  PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/deployment_contract.py" verify-manifest \
-    --root "$root" --manifest "$SOURCE_MANIFEST" "${scope[@]}" --json >/dev/null
+  # Always use the staged verifier, not potentially stale target code.
+  if [ "$root" = "$TARGET" ] && ! cmp -s "$STAGED_ROOT/$SOURCE_MANIFEST" "$root/$SOURCE_MANIFEST"; then
+    echo "FEHLER: MANIFEST_IDENTITY_MISMATCH: $root/$SOURCE_MANIFEST" >&2
+    return 1
+  fi
+  local report rc
+  if report="$(PYTHONDONTWRITEBYTECODE=1 python3 "$STAGED_ROOT/tools/deployment_contract.py" verify-manifest \
+    --root "$root" --manifest "$SOURCE_MANIFEST" "${scope[@]}" --json)"; then
+    return 0
+  else
+    rc=$?
+    # The persistent installer log is captured and redacted in the support ZIP.
+    printf 'MANIFEST_VERIFICATION_FAILED rc=%s\n%s\n' "$rc" "$report" >&2
+    if [ -n "${MANIFEST_FAILURE_REPORT:-}" ] && [ -n "$report" ]; then
+      (umask 077; printf '%s\n' "$report" >"$MANIFEST_FAILURE_REPORT") || echo "WARNUNG: Separater Manifestbericht nicht speicherbar." >&2
+    fi
+    return "$rc"
+  fi
 }
 
 verify_release_tree_hygiene_at() {
@@ -290,10 +346,10 @@ verify_release_tree_hygiene_at() {
 verify_build_evidence_at() {
   local root="$1"
   PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/deployment_contract.py" verify-build-evidence \
-    --root "$root" --evidence "validation/V18_3_0_BUILD_EVIDENCE.json" \
-    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.3.0" \
+    --root "$root" --evidence "validation/V18_4_3_BUILD_EVIDENCE.json" \
+    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.4.3" \
     --expected-build "$EXPECTED_TARGET_BUILD_ID" --json >/dev/null
-  echo "Build-Testevidenz für V18.3.0 verifiziert."
+  echo "Build-Testevidenz für V18.4.3 verifiziert."
 }
 
 verify_js_at() {
@@ -307,12 +363,74 @@ verify_js_at() {
   fi
 }
 
+verify_import_identity_at() {
+  local root="$1"
+  (
+    trap - ERR
+    cd "$root"
+    python3 - "$EXPECTED_TARGET_VERSION" "$EXPECTED_TARGET_BUILD_ID" <<'PYIDENTITY'
+import sys
+from pathlib import Path
+import version
+expected_path = Path.cwd() / "version.py"
+if (Path(version.__file__).resolve() != expected_path.resolve()
+        or version.APP_VERSION != sys.argv[1]
+        or version.APP_BUILD_ID != sys.argv[2]
+        or version.APP_VERSION_LABEL != "V" + sys.argv[1]):
+    raise SystemExit("PYTHON_IMPORT_IDENTITY_MISMATCH: " + str(version.__file__) + " " + version.APP_BUILD_ID)
+print("PYTHON_IMPORT_IDENTITY=PASS")
+PYIDENTITY
+  )
+}
+
+compile_release_python_at() {
+  local root="$1"
+  # Explicitly compile only shipped program sources, never user data. Unlike
+  # timestamp bytecode, checked-hash bytecode cannot validate changed bytes
+  # merely because size and mtime match. Available on supported Python 3.9+.
+  python3 - "$root" "$SOURCE_MANIFEST" <<'PYCOMPILE'
+import hashlib
+import py_compile
+import re
+import sys
+from pathlib import Path, PurePosixPath
+
+root = Path(sys.argv[1]).resolve()
+manifest = root / sys.argv[2]
+compiled = 0
+seen = set()
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    if not line:
+        continue
+    match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line)
+    if match is None:
+        raise SystemExit("PYTHON_COMPILE_MANIFEST_INVALID")
+    rel = PurePosixPath(match.group(2))
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel in seen:
+        raise SystemExit("PYTHON_COMPILE_PATH_INVALID: " + str(rel))
+    seen.add(rel)
+    if rel.suffix != ".py":
+        continue
+    source = root.joinpath(*rel.parts)
+    if (not source.is_file() or source.resolve() != source
+            or hashlib.sha256(source.read_bytes()).hexdigest() != match.group(1).lower()):
+        raise SystemExit("PYTHON_COMPILE_SOURCE_MISMATCH: " + str(rel))
+    py_compile.compile(str(source), doraise=True, optimize=0,
+                       invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    compiled += 1
+if not compiled:
+    raise SystemExit("PYTHON_COMPILE_EMPTY_MANIFEST")
+print("PYTHON_CHECKED_HASH_COMPILE=PASS count=" + str(compiled))
+PYCOMPILE
+}
+
 verify_runtime_readiness_smoke() {
   local root="$1"
   (
     trap - ERR
     cd "$root"
-    ZEC_INSTALLER_PREFLIGHT=1 PYTHONWARNINGS="error::ResourceWarning" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYSMOKE'
+    ZEC_INSTALLER_PREFLIGHT=1 PYTHONWARNINGS="error::ResourceWarning" PYTHONDONTWRITEBYTECODE=1 python3 - "$EXPECTED_TARGET_VERSION" "$EXPECTED_TARGET_BUILD_ID" <<'PYSMOKE'
+import sys
 from config_manager import DEFAULT_CONFIG
 from state import ControllerState
 from web_ui import build_health_payload, build_ready_payload
@@ -324,20 +442,46 @@ assert snapshot["second_battery_valid"] is False
 assert snapshot["second_battery_validity_reason"] == "SECOND_BATTERY_MISSING"
 health = build_health_payload(snapshot)
 assert health["alive"] is True
+assert health["version"] == sys.argv[1] and health["build_id"] == sys.argv[2], health
 ready = build_ready_payload(DEFAULT_CONFIG, snapshot)
 assert isinstance(ready, dict)
 assert ready["ready"] is False
+assert ready["version"] == sys.argv[1] and ready["build_id"] == sys.argv[2], ready
 assert isinstance(ready.get("failed_checks"), list)
 print("Runtime-Readiness-Smoke-Test bestanden.")
 PYSMOKE
+    # Use the same interpreter as the installed systemd services. The probe
+    # runs real entrypoints in a disposable, manifest-bound source projection;
+    # it never opens the installed configuration, lock or device transports.
+    # The isolated launcher chooses the service-specific dependency context:
+    # controller/replay user site; preview system-only (ProtectHome=true).
+    /usr/bin/python3 -I -B -W error::ResourceWarning "$root/tools/runtime_startup_probe.py" \
+      --root "$root" --manifest "$SOURCE_MANIFEST" \
+      --version "$EXPECTED_TARGET_VERSION" --build "$EXPECTED_TARGET_BUILD_ID"
   )
+}
+
+space_preflight_gate() {
+  # Low-space failures must not trigger a potentially large support archive.
+  # Preserve detailed JSON in the installer log; never enter product mutation.
+  if ! PYTHONDONTWRITEBYTECODE=1 python3 "$@" --json; then
+    echo "FEHLER: Speicherreserve nicht ausreichend oder nicht zuverlässig ermittelbar."
+    echo "STORAGE_PREFLIGHT=FAIL"
+    echo "PRODUCTIVE_CHANGES=NONE"
+    trap - ERR EXIT
+    cleanup_stage
+    exit 1
+  fi
+  echo "STORAGE_PREFLIGHT=PASS"
 }
 
 package_preflight() {
   [ -f "$ZIP" ] || { echo "FEHLER: ZIP nicht gefunden: $ZIP"; return 1; }
   PACKAGE_SHA256="$(sha256sum "$ZIP" | awk '{print $1}')"
   unzip -tq "$ZIP" >/dev/null
-  rm -rf "$STAGE_BASE"; mkdir -p "$STAGE_BASE"
+  space_preflight_gate "$SCRIPT_DIR/deployment_contract.py" space-preflight --phase stage --stage "$STAGE_BASE" --archive "$ZIP"
+  mkdir "$STAGE_BASE"
+  STAGE_CREATED=1
   unzip -q "$ZIP" -d "$STAGE_BASE"
   [ -d "$STAGED_ROOT" ] || { echo "FEHLER: erwarteter ZIP-Root fehlt: $STAGED_ROOT"; return 1; }
   python3 "$STAGED_ROOT/tools/deployment_contract.py" identity \
@@ -349,7 +493,8 @@ package_preflight() {
   verify_release_tree_hygiene_at "$STAGED_ROOT"
   verify_manifest_at "$STAGED_ROOT"
   PYTHONDONTWRITEBYTECODE=1 python3 "$STAGED_ROOT/tools/validate_release_datasheet.py" --root "$STAGED_ROOT"
-  PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$STAGED_ROOT"/*.py "$STAGED_ROOT"/tools/*.py
+  compile_release_python_at "$STAGED_ROOT"
+  verify_import_identity_at "$STAGED_ROOT"
   verify_js_at "$STAGED_ROOT"
   bash -n "$STAGED_ROOT/tools/install_zendure_controller.sh"
   verify_runtime_readiness_smoke "$STAGED_ROOT"
@@ -417,6 +562,16 @@ mode_specific_preflight() {
   else
     EFFECTIVE_WEB_PORT="$(python3 "$STAGED_ROOT/tools/deployment_contract.py" endpoint --target "$TARGET" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["port"])')"
     [ -f "$TARGET/config.json" ] || { echo "FEHLER: config.json fehlt im unterstützten Updatezustand."; return 1; }
+    # Inspect before stopping services or making a potentially expensive backup.
+    # The stopped-tree check still runs again immediately before cleanup.
+    if ! python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
+      --target "$TARGET" --staged-root "$STAGED_ROOT" --include-active --json \
+      >"$STAGE_BASE/cache_preflight.json"; then
+      cat "$STAGE_BASE/cache_preflight.json" >&2
+      echo "PYTHON_CACHE_PREFLIGHT=FAIL"
+      return 1
+    fi
+    echo "PYTHON_CACHE_PREFLIGHT=PASS"
     (cd "$STAGED_ROOT" && python3 tools/migrate_config_to_current.py --config "$TARGET/config.json" --check-only --json >"$STAGE_BASE/migration_preflight.json")
     (cd "$STAGED_ROOT" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_preflight.json")
   fi
@@ -426,6 +581,14 @@ package_preflight
 system_dependency_preflight
 classify_mode
 mode_specific_preflight
+SPACE_ARGS=(space-preflight --phase transaction --stage "$STAGE_BASE" --staged-root "$STAGED_ROOT"
+  --target "$TARGET" --download "$DOWNLOAD_DIR" --root-backup "$ROOT_ARTIFACT_BACKUP" --mode "$INSTALL_MODE")
+for artifact in "${ROOT_ARTIFACTS[@]}"; do SPACE_ARGS+=(--root-artifact "$artifact"); done
+if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
+  GRAPH_DB_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["db_path"])' "$STAGE_BASE/graph_preflight.json")"
+  SPACE_ARGS+=(--graph-db "$GRAPH_DB_PATH")
+fi
+space_preflight_gate "$STAGED_ROOT/tools/deployment_contract.py" "${SPACE_ARGS[@]}"
 
 echo "PREFLIGHT_RESULT=PASS"
 echo "INSTALL_MODE=$INSTALL_MODE"
@@ -461,36 +624,60 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   BACKUP_CREATED=1
   cp "$TARGET/config.json" "$CONFIG_BACKUP"; chmod 600 "$CONFIG_BACKUP"
   UPDATE_TREE_MUTATED=1
-  echo "Bereinige obsolete, sicher regenerierbare Python-Caches..."
-  python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
-    --target "$TARGET" --staged-root "$STAGED_ROOT" --apply --json \
-    >"$STAGE_BASE/obsolete_cache_cleanup.json"
-  echo "Kopiere V18.3.0-Dateien; Benutzerdaten bleiben erhalten..."
-  rsync -a --delete \
+  echo "Bereinige alle sicher regenerierbaren Python-Caches im Programmbaum..."
+  if ! python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
+    --target "$TARGET" --staged-root "$STAGED_ROOT" --apply --json --include-active \
+    >"$STAGE_BASE/obsolete_cache_cleanup.json"; then
+    cat "$STAGE_BASE/obsolete_cache_cleanup.json" >&2
+    false
+  fi
+  echo "Kopiere V18.4.3-Dateien; Benutzerdaten bleiben erhalten..."
+  # Reproducible ZIP timestamps plus equal lengths do not prove equal bytes.
+  rsync -a --checksum --delete \
     --exclude 'config.json' --exclude 'config.json.last-good*' --exclude 'logs/' \
     --exclude 'config-states/' --exclude '*.sqlite3' --exclude 'zec_config_snapshots.json' \
     --exclude 'zec_runtime_events.jsonl*' --exclude '.zec_first_install_bootstrap.json' \
     --exclude 'zendure_controller.lock' --exclude 'zendure_controller.instance.lock' \
+    --exclude '.zec_command_continuity.json' --exclude '.zec_command_continuity.json.*' \
+    --exclude '.[zZ][eE][cC]_[cC][oO][mM][mM][aA][nN][dD]_[cC][oO][nN][tT][iI][nN][uU][iI][tT][yY].[jJ][sS][oO][nN]' \
+    --exclude '.[zZ][eE][cC]_[cC][oO][mM][mM][aA][nN][dD]_[cC][oO][nN][tT][iI][nN][uU][iI][tT][yY].[jJ][sS][oO][nN].*' \
+    --exclude '.[zZ][eE][cC]_[pP][rR][oO][tT][eE][cC][tT][iI][oO][nN]_[hH][iI][sS][tT][oO][rR][yY].[jJ][sS][oO][nN]' --exclude '.[zZ][eE][cC]_[pP][rR][oO][tT][eE][cC][tT][iI][oO][nN]_[hH][iI][sS][tT][oO][rR][yY].[jJ][sS][oO][nN].*' \
     --exclude '__pycache__/' --exclude '.pytest_cache/' \
     "$STAGED_ROOT/" "$TARGET/"
+  # Verify immutable bytes before executing any copied code or installing root artifacts.
+  verify_manifest_at "$TARGET"
+  # rsync excludes staging caches; prove no old local caches survived before
+  # executing *any* copied Python program, including migration.
+  if ! python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
+    --target "$TARGET" --staged-root "$STAGED_ROOT" --include-active --require-empty --json \
+    >"$STAGE_BASE/post_copy_cache_check.json"; then
+    cat "$STAGE_BASE/post_copy_cache_check.json" >&2
+    false
+  fi
+  verify_import_identity_at "$TARGET"
   (cd "$TARGET" && python3 tools/migrate_config_to_current.py --config config.json --json >"$STAGE_BASE/migration_result.json")
   (cd "$TARGET" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_verify_prestart.json")
 else
-  echo "Erzeuge saubere V18.3.0-Fresh-Installation ohne config.json..."
+  echo "Erzeuge saubere V18.4.3-Fresh-Installation ohne config.json..."
   sudo install -d -o pi -g pi -m 0750 "$TARGET"
   rsync -a --exclude '__pycache__/' --exclude '.pytest_cache/' "$STAGED_ROOT/" "$TARGET/"
   sudo chown -R pi:pi "$TARGET"
   rm -f "$TARGET/config.json" "$TARGET"/config.json.last-good* 2>/dev/null || true
   rm -rf "$TARGET/config-states"; mkdir -p "$TARGET/config-states"; chmod 700 "$TARGET/config-states"
+  verify_manifest_at "$TARGET"
+  if ! python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
+    --target "$TARGET" --staged-root "$STAGED_ROOT" --include-active --require-empty --json \
+    >"$STAGE_BASE/post_copy_cache_check.json"; then
+    cat "$STAGE_BASE/post_copy_cache_check.json" >&2
+    false
+  fi
+  verify_import_identity_at "$TARGET"
   python3 "$TARGET/tools/deployment_contract.py" bootstrap-write --path "$BOOTSTRAP" --web-port "$EFFECTIVE_WEB_PORT" --json >/dev/null
 fi
 
 rm -rf "$TARGET/Tools"; rm -f "$TARGET/zendureController.py"
 sudo chown -R pi:pi "$TARGET"
-find "$TARGET" -type d -exec chmod 750 {} \;
-find "$TARGET" -type f -exec chmod 640 {} \;
-find "$TARGET" -type f -name '*.sh' -exec chmod 750 {} \;
-find "$TARGET" -type f -path '*/tools/*.py' -exec chmod 750 {} \;
+zec_normalize_install_permissions "$TARGET"
 [ -f "$TARGET/config.json" ] && chmod 600 "$TARGET/config.json" || true
 [ -f "$BOOTSTRAP" ] && chmod 600 "$BOOTSTRAP" || true
 find "$TARGET/config-states" -maxdepth 1 -type f -name '*.zec-config.json' -exec chmod 600 {} \; 2>/dev/null || true
@@ -513,7 +700,8 @@ fi
 # Local post-copy verification before service start.
 verify_manifest_at "$TARGET"
 PYTHONDONTWRITEBYTECODE=1 python3 "$TARGET/tools/validate_release_datasheet.py" --root "$TARGET"
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$TARGET"/*.py "$TARGET"/tools/*.py
+compile_release_python_at "$TARGET"
+verify_import_identity_at "$TARGET"
 verify_js_at "$TARGET"
 bash -n "$TARGET/tools/install_zendure_controller.sh"
 bash -n "$TARGET/tools/uninstall_zendure_controller.sh"
@@ -522,6 +710,7 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   (cd "$TARGET" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_verify_local.json")
 fi
 
+zec_release_stopped_owner_lock
 sudo systemctl start zendure-controller.service
 if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   [ "$REPLAY_WAS_ACTIVE" -eq 1 ] && sudo systemctl start zendure-replay.service || true
@@ -615,7 +804,7 @@ else
     echo "WARNUNG: Controller ist noch nicht global ready=true, aber der Produktivstart ist sicher bestätigt."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
   else
-    echo "FEHLER: V18.3.0 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
+    echo "FEHLER: V18.4.3 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
     false
   fi

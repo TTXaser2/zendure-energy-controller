@@ -1,12 +1,12 @@
 digraph Effect {
- graph [rankdir=TB,bgcolor=white,pad=.25,nodesep=.26,ranksep=.35,labelloc=t,label="08 — Command Effect & Recovery | V18.3.0",fontname="DejaVu Sans",fontsize=20];
+ graph [rankdir=TB,bgcolor=white,pad=.25,nodesep=.26,ranksep=.35,labelloc=t,label="08 — Command Effect & Recovery | V18.4.3",fontname="DejaVu Sans",fontsize=20];
  node [shape=box,style="rounded,filled",fillcolor=white,fontname="DejaVu Sans",fontsize=10.5,margin=".13,.07"];
  edge [fontname="DejaVu Sans",fontsize=9,color="#444444"];
- entry [group="main",label="Effect Monitor: aktueller Desired-Intent + Live-Evidenz"];
+ entry [group="main",label="Effect Monitor: ausstehende MQTT-Writes abgleichen\nUngeklärter Write: getrennte Recovery, kein aktiver Retry\nVorbereitung: keine Wirkung eines ungesendeten Targets behaupten"];
  gate [group="main",shape=diamond,label="Aktiver Intent: Flashschutz\nund vollständiger Readback?"];
  verify [label="COMMAND_STATE_VERIFYING\nKeine Wirkungsbestätigung"];
  live [group="main",shape=diamond,label="MQTT OK + live bestätigt +\nvalide Leistungsbeobachtung?"];
- uncertain [label="COMMAND_TELEMETRY_UNCERTAIN\nTimer pausieren; Guard-Bestätigung zurücksetzen"];
+ uncertain [label="Ohne MQTT-Live: qualifizierte HTTP-Evidenz prüfen\nNur bei weiterhin nutzbarem MQTT-Schreibpfad\nExaktes aktuelles Ereignis, Kontext, GET nach Operation\n0/0-Mismatch: begrenzter Retry im nächsten Regelzyklus\nGuard ohne früheren akzeptierten aktiven ZEC-Write:\n2 neue vollständige 0/0 + AC-Belege über ≥6 s, kein Pending/Unknown,\nMQTT-Schreiben verfügbar; Guard-Exit, kein aktiver Publish.\nSonst TELEMETRY_UNCERTAIN bzw. Guard bleibt."];
  late [label="Late-Effect-Guard zuerst (falls aktiv)\n0/0 + smartMode=1 + complete + physisch neutral\n≥2 unterschiedliche Beobachtungen, ≥6 s monoton\nsonst weiter neutralisieren / Resync nur über Gate"];
  neutral [label="Separater Neutralisierungspfad\n0 W aktiv: Betrag innerhalb Toleranz → CONFIRMED\nsonst PENDING, nach Timeout MISMATCH → Resync"];
  amb [label="COMMAND_POWER_DIRECTION_AMBIGUOUS / CONFLICT\nBetrag sichtbar, Richtung unklar: keine Sollrichtung als Beweis\nWirkung pausieren; Mismatch nicht als Recovery auflösen"];
@@ -18,9 +18,9 @@ digraph Effect {
  timeout [group="main",shape=diamond,label="Persistenz / Timeout\nfür Richtung bzw. Tracking?"];
  pending [label="COMMAND_PENDING oder\nCOMMAND_PARTIALLY_EFFECTIVE\nWirkung noch nicht bestätigt"];
  mismatch [group="main",label="COMMAND_MISMATCH_CONFIRMED\nRichtung oder Tracking nach Timeout unzureichend"];
- retry [group="main",label="Resend threshold/cooldown + Guards\nResync erneut über Batch-Gates (07/24)\naktiv kein smartMode-Rewrite nach Flashschutz"];
- recovery [group="main",label="COMMAND_RECOVERY_VERIFYING\nResync-Pfad ausgeführt; kein Versand-/ACK-/Wirkungsbeweis\nWeiter im nächsten Zyklus unabhängig beobachten"];
- resolution [shape=note,fillcolor="#f7f7f7",label="Intentwechsel / Safety-Übergabe kann alten Mismatch\nbeenden, ohne dessen physische Recovery zu beweisen."];
+ retry [group="main",label="Resend threshold/cooldown + Guards\nResync erneut über Batch-Gates (07/24)\nAktiver Retry: aktueller Intent und Gates erneut prüfen"];
+ recovery [group="main",label="COMMAND_RECOVERY_VERIFYING\nResync-Anforderung ≠ Versand/ACK/Wirkung\nWeiter im nächsten Zyklus unabhängig beobachten"];
+ resolution [shape=note,fillcolor="#f7f7f7",label="Intentwechsel / Safety-Übergabe kann alten Mismatch\nbeenden, ohne dessen physische Recovery zu beweisen.\nCare-Fortführung (Stufe 2/3): begrenztes Halten des exakt\naktuellen lokal angenommenen Targets, kein neuer Write.\nÜberlappender GET / eng gebundener Pending-Fall: nur No-write-Halten,\nkeine Wirkung oder Retry daraus ableiten."];
  care [shape=note,fillcolor="#fff4dc",label="Battery Care: nur positives BATTERY_CARE_EMERGENCY,\npassender Batch/aktiver Grid-Owner Stufe 3 + Reserve R.\nWrite-through: SQLite-Commit, WAL+FULL; Failure-ID + R.\nBei Fehler persisted=false; gleicher ID-Retry bei Mismatch.\nOPEN bleibt nach Restart / STOP / Care-Off erhalten.\nAuflösung je Incident: ≥ R, 2 frische unterschiedliche SoC-Proben,\n≥3 s monoton; normaler Eventthread.\nHistorische Feldlage: 2x Reserve-Nullneutralisierung; PV teilbelegt;\nNetzpflege/Notladung nicht evaluiert; kein Release-PASS."];
  guardq [group="main",shape=diamond,label="Late-Effect-Guard aktiv?"];
  neutralq [group="main",shape=diamond,label="Neutralisierung aktiv?"];

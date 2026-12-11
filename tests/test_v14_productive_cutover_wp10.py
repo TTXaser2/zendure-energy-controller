@@ -254,7 +254,13 @@ def test_installer_rollback_restores_full_release_backup_and_collects_diagnostic
     script = (ROOT / "tools" / "install_zendure_controller.sh").read_text(encoding="utf-8")
     error = script[script.index("on_error()"):script.index("trap 'on_error")]
     assert error.index('start_support_capture "pre_rollback"') < error.index('rollback_update') < error.index('finalize_support_capture')
-    assert 'zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1' in script
+    rollback = script.split("rollback_update() {", 1)[1].split("rollback_fresh() {", 1)[0]
+    markers = ('zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || restore_rc=$?',
+               'if [ "$restore_rc" -eq 79 ]; then\n      rollback_safety_hold; return 79',
+               '[ "$restore_rc" -eq 0 ] || return 1',
+               'zec_restore_root_artifacts', 'restore_previous_services || return 1')
+    positions = [rollback.index(marker) for marker in markers]
+    assert positions == sorted(positions)
     assert 'BACKUP_SHA256="$(sha256sum "$BACKUP"' in script
     assert "graph_core_v3_preserved" in script
     assert "control_readiness_impact" in script

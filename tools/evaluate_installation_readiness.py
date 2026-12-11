@@ -155,6 +155,10 @@ def classify(payload: Mapping[str, Any], *, allow_degraded_telemetry=False, stat
     """Return READY, TRANSITIONAL, DEGRADED_TELEMETRY (opt-in), or REJECT."""
     if payload.get("version") != EXPECTED_VERSION or payload.get("build_id") != EXPECTED_BUILD_ID:
         return "REJECT", "IDENTITY"
+    guards = (payload.get("checks") or {}).get("command_guards", {}) if isinstance(payload.get("checks"), Mapping) else {}
+    if ((isinstance(guards, Mapping) and guards.get("unresolved_write") is True)
+            or (isinstance(status_payload, Mapping) and status_payload.get("command_unresolved_write"))):
+        return "REJECT", "UNRESOLVED_WRITE"
     if payload.get("ready") is True:
         return "READY", "FULL_READY"
 

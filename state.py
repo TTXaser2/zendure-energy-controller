@@ -10,7 +10,7 @@ import math
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Deque, Dict, List, Optional
 
@@ -22,6 +22,12 @@ from freshness import DataStatus, MqttRecoveryEvidence, boolean_status, timestam
 from manufacturer_soc_status import ManufacturerSocStatus
 from translations import limiter_text, mode_label, path_label, technical_limiter_text
 from version import APP_VERSION
+from safety_demand import SafetyDemand
+from protection_execution import (ProtectionExecution, ProtectionIncidentSample, protection_measurement_values,
+                                  protection_readiness_observation)
+from battery_care_policy import CareNeedLevel
+from csv_logger import compute_config_control_hash
+from command_lifecycle import BatchDispatchRecord, UnresolvedCommandWrites
 
 # Resource bounds, not telemetry validity or command thresholds. The HTTP
 # parser already limits an admitted pack inventory to eight entries. Reserve
@@ -145,6 +151,13 @@ class ControllerState:
     current_target_power: int = 0
     # CP10: truthful per-controller-cycle Battery Care discharge boundary.
     # These are NOT inferred from a settings switch or browser polling.
+    protection_demand_observation: Optional[SafetyDemand] = None
+    protection_execution_observation: Optional[ProtectionExecution] = None
+    _protection_incident_sample: Optional[ProtectionIncidentSample] = field(default=None, repr=False)
+    protection_incident_persistence: str = "NOT_CHECKED"
+    protection_history_gap: Optional[bool] = None
+    _protection_pending_incidents: Dict[tuple, ProtectionIncidentSample] = field(default_factory=dict, repr=False)
+    _protection_pending_overflow: bool = field(default=False, repr=False)
     care_policy_valid: bool = False
     care_in_season: bool = False
     care_effective_discharge_floor_soc: Optional[int] = None
@@ -306,6 +319,15 @@ class ControllerState:
     command_desired_signed_target_w: int = 0
     command_desired_reason: str = ""
     command_desired_safety_relevant: bool = False
+    command_unresolved_write: Optional[UnresolvedCommandWrites] = None
+    # Historical incident is deliberately separate from current receipt data.
+    command_unresolved_write_history: Optional[Dict[str, Any]] = None
+    command_unresolved_persistence: str = "NOT_INITIALIZED"
+    command_continuity_arm_failed: bool = False
+    command_last_dispatch_record: Optional[BatchDispatchRecord] = None
+    command_last_accepted_dispatch: Optional[BatchDispatchRecord] = None
+    # Historical single-event observation; never a current permit or device ACK.
+    command_issued_http_observation: Optional[dict] = None
     command_publish_event: str = ""
     command_publish_last_time: str = "-"
     command_publish_fields: str = ""
@@ -585,6 +607,9 @@ class ControllerState:
     soc_used_for_control: bool = False
     soc_age_seconds: Optional[int] = None
     soc_validity_reason: str = "SOC_MISSING"
+    # A negative local Paho observation is independent of the last CONNACK.
+    # Only the bridge may clear it on a newly confirmed connection.
+    mqtt_local_transport_unavailable: bool = False
     mqtt_command_path_available: bool = True
     mqtt_command_path_fresh: bool = False
     mqtt_command_path_valid: bool = False
@@ -2005,6 +2030,12 @@ class ControllerState:
     def _qualified_command_source_locked(self):
         return self._command_core_source if self._command_readback_live_admission_seen else self.zendure_command_state_source
 
+    def _directional_device_cap_locked(self, key, mono, max_age_s):
+        attr, epoch_attr = self._command_property_mapping()[key]
+        owner = {"MQTT": "MQTT", "Lokale API": "HTTP"}.get(self._command_property_owners.get(key))
+        return self._command_readback_evidence.cap_disposition(
+            key, owner, getattr(self, attr), getattr(self, epoch_attr), mono, max_age_s)
+
     def zendure_command_state_snapshot(self, max_age_s: float = 30.0, now: Optional[float] = None, *, now_monotonic: Optional[float] = None) -> Dict[str, Any]:
         with self.lock:
             epoch = time.time() if now is None else float(now)
@@ -2020,6 +2051,9 @@ class ControllerState:
                 "inverse_max_power_updated_epoch": self.zendure_device_inverse_max_power_updated_epoch,
                 "charge_max_limit_w": self.zendure_device_charge_max_limit_w,
                 "grid_off_mode": self.zendure_grid_off_mode,
+                "device_cap_dispositions": {
+                    k: self._directional_device_cap_locked(k, time.monotonic() if now_monotonic is None else now_monotonic, max_age_s)
+                    for k in ("chargeMaxLimit", "inverseMaxPower")},
                 "flash_protection_active": self.zendure_flash_protection_active,
                 "complete": self.zendure_command_state_complete,
                 "reason": self.zendure_command_state_reason,
@@ -2028,6 +2062,142 @@ class ControllerState:
                 "selected_observations": self._selected_command_observations_locked(
                     epoch, time.monotonic() if now_monotonic is None else now_monotonic, max_age_s),
             }
+
+    def qualified_http_event_evidence(self, cfg, snapshot, max_age_s, tolerance_w):
+        """Qualify the exact admitted report, not a stitched or refreshed cache.
+
+        Return core and independent AC observations separately. No permission
+        or causal device-ACK follows from an observation.
+        """
+        with self.lock:
+            mono = time.monotonic()
+            stamp = snapshot.last_success_monotonic
+            age = self._mqtt_observation_age(mono, stamp)
+            if (not self._command_http_admitted or not self.zendure_local_api_snapshot_valid
+                    or self.zendure_local_api_snapshot_stale or not self._command_readback_live_admission_seen
+                    or self._command_bound_device != cfg.get("DEVICE_ID")
+                    or snapshot.successful_data_config_generation != self._command_http_generation
+                    or age is None or age > min(max_age_s, self.zendure_local_api_snapshot_stale_after_s)):
+                return None, None
+            self._refresh_zendure_command_state_locked(max_age_s=max_age_s, now_monotonic=mono)
+            core = {}
+            for key in CORE:
+                attr, epoch_attr = self._command_property_mapping()[key]
+                if self._command_property_owners.get(key) != "Lokale API":
+                    return None, None
+                obs = self._command_readback_evidence.qualified_selected_receipt(
+                    key, "HTTP", getattr(self, attr), getattr(self, epoch_attr), mono, max_age_s)
+                if (obs is None or obs.received_monotonic != stamp
+                        or obs.generation != snapshot.successful_data_config_generation):
+                    return None, None
+                core[key] = obs.value
+            # Both AC directions must originate from the same admitted GET.
+            # Missing/invalid raw properties cannot become observed zero.
+            power = {}
+            ac_age_limit = min(15.0, float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)))
+            if age > ac_age_limit:
+                return core, None
+            for prop, (attr, epoch_attr) in self._ac_property_fields().items():
+                record = self._ac_raw_observations.get(("Lokale API", prop))
+                if (record is None or record[0] is None or record[1] != stamp
+                        or record[3] != self.http_soc_context(cfg, self._command_http_generation)
+                        or self._selected_power_owners.get(attr) != "Lokale API"
+                        or self._power_received_monotonic.get(attr) != stamp
+                        or record[0] != getattr(self, attr) or record[2] != getattr(self, epoch_attr)):
+                    return core, None
+                other = self._ac_raw_observations.get(("MQTT", prop))
+                if other is not None and other[0] is not None and other[3][:3] == self._ac_mqtt_context(cfg):
+                    other_age = self._mqtt_observation_age(mono, other[1])
+                    # Reject meaningful disagreement (including contrary flow),
+                    # not harmless quantisation differences. A stale alternative
+                    # is not independent current contradiction.
+                    if other_age is not None and other_age <= ac_age_limit and (
+                            abs(other[0] - record[0]) > tolerance_w
+                            or (other[0] >= 20) != (record[0] >= 20)):
+                        return core, None
+                power[prop] = record[0]
+            return core, derive_zendure_power_observation(
+                grid_input=power["gridInputPower"], output_home=power["outputHomePower"])
+
+    def qualified_neutral_receipt_group(self, cfg, max_age_s, tolerance_w, *, now_monotonic=None):
+        """Atomic current-state receipt group; not proof of command causality.
+
+        Use exactly the existing selected core and AC evidence. Each group
+        must have one coherent source/generation, and both AC directions
+        must be freshly observed. No legacy epoch-only input can qualify.
+        """
+        with self.lock:
+            mono = time.monotonic() if now_monotonic is None else now_monotonic
+            if (not self._command_readback_live_admission_seen or not self._power_live_admission_seen
+                    or not self._command_bound_device or self._command_bound_device != cfg.get("DEVICE_ID")):
+                return None
+            self._refresh_zendure_command_state_locked(max_age_s=max_age_s, now_monotonic=mono)
+            if not (self.zendure_command_state_complete and self.zendure_command_smart_mode == 1
+                    and self.zendure_command_input_limit_w == 0 and self.zendure_command_output_limit_w == 0):
+                return None
+            receipts, core_context, ac_context = [], [], []
+            for key in CORE:
+                attr, epoch_attr = self._command_property_mapping()[key]
+                source = {"MQTT": "MQTT", "Lokale API": "HTTP"}.get(self._command_property_owners.get(key))
+                obs = self._command_readback_evidence.qualified_selected_receipt(
+                    key, source, getattr(self, attr), getattr(self, epoch_attr), mono, max_age_s)
+                if obs is None:
+                    return None
+                receipts.append(obs.received_monotonic)
+                core_context.append((source, obs.generation))
+            if len(set(core_context)) != 1:
+                return None
+            ac_limit = min(15.0, float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)))
+
+            def current_ac(source, prop):
+                record = self._ac_raw_observations.get((source, prop))
+                if record is None or record[0] is None:
+                    return None
+                limit = ac_limit
+                if source == "Lokale API":
+                    if (not cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False)
+                            or not self._command_http_admitted or not self.zendure_local_api_snapshot_valid
+                            or record[3] != self.http_soc_context(cfg, self._command_http_generation)):
+                        return None
+                    limit = min(limit, self.zendure_local_api_snapshot_stale_after_s)
+                elif source != "MQTT" or record[3][:3] != self._ac_mqtt_context(cfg):
+                    return None
+                age = self._mqtt_observation_age(mono, record[1])
+                return record if age is not None and age <= limit else None
+
+            for prop, (attr, epoch_attr) in self._ac_property_fields().items():
+                source = self._selected_power_owners.get(attr)
+                record = current_ac(source, prop)
+                if (record is None or record[1] != self._power_received_monotonic.get(attr)
+                        or record[0] != getattr(self, attr) or record[2] != getattr(self, epoch_attr)
+                        or record[0] > tolerance_w):
+                    return None
+                # Independent fresh non-neutral observation must not be hidden
+                # by source preference. A stale alternative is not a conflict.
+                alternative = current_ac("Lokale API" if source == "MQTT" else "MQTT", prop)
+                if alternative is not None and alternative[0] > tolerance_w:
+                    return None
+                receipts.append(record[1])
+                ac_context.append((source, record[3]))
+            if ac_context[0] != ac_context[1]:
+                return None
+            return ((self._command_bound_device, core_context[0], ac_context[0]), tuple(receipts))
+
+    def qualified_neutral_preparation_evidence(self, cfg, max_age_s, tolerance_w, *, now_monotonic=None):
+        """Get neutral receipt group and actual AC mode atomically.
+
+        Reuse the canonical selected evidence path. The result is a current
+        observation, not permission to dispatch or proof of queue drain.
+        """
+        from command_preparation import NeutralPreparationEvidence
+        with self.lock:
+            group = self.qualified_neutral_receipt_group(
+                cfg, max_age_s, tolerance_w, now_monotonic=now_monotonic)
+            if group is None:
+                return None
+            return NeutralPreparationEvidence(
+                self._qualified_command_core_value_locked("acMode"), tuple(group[1]),
+                group[0][1][0] == "HTTP", group[0][2][0] == "Lokale API", group[0])
 
     def invalidate_zendure_command_state(self, reason: str = "MQTT reconnect") -> None:
         """Require fresh read-back before incremental dynamic control resumes."""
@@ -2797,6 +2967,124 @@ class ControllerState:
                 if value is None and self._selected_http_soc_property == prop:
                     self._invalidate_selected_soc_locked("Lokale API")
 
+    def _qualified_protection_soc_locked(self, cfg, now):
+        """Use admitted producer receipts, never legacy SOC or configured ID alone."""
+        device = cfg.get("DEVICE_ID")
+        if (not isinstance(device, str) or not device.strip() or len(device) > 256
+                or device.upper().startswith("REPLACE_WITH_")
+                or device != self._command_bound_device):
+            return None
+        source = self._selected_soc_source_locked()
+        receipt = self._soc_received_monotonic
+        if source == "MQTT":
+            record = self._mqtt_soc_observation
+            if (not self.mqtt_connected or record is None
+                    or record[3][:-1] != self._ac_mqtt_context(cfg)
+                    or self._zendure_mqtt_connect_monotonic is None
+                    or record[1] < self._zendure_mqtt_connect_monotonic):
+                return None
+            context = (source, record[3], self._zendure_mqtt_connect_monotonic)
+        elif source == "Lokale API":
+            record = self._http_soc_observations.get(self._selected_http_soc_property)
+            if (cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY") is not True
+                    or not self._http_soc_eligible or not self._command_http_admitted
+                    or not self.zendure_local_api_snapshot_valid or record is None
+                    or record[3] != self.http_soc_context(cfg, self._command_http_generation)
+                    or record[3] != self._api_soc_context):
+                return None
+            context = (source, record[3], self._selected_http_soc_property, record[4])
+        else:
+            return None
+        try:
+            max_age = min(float(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)), float(self._soc_timeout_seconds))
+            if source == "Lokale API":
+                max_age = min(max_age, float(self.zendure_local_api_snapshot_stale_after_s))
+            age = now - receipt
+            if (record[0] != self.battery_soc or record[1] != receipt
+                    or record[2] != self.last_soc_update_epoch
+                    or type(record[0]) not in (int, float) or not 0 <= record[0] <= 100
+                    or not math.isfinite(age) or not math.isfinite(max_age)
+                    or not 0 <= age <= max_age):
+                return None
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return hashlib.sha256(device.encode("utf-8")).hexdigest(), context, receipt, max_age
+
+    def capture_protection_incident_sample(self, cfg, now_monotonic):
+        """Capture completed-cycle diagnostic evidence; no I/O or permit."""
+        with self.lock:
+            self._protection_incident_sample = None
+            execution, demand = self.protection_execution_observation, self.protection_demand_observation
+            if (execution is None or demand is None or not execution.demand_current
+                    or execution.cycle_id != demand.cycle_id or demand.cycle_id != self.loop_counter):
+                return
+            qualified = self._qualified_protection_soc_locked(cfg, now_monotonic)
+            if qualified is None:
+                return
+            binding, context, receipt, max_age = qualified
+            # Only original critical thresholds / latched R may create an incident.
+            # Reassessment of unknown historic need is not a new low-SOC observation.
+            # A latched emergency episode retains its original R; a later
+            # settings edit must not redefine that existing protection goal.
+            reserve = next((n.target_reserve_soc for n in (demand.care_episode_need, demand.care_threshold_need)
+                            if n is not None and n.level == CareNeedLevel.EMERGENCY
+                            and type(n.target_reserve_soc) is int and 0 <= n.target_reserve_soc <= 100), None)
+            care = execution.critical_care
+            try:
+                config_hash = compute_config_control_hash(cfg)
+            except (TypeError, ValueError, UnicodeError, OverflowError):
+                self._protection_pending_overflow = True  # known evidence could not be retained
+                self.protection_incident_persistence = "DEGRADED"
+                return
+            self._protection_incident_sample = ProtectionIncidentSample(
+                binding, context, receipt, execution.observed_epoch, demand.cycle_id,
+                float(demand.soc), reserve, reserve is not None and care.attention_required,
+                care.status, care.reason, max_age, config_hash)
+            sample = self._protection_incident_sample
+            if sample.unfulfilled_critical:
+                key = (sample.device_binding, sample.reserve_soc)
+                if key not in self._protection_pending_incidents:
+                    if len(self._protection_pending_incidents) < 128:
+                        self._protection_pending_incidents[key] = sample
+                    else:
+                        self._protection_pending_overflow = True
+                        self.protection_incident_persistence = "DEGRADED"
+
+    def read_protection_incident_sample(self, cfg):
+        """Journal-only current evidence. No private identity enters public status."""
+        with self.lock:
+            sample = self._protection_incident_sample
+            if sample is None or not 0 <= self.loop_counter - sample.cycle_id <= 1:
+                return None
+            qualified = self._qualified_protection_soc_locked(cfg, time.monotonic())
+            if qualified is None or qualified[:3] != (sample.device_binding, sample.source_context, sample.receipt_monotonic):
+                return None
+            if self.battery_soc != sample.soc:
+                return None
+            return sample
+
+    def pending_protection_incident_entries(self, limit=8):
+        """Historical entry evidence survives loss of current telemetry in this process."""
+        with self.lock:
+            return tuple(list(self._protection_pending_incidents.values())[:max(1, min(128, limit))])
+
+    def acknowledge_protection_incident_entry(self, sample):
+        with self.lock:
+            key = (sample.device_binding, sample.reserve_soc)
+            if self._protection_pending_incidents.get(key) is sample:
+                self._protection_pending_incidents.pop(key)
+
+    def set_protection_history_gap(self, possible_gap):
+        with self.lock:
+            self.protection_history_gap = bool(self.protection_history_gap is True or possible_gap)
+            if self.protection_history_gap:
+                self.protection_incident_persistence = "DEGRADED"
+
+    def set_protection_incident_persistence(self, disposition):
+        with self.lock:
+            self.protection_incident_persistence = ("DEGRADED" if self._protection_pending_overflow
+                or self.protection_history_gap is True else disposition)
+
     def zendure_soc_property_observations(self, now_monotonic=None):
         """Additive, identity-redacted diagnostic view of independently timed SOC."""
         with self.lock:
@@ -2957,9 +3245,10 @@ class ControllerState:
             soc_status = self._soc_status_locked(self._soc_timeout_seconds, now_epoch, time.monotonic())
             mqtt_status = boolean_status(
                 "mqtt_command_path",
-                self.mqtt_connected,
+                self.mqtt_connected and not self.mqtt_local_transport_unavailable,
                 used_for_control=self.mqtt_command_path_used_for_control,
-                false_reason="MQTT_DISCONNECTED",
+                false_reason=("MQTT_LOCAL_TRANSPORT_UNAVAILABLE"
+                    if self.mqtt_connected and self.mqtt_local_transport_unavailable else "MQTT_DISCONNECTED"),
             )
             integration_enabled = bool(cfg.get(
                 "SECOND_BATTERY_INTEGRATION_ENABLED",
@@ -3181,6 +3470,10 @@ class ControllerState:
             }:
                 effect_category = "COMMAND_MISMATCH_CONFIRMED"
                 effect_reason = self.command_not_effective_reason or "Aktiver Sollwert zeigt keine erkennbare Gerätewirkung."
+
+            if self.has_unresolved_write:
+                effect_category = "COMMAND_WRITE_UNRESOLVED"
+                effect_reason = "Ausstehendes Gerätekommando nicht sicher geklärt; aktive Steuerung nicht verfügbar."
 
             effect_valid = effect_category in {
                 "COMMAND_TARGET_TRACKING_EFFECTIVE",
@@ -3674,6 +3967,8 @@ class ControllerState:
             primary_limit_capture = capture_primary_limit_context(self, now_monotonic_ns)
             if primary_limit_capture is not None:
                 row["_primary_limit_capture"] = primary_limit_capture
+            row.update(protection_measurement_values(self.protection_demand_observation,
+                self.protection_execution_observation, self.loop_counter, self.protection_incident_persistence))
             self.graph_history.append(row)
 
     def readiness_snapshot(self, command_state_max_age_s: float = 30.0) -> Dict[str, Any]:
@@ -3769,6 +4064,12 @@ class ControllerState:
                 "command_uncertain_mqtt_active": self.command_uncertain_mqtt_active,
                 "command_not_effective_active": self.command_not_effective_active,
                 "command_late_effect_guard_active": self.command_late_effect_guard_active,
+                "command_unresolved_write": self.has_unresolved_write,
+                "command_unresolved_persistence": self.command_unresolved_persistence,
+                "command_continuity_arm_failed": self.command_continuity_arm_failed,
+                "protection_readiness_observation": protection_readiness_observation(
+                    self.protection_execution_observation, self.loop_counter, self.protection_incident_persistence,
+                    history_gap=self.protection_history_gap),
                 "command_lifecycle_state": self.command_lifecycle_state,
                 "command_effect_category": self.command_effect_category,
                 "command_resync_count": self.command_resync_count,
@@ -3779,6 +4080,10 @@ class ControllerState:
                 "last_error": self.last_error,
                 "last_error_time": self.last_error_time,
             }
+
+    @property
+    def has_unresolved_write(self) -> bool:
+        return self.command_unresolved_write is not None or self.command_unresolved_write_history is not None
 
     def snapshot(self, *, include_mqtt_topic_groups: bool = False) -> Dict[str, Any]:
         with self.lock:
@@ -3870,6 +4175,13 @@ class ControllerState:
                 "actual_zendure_power_age_s": self.actual_zendure_power_age_s,
                 "actual_zendure_power_validity_reason": self.actual_zendure_power_validity_reason,
                 "current_target_power": self.current_target_power,
+                "protection_demand_observation": (asdict(self.protection_demand_observation)
+                    if self.protection_demand_observation is not None else None),
+                "protection_execution_observation": (asdict(self.protection_execution_observation)
+                    if self.protection_execution_observation is not None
+                    and 0 <= self.loop_counter - self.protection_execution_observation.cycle_id <= 1 else None),
+                "protection_incident_persistence": self.protection_incident_persistence,
+                "protection_history_gap": self.protection_history_gap,
                 "care_policy_valid": self.care_policy_valid,
                 "care_in_season": self.care_in_season,
                 "care_effective_discharge_floor_soc": self.care_effective_discharge_floor_soc,
@@ -3986,6 +4298,20 @@ class ControllerState:
                 "command_desired_signed_target_w": self.command_desired_signed_target_w,
                 "command_desired_reason": self.command_desired_reason,
                 "command_desired_safety_relevant": self.command_desired_safety_relevant,
+                "command_unresolved_write": (self.command_unresolved_write.as_dict()
+                    if self.command_unresolved_write is not None else (dict(self.command_unresolved_write_history)
+                    if self.command_unresolved_write_history is not None else None)),
+                "command_unresolved_persistence": self.command_unresolved_persistence,
+                "command_continuity_arm_failed": self.command_continuity_arm_failed,
+                "command_last_dispatch_record": (self.command_last_dispatch_record.as_dict()
+                    if self.command_last_dispatch_record is not None else None),
+                "command_last_accepted_dispatch": (self.command_last_accepted_dispatch.as_dict()
+                    if self.command_last_accepted_dispatch is not None else None),
+                "command_issued_http_observation": (dict(self.command_issued_http_observation)
+                    if self.command_issued_http_observation is not None else None),
+                "command_device_cap_dispositions": {
+                    k: self._directional_device_cap_locked(k, time.monotonic(), self._command_readback_max_age_s)
+                    for k in ("chargeMaxLimit", "inverseMaxPower")},
                 "command_publish_event": self.command_publish_event,
                 "command_publish_last_time": self.command_publish_last_time,
                 "command_publish_fields": self.command_publish_fields,

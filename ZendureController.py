@@ -24,16 +24,7 @@ from instance_owner import INSTANCE_LOCK_EXIT_CODE, InstanceLockHeldError, acqui
 
 
 
-def main() -> None:
-    try:
-        instance_lock = acquire_instance_lock(build_id=APP_BUILD_ID)
-    except InstanceLockHeldError as exc:
-        print("[STARTUP] Zweite Zendure-Controllerinstanz abgewiesen; produktive Ownership ist bereits belegt.")
-        print(f"[STARTUP] Globaler Instance-Lock: {exc.path}")
-        if exc.owner:
-            print(f"[STARTUP] Aktiver Owner: {exc.owner}")
-        raise SystemExit(INSTANCE_LOCK_EXIT_CODE)
-
+def _run_owned(instance_lock) -> None:
     # Runtime-/I/O-Komponenten werden absichtlich erst nach erfolgreicher
     # produktiver Ownership geladen. Damit kann eine abgewiesene Zweitinstanz
     # weder durch Import-Nebenwirkungen noch durch Initialisierung einen
@@ -122,6 +113,11 @@ def main() -> None:
             log_level="warning",
         )
 
+    # Diagnostic-only crash coverage, before any completed control cycle or
+    # asynchronous journal access. Failure never suppresses a safe command.
+    if not app.state.operational_event_journal.begin_owner_protection_coverage():
+        app_logger.log(config_manager.get(), "[STARTUP] Schutzvorfall-Historie möglicherweise unvollständig. Aktuelle Schutzwarnungen beachten; Anlage vor Ort prüfen.")
+
     web_thread = threading.Thread(target=run_webserver, daemon=True)
     web_thread.start()
 
@@ -145,6 +141,30 @@ def main() -> None:
             controller.close()
         except Exception:
             pass
+        try:
+            if not app.state.operational_event_journal.finalize_owner_protection_history():
+                app_logger.log(config_manager.get(), "[SHUTDOWN] Schutzvorfall-Historie nicht vollständig gesichert. Anlage vor Ort prüfen.")
+        except Exception:
+            # Never log marker/device/configuration payloads; do not extend
+            # service shutdown indefinitely if the storage consumer fails.
+            print("[SHUTDOWN] Schutzvorfall-Historie nicht vollständig gesichert.", file=sys.stderr)
+
+
+def main() -> None:
+    try:
+        instance_lock = acquire_instance_lock(build_id=APP_BUILD_ID)
+    except InstanceLockHeldError as exc:
+        print("[STARTUP] Zweite Zendure-Controllerinstanz abgewiesen; produktive Ownership ist bereits belegt.")
+        print(f"[STARTUP] Globaler Instance-Lock: {exc.path}")
+        if exc.owner:
+            print(f"[STARTUP] Aktiver Owner: {exc.owner}")
+        raise SystemExit(INSTANCE_LOCK_EXIT_CODE)
+
+    try:
+        _run_owned(instance_lock)
+    finally:
+        # Ownership is acquired before runtime imports. Release it even when
+        # an import or initialization fails before the controller loop exists.
         try:
             instance_lock.close()
         except Exception:

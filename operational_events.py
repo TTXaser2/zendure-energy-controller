@@ -14,6 +14,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,6 +24,10 @@ from freshness import mqtt_current_diagnostic_evidence
 from manufacturer_soc_status import diagnostic_view as manufacturer_soc_diagnostic_view
 from battery_care_stage_events import observed_care_stage, stage_label
 from battery_care_fullsoc_observation import FullSocObservationStore
+from protection_execution import ProtectionIncidentSample
+from protection_history_anchor import (ProtectionHistoryAnchor, ProtectionHistoryCoverage, ID as PROTECTION_HISTORY_ID,
+    key_for as protection_history_key, original as protection_original,
+    closure as protection_closure, MAX_ENTRIES as PROTECTION_HISTORY_MAX)
 
 
 _SENTINEL = object()
@@ -37,6 +42,8 @@ class OperationalEventJournal:
         self.sma_energy_meter_client = sma_energy_meter_client
         self.shelly_sampler = shelly_sampler
         self._stop = threading.Event()
+        self._worker_lifecycle = threading.Lock()
+        self._owner_finalizing = False
         self._thread: Optional[threading.Thread] = None
         self._previous: Dict[str, Any] = {}
         self._stable_candidates: Dict[str, Dict[str, Any]] = {}
@@ -44,6 +51,13 @@ class OperationalEventJournal:
         # Deliberately process-local: restart must re-confirm fresh distinct SOC
         # samples, while the incident itself remains persistent in SQLite.
         self._care_recovery_candidates: Dict[int, Dict[str, Any]] = {}
+        self._protection_recovery_candidates: Dict[int, Dict[str, Any]] = {}
+        self._protection_recovery_binding = None
+        self._protection_anchor = None
+        self._protection_anchor_connection = None
+        self._protection_coverage = None
+        self._protection_coverage_started = False
+        self._protection_coverage_armed = False
         self._care_stage_candidate: Optional[Dict[str, Any]] = None
         self._care_stage_schema_ready = False
         # B01: read-only observation, using the journal's existing 2-s worker
@@ -97,11 +111,12 @@ class OperationalEventJournal:
             raise
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="zec-operational-events", daemon=True)
-        self._thread.start()
+        with self._worker_lifecycle:
+            if self._owner_finalizing or (self._thread and self._thread.is_alive()):
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="zec-operational-events", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -113,6 +128,122 @@ class OperationalEventJournal:
                 pass
             if not thread.is_alive():
                 self._thread = None
+
+    def _ensure_owner_protection_coverage(self) -> bool:
+        """Only startup or existing worker (after startup), never control I/O."""
+        if self._protection_coverage_armed:
+            return not bool(self.state.protection_history_gap)
+        try:
+            owner_path = self.state.instance_owner_lock_path
+            if self._protection_coverage is None:
+                self._protection_coverage = ProtectionHistoryCoverage(owner_path)
+            elif self._protection_coverage.path.parent != Path(owner_path).parent:
+                raise ValueError("Protection owner path changed")
+            clean = self._protection_coverage.begin(known_gap=self.state.protection_history_gap is True)
+            self._protection_coverage_armed = True
+            self.state.set_protection_history_gap(not clean)
+            return clean
+        except Exception:
+            # Diagnostic persistence must never deny a safe protection action.
+            self.state.set_protection_history_gap(True)
+            return False
+
+    def begin_owner_protection_coverage(self) -> bool:
+        """Called by the main owner before starting the web worker/control loop."""
+        self._protection_coverage_started = True
+        return self._ensure_owner_protection_coverage()
+
+    def finalize_owner_protection_history(self) -> bool:
+        complete = self._drain_owner_protection_history()
+        if not self._protection_coverage_started:
+            return complete
+        if not complete:
+            self.state.set_protection_history_gap(True)
+        # Never contend with the existing worker on a failed join.
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        if not self._protection_coverage_armed:
+            self._ensure_owner_protection_coverage()
+        if not complete or not self._protection_coverage_armed:
+            return False
+        # A previous uncertain session or a lost initial arm cannot be
+        # declared complete just because this session drained its queue.
+        if self.state.protection_history_gap is not True:
+            try:
+                self._protection_coverage.finish_clean_owner()
+            except Exception:
+                self.state.set_protection_history_gap(True)
+                return False
+        return True
+
+    def _drain_owner_protection_history(self) -> bool:
+        """Drain completed critical entries before the owner lock is released.
+
+        Only after the control loop has exited. No current-sample evaluation,
+        no recovery closure, no replay of a command. Stop the normal consumer
+        first; a failed join or storage operation must not acknowledge entries.
+        The monotonic budget is checked between I/O calls (not a hard fsync
+        timeout). This is a graceful-shutdown improvement, not crash recovery.
+        """
+        with self._worker_lifecycle:
+            self._owner_finalizing = True
+        self.stop()
+        setter = getattr(self.state, "set_protection_incident_persistence", None)
+        pending = getattr(self.state, "pending_protection_incident_entries", None)
+        if not callable(setter) or not callable(pending):
+            return False
+        try:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("Protection journal worker still running")
+            if not pending():
+                return not bool(getattr(self.state, "_protection_pending_overflow", False))
+            deadline = time.monotonic() + 3.0
+            expected_path = os.path.realpath(self.path())
+            with closing(self._connect(urgent=True)) as conn:
+                actual_path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+                def check_path():
+                    if (not actual_path or os.path.realpath(actual_path) != expected_path
+                            or os.path.realpath(self.path()) != expected_path):
+                        raise ValueError("Journal path changed during owner finalization")
+                check_path()
+                try:
+                    self._sync_protection_anchor(conn)
+                except Exception:
+                    # Even a corrupted/unavailable private anchor must not
+                    # suppress the independent ordinary journal observation.
+                    # Bound this one pass and leave every item unacknowledged.
+                    for entry in pending(limit=128):
+                        if time.monotonic() >= deadline:
+                            break
+                        check_path()
+                        self._record_protection_entry(conn, entry, use_anchor=False)
+                    raise
+                count = 0
+                while True:
+                    entries = pending()
+                    if not entries:
+                        break
+                    for entry in entries:
+                        if count >= 128 or time.monotonic() >= deadline:
+                            raise TimeoutError("Protection finalization budget exhausted")
+                        check_path()
+                        self._record_protection_entry(conn, entry)
+                        check_path()
+                        self.state.acknowledge_protection_incident_entry(entry)
+                        count += 1
+            # Do not infer restored full history availability from this drain.
+            if getattr(self.state, "_protection_pending_overflow", False):
+                raise ValueError("Protection history overflow")
+            return True
+        except Exception:
+            # Only after successful join: no second concurrent anchor writer.
+            if self._thread is None or not self._thread.is_alive():
+                try:
+                    self._retain_pending_without_journal()
+                except Exception:
+                    pass
+            setter("DEGRADED")
+            return False
 
     def record_admin_action(self, action: str, detail: str, values: Optional[Dict[str, Any]] = None) -> None:
         """Persist one explicit administrative action outside the control loop."""
@@ -529,6 +660,376 @@ class OperationalEventJournal:
             except (ValueError, TypeError, AttributeError):
                 continue
         return None
+
+    def persist_unresolved_command_write(self, incident_id: str, values: Dict[str, Any]) -> None:
+        """Record an open command-uncertainty incident on transition only.
+
+        Use the existing short-timeout, FULL-durability journal connection.
+        No old receipt or timestamp can authorize a command after restart.
+        The incident is never resolved by the routine journal observer.
+        """
+        key = "command_write_unresolved:" + incident_id
+        encoded = json.dumps(values, ensure_ascii=False, allow_nan=False)
+        conn = self._connect(urgent=True)
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT id,status FROM operational_events WHERE event_type=? AND dedupe_key=?",
+                    ("command_write_unresolved", key)).fetchone()
+                if row is None:
+                    conn.execute("""INSERT INTO operational_events
+                        (event_type,severity,title,detail,started_at,status,dedupe_key,detail_json,occurrence_count)
+                        VALUES(?,?,?,?,?,'open',?,?,?)""",
+                        ("command_write_unresolved", "error", "Gerätekommando ungeklärt",
+                         "Aktive Steuerung nicht verfügbar; sichere Klärung erforderlich.",
+                         time.time(), key, encoded, values["count"]))
+                elif row[1] == "open":
+                    conn.execute("UPDATE operational_events SET detail_json=?,occurrence_count=? WHERE id=?",
+                                 (encoded, values["count"], row[0]))
+                else:
+                    raise ValueError("Unresolved incident ID was already closed")
+        finally:
+            conn.close()
+
+    def load_unresolved_command_history(self) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Startup-only, streaming history read; private binding separate from view.
+
+        All open incidents must agree on one valid binding before a historical
+        safety-zero path may even consider current device evidence.
+        """
+        path = Path(self.path())
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return None, None
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        try:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operational_events'").fetchone():
+                return None, None
+            newest = None
+            count = 0
+            binding = None
+            consistent = True
+            for row in conn.execute("""SELECT id,started_at,detail_json FROM operational_events
+                WHERE event_type=? AND status='open' ORDER BY id DESC""", ("command_write_unresolved",)):
+                values = json.loads(row[2] or '{}')
+                if not isinstance(values, dict):
+                    raise ValueError("Invalid incident history")
+                candidate = values.get("binding_sha256")
+                valid = (isinstance(candidate, str) and len(candidate) == 64
+                         and all(c in "0123456789abcdef" for c in candidate)
+                         and values.get("multiple_bindings") is False)
+                if not valid or (count and candidate != binding):
+                    consistent = False
+                if newest is None:
+                    newest = row[:2]
+                    binding = candidate if valid else None
+                count += 1
+            if newest is None:
+                return None, None
+            # No old receipt, source timestamp or intent is restored.
+            return ({"state": "OPEN_HISTORY", "journal_id": newest[0],
+                     "started_at": newest[1], "open_incidents": count,
+                     "historical_only": True, "requires_current_qualification": True,
+                     "binding_consistent": consistent}, binding if consistent else None)
+        finally:
+            conn.close()
+
+    def _owner_protection_anchor(self):
+        # Only the actual owner supplies its absolute lock path. Read-only and
+        # legacy isolated fixtures never create a second runtime writer.
+        owner_path = getattr(self.state, "instance_owner_lock_path", "")
+        if not owner_path:
+            return None
+        if self._protection_anchor is None:
+            self._protection_anchor = ProtectionHistoryAnchor(owner_path)
+        elif self._protection_anchor.path.parent != Path(owner_path).parent:
+            raise ValueError("Protection owner path changed")
+        return self._protection_anchor
+
+    @staticmethod
+    def _original_protection_values(sample):
+        return {"device_binding_sha256": sample.device_binding,
+                "incident_reserve_soc": sample.reserve_soc,
+                "first_observed_epoch": sample.observed_epoch,
+                "initial_soc": sample.soc,
+                "initial_config_control_hash": sample.config_control_hash,
+                "initial_disposition": sample.disposition,
+                "initial_reason": sample.reason}
+
+    @staticmethod
+    def _insert_protection_entry(conn, original_values):
+        # Only durable original observations, never a reconstructed live sample.
+        values = dict(original_values)
+        reserve = values["incident_reserve_soc"]
+        key = protection_history_key(values)
+        values.update(last_config_control_hash=values["initial_config_control_hash"],
+                      last_disposition=values["initial_disposition"],
+                      last_reason=values["initial_reason"],
+                      last_transition_epoch=values["first_observed_epoch"],
+                      min_observed_soc=values["initial_soc"],
+                      time_basis="wall_history_not_continuous_omission_duration",
+                      command_authority_confirmed=False)
+        event_type = "protection_care_goal_unfulfilled"
+        with conn:
+            conn.execute("""INSERT INTO operational_events
+                (event_type,severity,title,detail,started_at,status,dedupe_key,detail_json)
+                SELECT ?,?,?,?,?, 'open',?,? WHERE NOT EXISTS (
+                  SELECT 1 FROM operational_events WHERE event_type=? AND dedupe_key=? AND status='open')""",
+                (event_type, "error", "Battery Care: Schutzbedarf nicht erfüllt",
+                 f"Ursprüngliche Schutzreserve {reserve} % noch nicht erreicht. Ausführbarkeit und Gerätewirkung separat prüfen.",
+                 values["first_observed_epoch"], key, json.dumps(values, allow_nan=False), event_type, key))
+
+    @staticmethod
+    def _attach_protection_identity(conn, row_id, values, anchored):
+        if values.get(PROTECTION_HISTORY_ID) == anchored[PROTECTION_HISTORY_ID]:
+            return
+        values = dict(values, **{PROTECTION_HISTORY_ID: anchored[PROTECTION_HISTORY_ID]})
+        with conn:
+            conn.execute("UPDATE operational_events SET detail_json=? WHERE id=? AND status='open'",
+                         (json.dumps(values, allow_nan=False), row_id))
+
+    def _sync_protection_anchor(self, conn):
+        """Reconcile only original open entries once per journal connection.
+
+        The private anchor is written before acknowledgments. Never import
+        process-local SOC evidence or infer a new recovery from old records.
+        An exact already-resolved SQL episode may finish interrupted retirement.
+        """
+        anchor = self._owner_protection_anchor()
+        if anchor is None or self._protection_anchor_connection is conn:
+            return
+        anchor.load()
+        self._protection_recovery_candidates.clear()
+        self._protection_recovery_binding = None
+        event_type = "protection_care_goal_unfulfilled"
+        rows = conn.execute("""SELECT id,dedupe_key,detail_json FROM operational_events
+            WHERE event_type=? AND status='open' LIMIT ?""",
+            (event_type, PROTECTION_HISTORY_MAX + 1)).fetchall()
+        if len(rows) > PROTECTION_HISTORY_MAX:
+            raise ValueError("Protection history capacity exhausted")
+        seen = set()
+        for row_id, key, encoded in rows:
+            values = json.loads(encoded or "{}")
+            if key != protection_history_key(values) or key in seen:
+                raise ValueError("Conflicting protection journal history")
+            closed = anchor.closed_records()
+            identity = values.get(PROTECTION_HISTORY_ID)
+            if identity in closed:
+                # A return to a previous DB may expose its pre-closure row.
+                # Only the exact incident receives its historic closure. Never
+                # insert a missing closed row (no retention revival).
+                prior = closed[identity]
+                if protection_original(prior) != protection_original(values):
+                    raise ValueError("Conflicting historical protection closure")
+                values.update(protection_closure(prior))
+                self._close_protection_row(conn, row_id, values)
+                continue
+            if identity is None and any(protection_original(v) == protection_original(values)
+                                        for v in closed.values()):
+                raise ValueError("Legacy protection row lacks exact closure identity")
+            seen.add(key)
+            anchored = anchor.ensure(values)
+            self._attach_protection_identity(conn, row_id, values, anchored)
+        for key, values in anchor.records().items():
+            if key in seen:
+                continue
+            # A crash after SQL closure but before removing the anchor must
+            # not recreate the exact already resolved incident in this DB.
+            closed = conn.execute("""SELECT detail_json FROM operational_events
+                WHERE event_type=? AND dedupe_key=? AND status='resolved'
+                  AND instr(detail_json,?)>0 LIMIT 2""",
+                (event_type, key, values[PROTECTION_HISTORY_ID])).fetchall()
+            if closed:
+                if len(closed) != 1:
+                    raise ValueError("Ambiguous protection closure")
+                resolved = json.loads(closed[0][0])
+                if (resolved.get(PROTECTION_HISTORY_ID) != values[PROTECTION_HISTORY_ID]
+                        or protection_original(resolved) != protection_original(values)):
+                    raise ValueError("Invalid protection closure evidence")
+                protection_closure(resolved)
+                anchor.retire(resolved)
+            else:
+                self._insert_protection_entry(conn, values)
+        self._protection_anchor_connection = conn
+
+    def _record_protection_entry(self, conn, sample: ProtectionIncidentSample, *, use_anchor=True):
+        """Retain completed-cycle evidence, without advancing recovery."""
+        if not sample.unfulfilled_critical or sample.reserve_soc is None:
+            return
+        values = self._original_protection_values(sample)
+        key = protection_history_key(values)
+        existing = conn.execute("""SELECT id,detail_json FROM operational_events
+            WHERE event_type=? AND dedupe_key=? AND status='open' LIMIT 2""",
+            ("protection_care_goal_unfulfilled", key)).fetchall()
+        if len(existing) > 1:
+            raise ValueError("Duplicate open protection incident")
+        if existing:
+            row_id, encoded = existing[0]
+            values = json.loads(encoded or "{}")
+            if protection_history_key(values) != key:
+                raise ValueError("Invalid existing protection incident")
+        try:
+            anchor = self._owner_protection_anchor() if use_anchor else None
+            if anchor is not None:
+                anchored = anchor.ensure(values, allow_existing=not existing)
+                if existing:
+                    self._attach_protection_identity(conn, row_id, values, anchored)
+                else:
+                    values = anchored
+        except Exception:
+            # Keep the independent ordinary journal evidence even if the
+            # continuity anchor is broken. Caller must not acknowledge.
+            if not existing:
+                self._insert_protection_entry(conn, values)
+            raise
+        if not existing:
+            self._insert_protection_entry(conn, values)
+
+    def _retain_pending_without_journal(self):
+        """Best effort during DB outage, never acknowledge the queue here."""
+        anchor = self._owner_protection_anchor()
+        if anchor is not None:
+            for entry in self.state.pending_protection_incident_entries(limit=128):
+                if entry.unfulfilled_critical and entry.reserve_soc is not None:
+                    anchor.ensure(self._original_protection_values(entry), allow_existing=True)
+
+    @staticmethod
+    def _close_protection_row(conn, row_id, values):
+        reserve = values["incident_reserve_soc"]
+        with conn:
+            conn.execute("""UPDATE operational_events SET status='resolved',ended_at=?,title=?,detail=?,detail_json=?
+                WHERE id=? AND status='open'""",
+                (values["resolved_epoch"], "Battery Care: ursprüngliche Schutzreserve erreicht",
+                 f"Schutzreserve {reserve} % mit unterschiedlichen aktuellen SOC-Beobachtungen bestätigt. Keine Aussage über die Command-Recovery.",
+                 json.dumps(values, allow_nan=False), row_id))
+
+    def _observe_protection_omission(self, conn, sample: Optional[ProtectionIncidentSample]):
+        """Independent physical-goal history, even if no command was issued.
+
+        Only the existing asynchronous journal worker calls this method. The
+        original reserve and physical device binding are immutable. Repeated
+        snapshots perform no writes. A closure says the original SOC goal was
+        observed, not that ZEC restored command authority or caused charging.
+        """
+        candidates = self._protection_recovery_candidates
+        if sample is None:
+            candidates.clear()
+            self._protection_recovery_binding = None
+            return
+        binding = sample.device_binding
+        if self._protection_recovery_binding != binding:
+            candidates.clear()
+            self._protection_recovery_binding = binding
+        event_type = "protection_care_goal_unfulfilled"
+        prefix = "protection_care_goal:" + binding + ":"
+        self._record_protection_entry(conn, sample)
+        # At most 101 distinct reserve keys per physical device under this
+        # writer contract. Stream rows; don't load other device histories.
+        active_ids = set()
+        rows = conn.execute("""SELECT id,detail_json FROM operational_events
+                WHERE event_type=? AND status='open' AND dedupe_key LIKE ? ORDER BY id LIMIT 102""",
+                (event_type, prefix + "%")).fetchall()
+        if len(rows) > 101:
+            raise ValueError("Protection incident inventory exceeds device bound")
+        for row_id, encoded in rows:
+            active_ids.add(row_id)
+            values = json.loads(encoded or "{}")
+            reserve = values.get("incident_reserve_soc") if isinstance(values, dict) else None
+            if (not isinstance(values, dict) or values.get("device_binding_sha256") != binding
+                    or type(reserve) is not int or not 0 <= reserve <= 100):
+                # Malformed open history is not proof of recovery.
+                raise ValueError("Invalid protection incident history")
+            changed = False
+            if sample.soc < values["min_observed_soc"]:
+                values["min_observed_soc"] = sample.soc
+                changed = True
+            if (sample.disposition, sample.reason, sample.config_control_hash) != (values["last_disposition"], values["last_reason"], values["last_config_control_hash"]):
+                values.update(last_disposition=sample.disposition, last_reason=sample.reason,
+                              last_transition_epoch=sample.observed_epoch, last_config_control_hash=sample.config_control_hash)
+                changed = True
+            if sample.soc < reserve:
+                candidates.pop(row_id, None)
+            else:
+                # Actual receipt span (not observer wall time), two different
+                # observations from a stable admitted source context. Gap or
+                # context change restarts the proof; no candidates from disk.
+                c = candidates.get(row_id)
+                stamp = sample.receipt_monotonic
+                if (c is None or c["context"] != sample.source_context
+                        or stamp < c["last"] or stamp - c["last"] > sample.max_age_s):
+                    c = {"context": sample.source_context, "first": stamp, "last": stamp, "count": 1}
+                    candidates[row_id] = c
+                elif stamp > c["last"]:
+                    c["last"] = stamp
+                    c["count"] += 1
+                if c["count"] >= 2 and c["last"] - c["first"] >= 3.0:
+                    values.update(recovery_soc=sample.soc, recovery_reserve_soc=reserve,
+                                  recovery_observation_count=c["count"],
+                                  recovery_receipt_span_s=c["last"] - c["first"],
+                                  resolved_epoch=sample.observed_epoch,
+                                  wall_clock_order_valid=sample.observed_epoch >= values["first_observed_epoch"],
+                                  recovery_kind="ORIGINAL_SOC_GOAL_OBSERVED")
+                    self._close_protection_row(conn, row_id, values)
+                    anchor = self._owner_protection_anchor()
+                    if anchor is not None:
+                        anchor.retire(values)
+                    candidates.pop(row_id, None)
+                    continue
+            if changed:
+                with conn:
+                    conn.execute("UPDATE operational_events SET detail_json=? WHERE id=? AND status='open'",
+                                 (json.dumps(values, allow_nan=False), row_id))
+        for row_id in tuple(candidates):
+            if row_id not in active_ids:
+                candidates.pop(row_id, None)
+
+    def _observe_protection_worker(self, conn):
+        """Separate best-effort journal consumer, no controller-loop DB I/O."""
+        setter = getattr(self.state, "set_protection_incident_persistence", None)
+        if not callable(setter):
+            return
+        try:
+            actual_db = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+            def check_path():
+                if not actual_db or os.path.realpath(actual_db) != os.path.realpath(self.path()):
+                    raise ValueError("Journal path changed")
+            check_path()
+            try:
+                self._sync_protection_anchor(conn)
+            except Exception:
+                # Preserve new evidence in the ordinary journal independently
+                # of a damaged anchor. No acknowledgment or recovery closure.
+                for entry in self.state.pending_protection_incident_entries():
+                    check_path()
+                    self._record_protection_entry(conn, entry, use_anchor=False)
+                raise
+            for entry in self.state.pending_protection_incident_entries():
+                check_path()
+                self._record_protection_entry(conn, entry)
+                check_path()
+                self.state.acknowledge_protection_incident_entry(entry)
+            sample = self.state.read_protection_incident_sample(self.config_getter())
+            if sample is None:
+                conn.execute("SELECT id FROM operational_events LIMIT 1").fetchone()
+            check_path()
+            self._observe_protection_omission(conn, sample)
+            check_path()
+        except Exception:
+            self._protection_anchor_connection = None
+            self._protection_recovery_candidates.clear()
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            try:
+                self._retain_pending_without_journal()
+            except Exception:
+                pass
+            setter("DEGRADED")
+        else:
+            setter("AVAILABLE")
 
     def persist_confirmed_emergency_failure(self, snapshot: Dict[str, Any]) -> bool:
         """Durably write one independently confirmed emergency failure ID.
@@ -1016,18 +1517,19 @@ class OperationalEventJournal:
         else:
             command_title_ok = "Zendure-Kommandowirkung wiederhergestellt"
             command_detail_ok = "Die physische Gerätewirkung wurde wieder bestätigt."
-        self._transition(
-            conn,
-            "command_effect",
-            effect,
-            bad_effect,
-            "Zendure-Kommando nicht wirksam",
-            command_title_ok,
-            lambda v: str(s.get("command_not_effective_reason") or s.get("command_effect_reason") or v),
-            detail_ok=command_detail_ok,
-            severity="error",
-            dedupe_window_s=_FLAP_COMPACT_WINDOW_S,
-        )
+        if not s.get("command_unresolved_write"):
+            self._transition(
+                conn,
+                "command_effect",
+                effect,
+                bad_effect,
+                "Zendure-Kommando nicht wirksam",
+                command_title_ok,
+                lambda v: str(s.get("command_not_effective_reason") or s.get("command_effect_reason") or v),
+                detail_ok=command_detail_ok,
+                severity="error",
+                dedupe_window_s=_FLAP_COMPACT_WINDOW_S,
+            )
 
         log_status = str(s.get("measurement_log_status") or "")
         self._transition(
@@ -1104,52 +1606,81 @@ class OperationalEventJournal:
 
     def _run(self) -> None:
         conn: Optional[sqlite3.Connection] = None
+        startup_recorded = False
         try:
-            conn = self._connect()
-            try:
-                self._full_soc_store.prepare(conn)
-            except (sqlite3.Error, OSError):
+            while not self._stop.is_set():
+                if self._protection_coverage_started and not self._protection_coverage_armed:
+                    self._ensure_owner_protection_coverage()
                 try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-                # Optional B01 evidence must not prevent existing journaling.
-            self._add(
-                conn,
-                "controller_start",
-                "info",
-                "Controller-Weboberfläche gestartet",
-                datetime.now().strftime("Start am %d.%m.%Y um %H:%M:%S"),
-                dedupe_key="controller_start",
-            )
-            while not self._stop.wait(2.0):
-                try:
-                    snapshot = self.state.snapshot()
-                except Exception:
-                    continue
-                try:
-                    # Samples are already received; freshness and distinct
-                    # source timestamps are checked before any SQLite write.
-                    self._full_soc_store.observe(conn, self.config_getter(), snapshot)
-                except Exception:
-                    # B01 is optional evidence, never a command/health gate.
-                    pass
-                try:
-                    self._observe(conn, snapshot)
-                except Exception:
-                    # The journal is deliberately best-effort and must never affect
-                    # the controller or the web status route.
-                    pass
-                try:
-                    self._observe_manufacturer_soc_status(conn, snapshot)
-                except Exception:
-                    # B1 is optional, never suppress other journal observations.
+                    if conn is not None:
+                        actual = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+                        if not actual or os.path.realpath(actual) != os.path.realpath(self.path()):
+                            conn.close()
+                            conn = None
+                    if conn is None:
+                        self._protection_anchor_connection = None
+                        self._previous.clear()
+                        self._stable_candidates.clear()
+                        self._last_mqtt_recovery_window = None
+                        self._care_recovery_candidates.clear()
+                        self._protection_recovery_candidates.clear()
+                        self._protection_recovery_binding = None
+                        self._care_stage_candidate = None
+                        self._care_stage_schema_ready = False
+                        self._full_soc_store = FullSocObservationStore()
+                        conn = self._connect()
+                        try:
+                            self._full_soc_store.prepare(conn)
+                        except (sqlite3.Error, OSError):
+                            try:
+                                conn.rollback()
+                            except sqlite3.Error:
+                                pass
+                        if not startup_recorded:
+                            self._add(conn, "controller_start", "info",
+                                      "Controller-Weboberfläche gestartet",
+                                      datetime.now().strftime("Start am %d.%m.%Y um %H:%M:%S"),
+                                      dedupe_key="controller_start")
+                            startup_recorded = True
+                    # Protection evidence is independent of the status snapshot.
+                    self._observe_protection_worker(conn)
                     try:
-                        conn.rollback()
-                    except sqlite3.Error:
+                        snapshot = self.state.snapshot()
+                    except Exception:
+                        snapshot = None
+                    if snapshot is not None:
+                        try:
+                            self._full_soc_store.observe(conn, self.config_getter(), snapshot)
+                        except Exception:
+                            pass
+                        try:
+                            self._observe(conn, snapshot)
+                        except Exception:
+                            pass
+                        try:
+                            self._observe_manufacturer_soc_status(conn, snapshot)
+                        except Exception:
+                            try:
+                                conn.rollback()
+                            except sqlite3.Error:
+                                pass
+                except Exception:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                    self._protection_anchor_connection = None
+                    try:
+                        self._retain_pending_without_journal()
+                    except Exception:
                         pass
-        except Exception:
-            return
+                    setter = getattr(self.state, "set_protection_incident_persistence", None)
+                    if callable(setter):
+                        setter("DEGRADED")
+                if self._stop.wait(2.0):
+                    break
         finally:
             if conn is not None:
                 try:

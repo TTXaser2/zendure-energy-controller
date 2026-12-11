@@ -217,6 +217,19 @@ def _warn(checks: List[Dict[str, Any]], check_id: str, detail: str, **evidence: 
     checks.append(item)
 
 
+def _record_protection_attention(checks, ready):
+    """Record last-cycle attention separately from install/readiness acceptance."""
+    protection = ready.get("protection")
+    if isinstance(protection, dict) and protection.get("scope") == "DIAGNOSTIC_ONLY":
+        observation = protection.get("observation")
+        attention = isinstance(observation, dict) and any(
+            isinstance(observation.get(name), dict) and observation[name].get("attention_required") is True
+            for name in ("critical_care", "manual"))
+        if attention or protection.get("persistence") == "DEGRADED":
+            _warn(checks, "protection_attention", "Recorded protection need requires review; runtime readiness does not establish physical protection.",
+                  protection=protection, goal_verification="NOT_EVALUABLE")
+
+
 def _fast_capture_contract_checks(checks: List[Dict[str, Any]], base_url: str, expect: ReleaseExpectation) -> None:
     """Verify Fast release surfaces without requiring a naturally occurring Fast episode."""
     try:
@@ -403,7 +416,9 @@ def run_acceptance(base_url: str, install_report: Path, expect_primary_profile: 
         _check(
             checks, "controller_readiness_acceptance", readiness_class in {"READY", "TRANSITIONAL", "DEGRADED_TELEMETRY"},
             detail=f"{readiness_class}:{readiness_reason}", runtime_ready=ready.get("ready") is True,
+            readiness_scope="RUNTIME_PREREQUISITES_ONLY", protection_goal_verification="NOT_EVALUABLE",
         )
+        _record_protection_attention(checks, ready)
     except Exception as exc:
         _check(checks, "controller_ready", False, detail=f"{type(exc).__name__}: {exc}")
         _check(checks, "controller_readiness_acceptance", False, detail="READY_ENDPOINT_UNUSABLE")

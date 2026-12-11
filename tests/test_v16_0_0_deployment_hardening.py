@@ -66,9 +66,11 @@ class TestV1600DeploymentHardening(unittest.TestCase):
             cfg = target / "config.json"
             cfg.write_text(json.dumps({"MQTT_PASSWORD":"do-not-share", "MQTT_BROKER":"broker.local"}), encoding="utf-8")
             log = base / "installer.log"; log.write_text("failure\n", encoding="utf-8")
+            manifest_report = base / "manifest_failure.json"
+            manifest_report.write_text(json.dumps({"ok":False,"errors":[{"path":"version.py","reason":"SHA256_MISMATCH"}]}))
             args = argparse.Namespace(
                 output_dir=str(base), work_dir="", label="fault-test", target=str(target),
-                config=str(cfg), install_log=str(log), since_epoch="", stage="pre_rollback",
+                config=str(cfg), install_log=str(log), manifest_report=str(manifest_report), since_epoch="", stage="pre_rollback",
                 error_code="SIMULATED", package_sha256="abc", source_version="15.0.3",
                 source_build_id="v15.0.3-20260911", target_version="16.0.2",
                 target_build_id="v16.0.2-20260917", defer_finalize=True,
@@ -89,6 +91,8 @@ class TestV1600DeploymentHardening(unittest.TestCase):
             with zipfile.ZipFile(archive) as zf:
                 names = zf.namelist()
                 self.assertTrue(any(n.endswith("rollback_result.json") for n in names))
+                captured = json.loads(zf.read(next(n for n in names if n.endswith("/manifest_failure.json"))))
+                self.assertEqual(captured, {"ok":False,"errors":[{"path":"version.py","reason":"SHA256_MISMATCH"}]})
                 self.assertFalse(any(n.endswith("/config.json") for n in names))
                 payload = b"".join(zf.read(n) for n in names if not n.endswith('/'))
                 self.assertNotIn(b"do-not-share", payload)

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from command_lifecycle import COMMAND_GATE_READY
 from measurement_v4 import build_v4_row
+from measurement_v4_contract import V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER
 from measurement_v4_contract import RC16_STANDARD_HEADER, STANDARD_HEADER
 from tests.test_operation_priority import OkShelly
 from tests.test_v12_10_rc6_cross_charge import state_with_second_battery
@@ -231,7 +232,7 @@ class Rc17HarvestZeroGridTargetTests(unittest.TestCase):
 
     def test_rc17_measurement_contract_is_additive_and_reproducible(self):
         self.assertEqual(228, len(RC16_STANDARD_HEADER))
-        self.assertEqual(278, len(STANDARD_HEADER))
+        self.assertEqual(278, len(V18_3_STANDARD_HEADER))
         row = build_v4_row(cfg_high(), {
             "mode": "CHARGE",
             "epoch_s": 1_800_000_000.0,

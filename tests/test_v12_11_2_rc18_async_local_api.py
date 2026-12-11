@@ -15,6 +15,7 @@ from csv_logger import CsvRotatingLogger
 from controller_logic import ZendureController
 from tests.test_operation_priority import DummyConfigManager, RecordingMqtt, OkShelly, NoopLogger, fresh_state, base_cfg
 from measurement_v4 import MeasurementV4Logger, build_v4_row
+from measurement_v4_contract import V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER
 from measurement_v4_contract import (
     RC17_STANDARD_HEADER,
     STANDARD_HEADER,
@@ -203,11 +204,11 @@ class Rc18AsyncLocalApiTests(unittest.TestCase):
         worker.request_stop(); worker.join(2)
 
     def test_rc18_contract_preserves_exact_rc17_header_with_current_additive_extension(self):
-        self.assertEqual(278, len(STANDARD_HEADER))
-        self.assertEqual(281, len(EXTENDED_HEADER))
+        self.assertEqual(278, len(V18_3_STANDARD_HEADER))
+        self.assertEqual(281, len(V18_3_EXTENDED_HEADER))
         self.assertEqual(238, len(RC17_STANDARD_HEADER))
         self.assertEqual("192ccc890c2e1d80", header_hash(RC17_STANDARD_HEADER))
-        self.assertEqual("c68c9a10bd0fc5c3", header_hash(STANDARD_HEADER))
+        self.assertEqual("c68c9a10bd0fc5c3", header_hash(V18_3_STANDARD_HEADER))
 
     def test_eight_cycle_fields_are_present_and_populated(self):
         row = base_row()
@@ -290,7 +291,7 @@ class Rc18AsyncLocalApiTests(unittest.TestCase):
             self.assertEqual("active", status["measurement_log_status"])
             with open(old_path, "rb") as handle:
                 self.assertEqual(old_bytes, handle.read())
-            new_files = [name for name in os.listdir(tmp) if name.startswith("measurements_schema_rc18_")]
+            new_files = [name for name in os.listdir(tmp) if name.startswith("measurements_schema_p0_")]
             self.assertEqual(1, len(new_files))
             with open(os.path.join(tmp, new_files[0]), encoding="utf-8", newline="") as handle:
                 rows = list(csv.DictReader(handle, delimiter=";"))

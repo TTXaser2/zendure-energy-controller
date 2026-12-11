@@ -22,12 +22,20 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 FORMAT = "ZEC_FAST_CAPTURE_FIELD_ANALYSIS_V1"
 EXPECTED_SCHEMA_VERSION = "4"
 EXPECTED_CONTROLLER_VERSION = "17.1.3"
-SUPPORTED_CONTROLLER_VERSIONS = frozenset({"17.0.2", "17.1.0", "17.1.1", "17.1.2", "17.1.3", "18.0.0", "18.0.1", "18.1.0", "18.1.1", "18.2.0", "18.3.0"})
+SUPPORTED_CONTROLLER_VERSIONS = frozenset({"17.0.2", "17.1.0", "17.1.1", "17.1.2", "17.1.3", "18.0.0", "18.0.1", "18.1.0", "18.1.1", "18.2.0", "18.3.0", "18.4.0", "18.4.1", "18.4.2", "18.4.3"})
 ATTACK_W_PER_S = 400.0
 RELEASE_W_PER_S = 100.0
 FULL_IDLE_CONFIRM_S = 15.0
 CONTINUITY_GAP_S = 10.0
 TOLERANCE_W = 2.0
+# Optional field report is deliberately bounded, not a long-window analyzer.
+# Reject a whole oversize input rather than silently reporting a partial PASS.
+MAX_INPUT_FILES = 256
+MAX_INPUT_BYTES = 128 * 1024 * 1024
+MAX_INPUT_ROWS = 20_000
+MAX_LINE_BYTES = 1024 * 1024
+MAX_PROJECTED_ROW_CHARS = 2048
+MAX_JSON_BYTES = 4 * 1024 * 1024
 
 FAST_FIELDS = (
     "fast_capture_mode", "fast_capture_active", "fast_capture_primary_state",
@@ -53,6 +61,61 @@ REQUIRED_CONTEXT_FIELDS = (
 )
 
 
+# Allowlisted recorded codes only. No raw device identity or free-text reason
+# is exposed by this new projection. Missing and future values are unknown.
+_PROTECTION_CODES = {
+    "protection_care_threshold_need": ("NOT_APPLICABLE", "UNKNOWN", "NONE", "RESERVE", "REGULAR", "EMERGENCY"),
+    "protection_care_episode_need": ("NOT_APPLICABLE", "UNKNOWN", "NONE", "RESERVE", "REGULAR", "EMERGENCY"),
+    "protection_care_execution_status": ("BLOCKED", "PREPARING", "AWAITING_EFFECT", "AC_FLOW_OBSERVED", "NOT_EVALUABLE", "NO_CRITICAL_NEED_OBSERVED"),
+    "protection_manual_demand": ("REQUIRED", "NOT_REQUIRED", "NEUTRAL_REQUIRED", "UNKNOWN", "NOT_APPLICABLE"),
+    "protection_manual_execution_status": ("BLOCKED", "PREPARING", "AWAITING_EFFECT", "AC_FLOW_OBSERVED", "NOT_EVALUABLE", "NOT_REQUIRED", "NOT_APPLICABLE"),
+    "protection_demand_mode": ("AUTO", "FIXED_CHARGE", "FIXED_DISCHARGE", "STOP_HOLD"),
+    "protection_incident_persistence": ("NOT_CHECKED", "AVAILABLE", "DEGRADED"),
+}
+_PROTECTION_BOOL = ("protection_demand_current", "protection_demand_configuration_usable",
+                    "protection_critical_need_seen", "protection_care_attention_required",
+                    "protection_manual_attention_required")
+_PROJECTED_FIELDS = FAST_FIELDS + REQUIRED_CONTEXT_FIELDS + tuple(_PROTECTION_CODES) + _PROTECTION_BOOL
+
+
+def _protection_bool(value):
+    token = str(value).strip().lower()
+    return True if token in {"1", "true", "yes", "on", "ja"} else False if token in {"0", "false", "no", "off", "nein"} else None
+
+
+def _protection_context(rows):
+    counts = {field: dict.fromkeys((*codes, "MISSING_OR_UNRECOGNIZED"), 0)
+              for field, codes in _PROTECTION_CODES.items()}
+    counts.update({field: dict.fromkeys(("TRUE", "FALSE", "MISSING_OR_UNRECOGNIZED"), 0)
+                   for field in _PROTECTION_BOOL})
+    observed = 0
+    for row in rows:
+        recognized = False
+        for field, codes in _PROTECTION_CODES.items():
+            value = row.get(field)
+            code = value if value in codes else "MISSING_OR_UNRECOGNIZED"
+            counts[field][code] += 1
+            recognized |= code != "MISSING_OR_UNRECOGNIZED"
+        for field in _PROTECTION_BOOL:
+            value = _protection_bool(row.get(field))
+            code = "TRUE" if value is True else "FALSE" if value is False else "MISSING_OR_UNRECOGNIZED"
+            counts[field][code] += 1
+            recognized |= value is not None
+        observed += int(recognized)
+    return {"scope": "RECORDED_INPUT_ROWS_ONLY", "goal_status": "NOT_EVALUABLE",
+            "rows_with_recognized_observation": observed,
+            "rows_without_recognized_observation": len(rows) - observed, "counts": counts}
+
+
+def _protection_conflict(row):
+    return (row.get("protection_demand_mode") in {"FIXED_CHARGE", "FIXED_DISCHARGE", "STOP_HOLD"}
+            or row.get("protection_care_threshold_need") == "EMERGENCY"
+            or row.get("protection_care_episode_need") == "EMERGENCY"
+            or _protection_bool(row.get("protection_critical_need_seen")) is True
+            or _protection_bool(row.get("protection_demand_current")) is False
+            or _protection_bool(row.get("protection_demand_configuration_usable")) is False)
+
+
 def describe_contract() -> Dict[str, Any]:
     return {
         "format": FORMAT,
@@ -69,6 +132,11 @@ def describe_contract() -> Dict[str, Any]:
         "required_context_fields": list(REQUIRED_CONTEXT_FIELDS),
         "result_states": ["PASS", "FAIL", "WARN", "NOT_EVALUABLE"],
         "evidence_dimensions": ["state", "calculation", "physical_effect", "recovery"],
+        "input_limits": {"max_files": MAX_INPUT_FILES, "max_csv_bytes": MAX_INPUT_BYTES,
+                         "max_rows": MAX_INPUT_ROWS, "max_json_bytes_per_file": MAX_JSON_BYTES,
+                         "oversize": "REJECT_ENTIRE_INPUT"},
+        "protection_scope": "RECORDED_INPUT_ROWS_ONLY",
+        "causal_fast_capture_effect": "NOT_EVALUABLE",
     }
 
 
@@ -116,7 +184,11 @@ def _issue(items: List[Dict[str, Any]], dimension: str, status: str, code: str, 
 def _load_json(path: Optional[Path]) -> Optional[Dict[str, Any]]:
     if path is None:
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError("JSON_INPUT_BUDGET_EXCEEDED")
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object: {path}")
     return data
@@ -126,30 +198,55 @@ def _expand_csv_args(values: Sequence[str]) -> List[Path]:
     found: List[Path] = []
     seen = set()
     for value in values:
-        matches = [Path(x) for x in glob.glob(value)] or [Path(value)]
-        for path in matches:
+        for match in ([value] if Path(value).is_file() else glob.iglob(value)):
+            path = Path(match)
             if path.is_file() and path.resolve() not in seen:
                 seen.add(path.resolve()); found.append(path.resolve())
+                if len(found) > MAX_INPUT_FILES:
+                    raise ValueError("CSV_FILE_BUDGET_EXCEEDED")
     return sorted(found)
 
 
 def _read_rows(paths: Sequence[Path]) -> Tuple[List[Dict[str, str]], List[str]]:
     rows: List[Dict[str, str]] = []
     headers: List[str] = []
+    if len(paths) > MAX_INPUT_FILES:
+        raise ValueError("CSV_FILE_BUDGET_EXCEEDED")
+    if sum(path.stat().st_size for path in paths) > MAX_INPUT_BYTES:
+        raise ValueError("CSV_BYTE_BUDGET_EXCEEDED")
+    total_bytes = 0
     for path in paths:
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=";")
+        with path.open("rb") as handle:
+            def bounded_lines():
+                nonlocal total_bytes
+                while True:
+                    line = handle.readline(MAX_LINE_BYTES + 1)
+                    if not line:
+                        break
+                    total_bytes += len(line)
+                    if len(line) > MAX_LINE_BYTES or total_bytes > MAX_INPUT_BYTES:
+                        raise ValueError("CSV_BYTE_OR_LINE_BUDGET_EXCEEDED")
+                    yield line.decode("utf-8")
+            reader = csv.DictReader(bounded_lines(), delimiter=";")
             header = list(reader.fieldnames or [])
             if not headers:
                 headers = header
             missing = [field for field in FAST_FIELDS + REQUIRED_CONTEXT_FIELDS if field not in header]
             if missing:
-                raise ValueError(f"{path}: missing required V17 Fast Capture fields: {', '.join(missing)}")
+                raise ValueError(f"missing required V17 Fast Capture fields: {', '.join(missing)}")
+            if len(set(header)) != len(header):
+                raise ValueError("CSV_DUPLICATE_HEADER")
             for row in reader:
                 if row:
-                    row["__source_file"] = str(path)
-                    rows.append(row)
-    rows.sort(key=lambda r: (_int(r.get("measurement_epoch_ms")) or 0, r.get("__source_file", "")))
+                    if len(rows) >= MAX_INPUT_ROWS:
+                        raise ValueError("CSV_ROW_BUDGET_EXCEEDED; use a smaller complete input window")
+                    if None in row or any(v is None for v in row.values()):
+                        raise ValueError("CSV_ROW_WIDTH_MISMATCH")
+                    projected = {key: row[key] for key in _PROJECTED_FIELDS if key in row}
+                    if sum(len(v) for v in projected.values()) > MAX_PROJECTED_ROW_CHARS:
+                        raise ValueError("CSV_PROJECTED_ROW_BUDGET_EXCEEDED")
+                    rows.append(projected)
+    rows.sort(key=lambda r: _int(r.get("measurement_epoch_ms")) or 0)
     return rows, headers
 
 
@@ -321,7 +418,15 @@ def analyze_rows(rows: Sequence[Dict[str, str]], *, manifest: Optional[Dict[str,
         status="NOT_EVALUABLE"; detail="SHADOW_OR_NO_POSITIVE_ACTIVE_OVERLAY"
         metrics: Dict[str, Any] = {"max_overlay_w": max([v for v in overlays if v is not None], default=0.0)}
         if active_rows:
-            valid=[r for r in active_rows if _bool(r.get("zendure_actual_power_valid")) is True and _bool(r.get("zendure_actual_power_fresh")) is True]
+            epochs = {}
+            for row in episode:
+                epoch = _int(row.get("measurement_epoch_ms"))
+                epochs[epoch] = epochs.get(epoch, 0) + 1
+            valid=[r for r in active_rows if _bool(r.get("zendure_actual_power_valid")) is True
+                   and _bool(r.get("zendure_actual_power_fresh")) is True
+                   and _float(r.get("zendure_actual_power_w")) is not None
+                   and (_int(r.get("measurement_epoch_ms")) or 0) > 0
+                   and epochs[_int(r.get("measurement_epoch_ms"))] == 1]
             if len(valid) >= 3:
                 physical_evaluable += 1
                 grid_exports=[max(0.0,-(_float(r.get("grid_power_w")) or 0.0)) for r in valid]
@@ -334,13 +439,16 @@ def analyze_rows(rows: Sequence[Dict[str, str]], *, manifest: Optional[Dict[str,
                     "median_overlay_w": _median(desired),
                     "command_effect_categories": sorted(set(effect_categories)),
                 })
-                confirmed=sum(1 for r in valid if str(r.get("command_effect_category") or "") in {"COMMAND_DIRECTION_EFFECTIVE","COMMAND_TARGET_TRACKING_EFFECTIVE","COMMAND_PARTIALLY_EFFECTIVE"})
+                confirmed=sum(1 for r in valid if (_float(r.get("zendure_actual_power_w")) or 0.0) > 0
+                              and str(r.get("command_effect_category") or "") in {"COMMAND_DIRECTION_EFFECTIVE","COMMAND_TARGET_TRACKING_EFFECTIVE","COMMAND_PARTIALLY_EFFECTIVE"})
                 mismatch=sum(1 for r in valid if str(r.get("command_effect_category") or "") == "COMMAND_MISMATCH_CONFIRMED")
                 import_rows=sum(1 for r in valid if (_float(r.get("grid_power_w")) or 0.0) > 100.0)
                 if mismatch or import_rows:
                     status="FAIL"; detail="MISMATCH_OR_PERSISTENT_IMPORT_DURING_ACTIVE"; physical_fail += 1
+                elif any(_protection_conflict(r) for r in episode):
+                    status="WARN"; detail="PROTECTION_CONTEXT_PRECLUDES_EFFECT_ATTRIBUTION"; physical_warn += 1
                 elif confirmed:
-                    status="PASS"; detail="INDEPENDENT_EFFECT_EVIDENCE_PRESENT"; physical_pass += 1
+                    status="PASS"; detail="RECORDED_CHARGE_AND_EFFECT_CLASSIFICATION_PRESENT"; physical_pass += 1
                 else:
                     status="WARN"; detail="ACTIVE_EPISODE_WITHOUT_ROBUST_EFFECT_CLASSIFICATION"; physical_warn += 1
             else:
@@ -377,6 +485,8 @@ def analyze_rows(rows: Sequence[Dict[str, str]], *, manifest: Optional[Dict[str,
             "recovery":{"status":recovery_status,"evaluated":recovery_eval,"failures":recovery_fail},
         },
         "episodes":episode_reports,"issues":issues,
+        "protection_observation": _protection_context(rows),
+        "causal_fast_capture_effect": "NOT_EVALUABLE",
         "commands_published_by_this_tool":0,"configuration_mutations_by_this_tool":0,
     }
 
@@ -397,6 +507,10 @@ def _human(result: Dict[str, Any]) -> str:
         lines.append(f"{evidence_name}={evidence.get('status')} {evidence.get('detail')}")
     for name,data in (result.get("dimensions") or {}).items():
         lines.append(f"{name}={data.get('status')}")
+    if result.get("protection_observation") is not None:
+        observation = result["protection_observation"]
+        lines.append(f"protection_observation={observation['scope']} goal={observation['goal_status']} observed_rows={observation['rows_with_recognized_observation']} unknown_rows={observation['rows_without_recognized_observation']}")
+        lines.append(f"causal_fast_capture_effect={result['causal_fast_capture_effect']}")
     for ep in result.get("episodes") or []:
         lines.append(f"episode {ep['episode']}: {ep['physical_effect_status']} {ep['physical_effect_detail']} [{ep['start_ms']}..{ep['end_ms']}]")
     for issue in result.get("issues") or []:
@@ -422,8 +536,8 @@ def main(argv: Optional[Sequence[str]]=None) -> int:
         result=describe_contract()
         print(json.dumps(result,ensure_ascii=False,indent=2,sort_keys=True) if args.json else _human({"status":"CONTRACT","row_count":0,"episode_count":0,"dimensions":{}}))
         return 0
-    paths=_expand_csv_args(args.csv)
     try:
+        paths=_expand_csv_args(args.csv)
         result=analyze_files(paths,manifest_path=Path(args.manifest).resolve() if args.manifest else None,config_snapshots_path=Path(args.config_snapshots).resolve() if args.config_snapshots else None)
     except Exception as exc:
         result={"format":FORMAT,"status":"FAIL","fatal_error":f"{type(exc).__name__}: {exc}","commands_published_by_this_tool":0,"configuration_mutations_by_this_tool":0}

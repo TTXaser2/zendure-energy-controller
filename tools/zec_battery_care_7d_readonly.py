@@ -23,13 +23,38 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Europe/Berlin")
-FORMAT = "ZEC_BATCARE_READONLY_7D_V1_1"
+FORMAT = "ZEC_BATCARE_READONLY_7D_V1_2"
 MAX_FILES = 900
 MAX_SCAN_BYTES = 3 * 1024**3
 MAX_V4_ROWS = 360000
 MAX_SQLITE_ROWS = 360000
 MAX_EVENTS = 30000
+MAX_CONFIG_SEGMENTS = 30000
 MAX_GAP_SECONDS = 15.0
+
+# Standalone read-only tool: keep this small projection synchronized with the
+# actual V4/Graph producer contract via the schema parity regression.
+P0_PROTECTION_BOOL_FIELDS = (
+    "protection_demand_configuration_usable", "protection_demand_current",
+    "protection_critical_need_seen", "protection_care_attention_required",
+    "protection_manual_attention_required",
+)
+P0_PROTECTION_NUMBER_FIELDS = (
+    "protection_demand_soc_percent", "protection_care_threshold_target_soc",
+    "protection_care_episode_target_soc", "protection_manual_requested_signed_w",
+    "protection_manual_config_bounded_signed_w", "protection_manual_target_soc",
+    "protection_observed_ac_signed_w", "protection_manual_counterflow_primary_signed_w",
+    "protection_manual_counterflow_significant_w",
+)
+P0_PROTECTION_TEXT_FIELDS = (
+    "protection_demand_mode", "protection_demand_soc_limit_state",
+    "protection_care_threshold_need", "protection_care_episode_need",
+    "protection_manual_demand", "protection_care_execution_status",
+    "protection_care_execution_reason", "protection_manual_execution_status",
+    "protection_manual_execution_reason", "protection_manual_counterflow_status",
+    "protection_manual_counterflow_reason", "protection_incident_persistence",
+)
+P0_PROTECTION_FIELDS = P0_PROTECTION_BOOL_FIELDS + P0_PROTECTION_NUMBER_FIELDS + P0_PROTECTION_TEXT_FIELDS
 
 V4_FIELDS = (
     "measurement_epoch_ms", "measurement_time_utc", "config_control_hash",
@@ -55,13 +80,18 @@ V4_FIELDS = (
     "command_desired_reason", "command_publish_event_id", "command_publish_fields",
     "physical_power_direction_change_count", "command_ac_mode_change_count",
     "harvest_target_selected_by", "fast_capture_active", "pv_power_w", "pv_power_valid",
-)
+    "grid_power_source", "zendure_actual_power_source", "zendure_soc_source", "second_battery_source",
+) + P0_PROTECTION_FIELDS
 SQL_FIELDS = (
     "ts_ms", "soc_percent", "zendure_target_power_w", "zendure_actual_power_w",
     "grid_power_w", "soc_valid", "grid_valid", "mode", "control_reason",
     "primary_soc_percent", "primary_power_w", "safe_state_active", "cross_charge_limited",
-    "night_window_active", "night_reserve_active", "config_control_hash"
-)
+    "night_window_active", "night_reserve_active", "config_control_hash",
+    "zendure_actual_power_valid", "primary_power_valid", "primary_soc_valid",
+    "quality_flags", "run_id", "cycle_index", "app_version", "build_id",
+    "graph_source", "config_provenance", "grid_power_source",
+    "zendure_actual_power_source", "zendure_soc_source", "second_battery_source",
+) + P0_PROTECTION_FIELDS
 TIMELINE_FIELDS = (
     "effective_from_ms", "config_control_hash", "known", "min_soc", "max_soc",
     "reserve_soc", "night_start", "night_end", "care_enabled", "care_start", "care_end",
@@ -102,7 +132,7 @@ def db_connection(path):
     if not path.is_file():
         return None
     # `mode=ro`: forbid creating/writing data; do not use immutable=1 (would ignore live WAL).
-    uri = "file:" + path.resolve().as_posix() + "?mode=ro"
+    uri = path.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=1.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
@@ -117,6 +147,160 @@ def exists_table(conn, name):
 
 def actual_columns(conn, table):
     return {r[1] for r in conn.execute("PRAGMA table_info('" + table + "')")}
+
+
+# Graph Core V3 stores W and % as signed integers in tenths. A set quality
+# bit establishes recorded validity only, NOT independent freshness or effect.
+V3_NUMERIC_COLUMNS = {
+    "soc_percent": "zendure_soc_tenths_percent",
+    "zendure_target_power_w": "target_final_dw",
+    "zendure_actual_power_w": "zendure_actual_power_dw",
+    "grid_power_w": "grid_power_dw",
+    "primary_soc_percent": "primary_soc_tenths_percent",
+    "primary_power_w": "primary_power_dw",
+}
+V3_VALIDITY_BITS = {
+    "grid_valid": (0, "grid_power_w"),
+    "zendure_actual_power_valid": (1, "zendure_actual_power_w"),
+    "soc_valid": (2, "soc_percent"),
+    "primary_power_valid": (3, "primary_power_w"),
+    "primary_soc_valid": (4, "primary_soc_percent"),
+}
+V3_CORE_COLUMNS = {"ts_ms", "quality_flags", "zendure_soc_tenths_percent",
+                   "zendure_actual_power_dw", "grid_power_dw"}
+V2_CORE_COLUMNS = {"ts_ms", "soc_percent", "zendure_actual_power_w",
+                   "grid_power_w", "soc_valid", "grid_valid"}
+
+
+def recorded_flag(value):
+    """Tri-state legacy evidence; absence or malformed flag is not False."""
+    token = str(value).strip().lower()
+    if token in {"1", "1.0", "true", "yes", "on"}:
+        return True
+    if token in {"0", "0.0", "false", "no", "off"}:
+        return False
+    return None
+
+
+def scaled_tenths(value):
+    # SQLite dynamic typing: reject corrupted non-integer scaled values.
+    return value / 10.0 if type(value) is int else None
+
+
+def machine_code(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Z0-9_]{1,96}", value) else None
+
+
+def sqlite_projection(conn, cols):
+    """Return backend, required-column status, bounded raw SELECT projection.
+
+    Use a version marker when available; the column signature also identifies
+    pre-marker V3. Never interpret scaled V3 values as legacy W/% columns.
+    """
+    version = None
+    if exists_table(conn, "measurement_meta") and {"key", "value"} <= actual_columns(conn, "measurement_meta"):
+        rec = conn.execute("SELECT value FROM measurement_meta WHERE key='schema_version'").fetchone()
+        version = str(rec[0]) if rec is not None else None
+    is_v3 = version == "3" or (version is None and bool(set(V3_NUMERIC_COLUMNS.values()) & cols))
+    is_v2 = version in (None, "2") and not is_v3
+    if not (is_v3 or is_v2) or "ts_ms" not in cols:
+        return "UNKNOWN_SCHEMA", False, None
+    if not is_v3:
+        return "V2_LEGACY_RAW", V2_CORE_COLUMNS <= cols, "SELECT " + ",".join(
+            "m." + c if c in cols else "NULL AS " + c for c in SQL_FIELDS) + " FROM measurement_raw m"
+    projection = {c: "NULL" for c in SQL_FIELDS}
+    for c in ("ts_ms", "quality_flags", "run_id", "cycle_index"):
+        if c in cols:
+            projection[c] = "m." + c
+    for dest, stored in V3_NUMERIC_COLUMNS.items():
+        if stored in cols:
+            projection[dest] = f"m.{stored}"
+    for field in P0_PROTECTION_FIELDS:
+        stored = field + "_x10" if field in P0_PROTECTION_NUMBER_FIELDS else field
+        if stored in cols:
+            projection[field] = "m." + stored
+    joins = ""
+    if "run_id" in cols and exists_table(conn, "graph_runs"):
+        run_cols = actual_columns(conn, "graph_runs")
+        if "run_id" in run_cols:
+            joins = " LEFT JOIN graph_runs r ON r.run_id=m.run_id"
+            for dest, stored in (("app_version", "app_version"), ("build_id", "build_id"), ("graph_source", "source")):
+                if stored in run_cols:
+                    projection[dest] = "r." + stored
+    # Mode/reason are sparse intervals, not numeric raw columns. Use the same
+    # run and half-open boundary, with the existing composite graph index.
+    # No interval may provide evidence for a raw row in another run.
+    interval_cols = {"kind", "entity_id", "run_id", "start_ms", "end_ms", "value_code", "interval_id"}
+    if "run_id" in cols and exists_table(conn, "graph_intervals") and interval_cols <= actual_columns(conn, "graph_intervals"):
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(graph_intervals)")}
+        if "idx_graph_intervals_kind_entity_start" in indexes:
+            roles = {"mode": ("OPERATING_MODE", None), "control_reason": ("CONTROL_REASON", None),
+                     "grid_power_source": ("GRID_SOURCE", None)}
+            if exists_table(conn, "graph_entities") and {"stable_id", "entity_id", "storage_binding"} <= actual_columns(conn, "graph_entities"):
+                for stable_id, binding, fields in (
+                    ("storage:controlled", "SYSTEM_ZENDURE", (("zendure_actual_power_source", "ZENDURE_POWER_SOURCE"), ("zendure_soc_source", "ZENDURE_SOC_SOURCE"))),
+                    ("storage:primary", "SYSTEM_PRIMARY", (("second_battery_source", "PRIMARY_SOURCE"),)),
+                ):
+                    entity = conn.execute("SELECT entity_id FROM graph_entities WHERE stable_id=? AND storage_binding=?", (stable_id, binding)).fetchone()
+                    if entity is not None and type(entity[0]) is int:
+                        roles.update({dest: (kind, entity[0]) for dest, kind in fields})
+            for dest, (kind, entity_id) in roles.items():
+                entity_filter = "i.entity_id IS NULL" if entity_id is None else f"i.entity_id={entity_id}"
+                projection[dest] = ("(SELECT CASE WHEN i.end_ms IS NULL OR i.end_ms>m.ts_ms "
+                    "THEN i.value_code END FROM graph_intervals i "
+                    f"WHERE i.kind='{kind}' AND {entity_filter} AND i.run_id=m.run_id "
+                    "AND i.start_ms<=m.ts_ms ORDER BY i.start_ms DESC, i.interval_id DESC LIMIT 1)")
+    return "V3_SCALED_RAW", V3_CORE_COLUMNS <= cols, "SELECT " + ",".join(
+        expr + " AS " + dest for dest, expr in projection.items()) + " FROM measurement_raw m" + joins
+
+
+def normalize_sqlite_row(row, backend):
+    if backend != "V3_SCALED_RAW":
+        for field in ("soc_valid", "grid_valid", "zendure_actual_power_valid", "primary_power_valid", "primary_soc_valid"):
+            row[field] = recorded_flag(row.get(field))
+        return row
+    for field in V3_NUMERIC_COLUMNS:
+        row[field] = scaled_tenths(row[field])
+    flags = row["quality_flags"]
+    for field, (bit, numeric) in V3_VALIDITY_BITS.items():
+        value = row[numeric]
+        if type(flags) is not int or flags < 0 or value is None or (numeric.endswith("soc_percent") and not 0 <= value <= 100):
+            row[field] = None
+        else:
+            row[field] = bool(flags & (1 << bit))
+    for field in P0_PROTECTION_NUMBER_FIELDS:
+        row[field] = scaled_tenths(row[field])
+    for field in P0_PROTECTION_BOOL_FIELDS:
+        value = row[field]
+        row[field] = bool(value) if type(value) is int and value in (0, 1) else None
+    for field in P0_PROTECTION_TEXT_FIELDS:
+        row[field] = machine_code(row[field])
+    return row
+
+
+def known_policy(policy, recorded_hash=None):
+    if not policy or not validflag(policy.get("known")):
+        return None
+    if recorded_hash and recorded_hash != policy.get("config_control_hash"):
+        return None
+    return policy
+
+
+def usable_soc(value, valid):
+    soc = finite(value) if validflag(valid) else None
+    return soc if soc is not None and 0 <= soc <= 100 else None
+
+
+def nullable_daily(row, d):
+    # Zero measured energy and no valid interval are different observations.
+    if not d["valid_grid_interval_s"]:
+        row["observed_grid_import_kwh"] = row["observed_grid_export_kwh"] = ""
+    if not d.get("valid_power_interval_s"):
+        row["observed_charge_kwh"] = row["observed_discharge_kwh"] = ""
+    for key in ("soc_below_r_s", "soc_at_or_below_n_s", "soc_at_or_below_e_s"):
+        if not d.get(key + "_coverage_s"):
+            row[key] = ""
+    return row
 
 
 def read_timeline(conn, out_path, start_ms, end_ms, warnings):
@@ -137,8 +321,11 @@ def read_timeline(conn, out_path, start_ms, end_ms, warnings):
         if prev is not None:
             row = dict(prev); segments.append(row); writer.writerow(row)
         q = ("SELECT " + query_cols + " FROM graph_config_timeline "
-             "WHERE effective_from_ms >= ? AND effective_from_ms < ? ORDER BY effective_from_ms")
-        for item in conn.execute(q, (start_ms, end_ms)):
+             "WHERE effective_from_ms >= ? AND effective_from_ms < ? ORDER BY effective_from_ms LIMIT ?")
+        for item in conn.execute(q, (start_ms, end_ms, MAX_CONFIG_SEGMENTS + 1)):
+            if len(segments) >= MAX_CONFIG_SEGMENTS:
+                warnings.append("CONFIG_TIMELINE_TRUNCATED: policy aggregation withheld")
+                return []
             row = dict(item); segments.append(row); writer.writerow(row)
     return segments
 
@@ -265,6 +452,12 @@ def export_v4(paths, dest, start_ms, end_ms, warnings):
                             continue
                         # Only the fields needed for independent state/effect/recovery review.
                         export = {k: row.get(k, "") for k in V4_FIELDS}
+                        for field in P0_PROTECTION_BOOL_FIELDS:
+                            export[field] = recorded_flag(row.get(field))
+                        for field in P0_PROTECTION_NUMBER_FIELDS:
+                            export[field] = finite(row.get(field))
+                        for field in P0_PROTECTION_TEXT_FIELDS:
+                            export[field] = machine_code(row.get(field))
                         export["source_name"] = path.name
                         export["local_time"] = time_text(int(ts))
                         writer.writerow(export)
@@ -340,7 +533,7 @@ def export_events(conn, dest, start_ms, end_ms, warnings):
 
 def new_day():
     return {"sqlite_samples": 0, "observed_interval_s": 0., "valid_soc_interval_s": 0.,
-            "valid_grid_interval_s": 0., "soc_min": None, "soc_max": None,
+            "valid_grid_interval_s": 0., "valid_power_interval_s": 0., "soc_min": None, "soc_max": None,
             "soc_start": None, "soc_end": None, "soc_below_r_s": 0.,
             "care_eligible_observed_s": 0., "care_unknown_policy_s": 0.,
             "soc_at_or_below_n_s": 0., "soc_at_or_below_e_s": 0.,
@@ -365,32 +558,46 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
         warnings.append("MEASUREMENT_RAW_DB_MISSING")
         return stats, daily
     cols = actual_columns(conn, "measurement_raw")
-    core = {"ts_ms", "soc_percent", "zendure_actual_power_w", "grid_power_w", "soc_valid", "grid_valid"}
-    stats["required_columns_present"] = core.issubset(cols)
+    backend, stats["required_columns_present"], projection = sqlite_projection(conn, cols)
+    stats["sqlite_backend"] = backend
     if not stats["required_columns_present"]:
         warnings.append("SQLITE_CORE_COLUMNS_MISSING: daily graph-derived statistics NOT_EVALUABLE")
-    sql_cols = ",".join(c if c in cols else "NULL AS " + c for c in SQL_FIELDS)
-    query = "SELECT " + sql_cols + " FROM measurement_raw WHERE ts_ms >= ? AND ts_ms < ? ORDER BY ts_ms LIMIT ?"
-    stats["sqlite_backend"] = "measurement_raw_v3_or_v2_graph"
+    query = (projection + " WHERE m.ts_ms >= ? AND m.ts_ms < ? ORDER BY m.ts_ms LIMIT ?") if projection else None
+    stats["valid_power_rows"] = 0
+    stats["recorded_run_identity_available_rows"] = 0
     prev = None
     config_index = 0
     pending_reserve = None
     reserve_candidates = []
+    def record_reserve(candidate):
+        if len(reserve_candidates) < MAX_EVENTS:
+            reserve_candidates.append(candidate)
+        elif not stats.get("reserve_candidates_truncated"):
+            stats["reserve_candidates_truncated"] = True
+            warnings.append("RESERVE_CANDIDATE_LIMIT_REACHED")
     with dest.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=("local_time", "care_enabled_hist",
                  "care_r_hist", "care_n_hist", "care_e_hist", "care_season_hist") + SQL_FIELDS)
         writer.writeheader()
-        for item in conn.execute(query, (start_ms, end_ms, MAX_SQLITE_ROWS + 1)):
+        for item in (conn.execute(query, (start_ms, end_ms, MAX_SQLITE_ROWS + 1)) if query else ()):
             if stats["rows"] >= MAX_SQLITE_ROWS:
                 stats["truncated"] = True; warnings.append("SQLITE_ROW_LIMIT_REACHED"); break
-            row = dict(item)
-            if (finite(row.get("soc_percent")) is not None and validflag(row.get("soc_valid"))
-                    and finite(row.get("zendure_actual_power_w")) is not None):
-                stats["useful_rows"] += 1
+            row = normalize_sqlite_row(dict(item), backend)
+            power_valid = validflag(row.get("zendure_actual_power_valid")) and finite(row.get("zendure_actual_power_w")) is not None
+            if power_valid:
+                stats["valid_power_rows"] += 1
+                if usable_soc(row.get("soc_percent"), row.get("soc_valid")) is not None:
+                    stats["useful_rows"] += 1
+            if row.get("app_version") and row.get("build_id"):
+                stats["recorded_run_identity_available_rows"] += 1
             ts = int(row["ts_ms"])
             policy, config_index = config_for_time(ts, segments, config_index)
-            season = in_care_season(ts, policy) if policy and validflag(policy.get("known")) else None
-            enabled = validflag(policy.get("care_enabled")) if policy and policy.get("care_enabled") is not None else None
+            policy = known_policy(policy, row.get("config_control_hash"))
+            if policy:
+                row["config_provenance"] = "RECORDED_HASH_MATCH" if row.get("config_control_hash") else "KNOWN_TIMELINE_AT_SAMPLE"
+                row["config_control_hash"] = row.get("config_control_hash") or policy.get("config_control_hash")
+            season = in_care_season(ts, policy) if policy else None
+            enabled = recorded_flag(policy.get("care_enabled")) if policy else None
             extra = {"local_time": time_text(ts),
                      "care_enabled_hist": enabled if enabled is not None else "",
                      "care_r_hist": policy.get("care_r") if policy else "",
@@ -403,7 +610,7 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
             stats["coverage_end"] = ts
             day_key = datetime.fromtimestamp(ts / 1000, TZ).date().isoformat()
             d = daily[day_key]; d["sqlite_samples"] += 1
-            soc = finite(row.get("soc_percent")) if validflag(row.get("soc_valid")) else None
+            soc = usable_soc(row.get("soc_percent"), row.get("soc_valid"))
             if soc is not None:
                 d["soc_start"] = soc if d["soc_start"] is None else d["soc_start"]
                 d["soc_end"] = soc
@@ -415,12 +622,12 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
             if prev is not None:
                 last, last_ts, last_policy, last_enabled, last_season = prev
                 delta = (ts - last_ts) / 1000
-                if 0 < delta <= MAX_GAP_SECONDS:
+                if 0 < delta <= MAX_GAP_SECONDS and (backend != "V3_SCALED_RAW" or (last.get("run_id") is not None and last.get("run_id") == row.get("run_id"))):
                     prior_day = datetime.fromtimestamp(last_ts / 1000, TZ).date().isoformat()
                     x = daily[prior_day]
                     x["observed_interval_s"] += delta
                     x["modes_s"][str(last.get("mode") or "UNKNOWN")] += delta
-                    psoc = finite(last.get("soc_percent")) if validflag(last.get("soc_valid")) else None
+                    psoc = usable_soc(last.get("soc_percent"), last.get("soc_valid"))
                     if psoc is not None:
                         x["valid_soc_interval_s"] += delta
                         if last_enabled is True and last_season is True and last_policy is not None:
@@ -428,12 +635,13 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
                             n = finite(last_policy.get("care_n"))
                             e = finite(last_policy.get("care_e"))
                             x["care_eligible_observed_s"] += delta
-                            if floor is not None and psoc < floor:
-                                x["soc_below_r_s"] += delta
-                            if n is not None and psoc <= n:
-                                x["soc_at_or_below_n_s"] += delta
-                            if e is not None and psoc <= e:
-                                x["soc_at_or_below_e_s"] += delta
+                            for bound, key, below in ((floor, "soc_below_r_s", lambda a,b:a<b),
+                                                      (n, "soc_at_or_below_n_s", lambda a,b:a<=b),
+                                                      (e, "soc_at_or_below_e_s", lambda a,b:a<=b)):
+                                if bound is not None and 0 <= bound <= 100:
+                                    x[key + "_coverage_s"] = x.get(key + "_coverage_s", 0.) + delta
+                                    if below(psoc, bound):
+                                        x[key] += delta
                         elif last_enabled is None or last_season is None:
                             x["care_unknown_policy_s"] += delta
                     g = finite(last.get("grid_power_w")) if validflag(last.get("grid_valid")) else None
@@ -443,9 +651,10 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
                             x["observed_grid_import_kwh"] += g * delta / 3600000
                         else:
                             x["observed_grid_export_kwh"] += -g * delta / 3600000
-                    # Graph SQLite does not retain the V4 power-valid/fresh contract.
-                    p = finite(last.get("zendure_actual_power_w"))
+                    # Recorded graph validity is not independent V4 freshness.
+                    p = finite(last.get("zendure_actual_power_w")) if validflag(last.get("zendure_actual_power_valid")) else None
                     if p is not None:
+                        x["valid_power_interval_s"] += delta
                         if p >= 0:
                             x["observed_charge_kwh"] += p * delta / 3600000
                         else:
@@ -455,21 +664,34 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
             # Read-only provisional transition detection: graph values lack V4 power-validity.
             tgt = finite(row.get("zendure_target_power_w"))
             actual = finite(row.get("zendure_actual_power_w"))
+            # Preserve the legacy candidate-only observation when V2 has no
+            # validity flag at all; explicit invalidity and V3 unqualified
+            # samples may not establish even a neutrality candidate.
+            if not power_valid and not (backend == "V2_LEGACY_RAW" and "zendure_actual_power_valid" not in cols):
+                actual = None
             is_reserve = ("BATTERY_CARE_RESERVE" in reason or
                           ("BATTERY CARE" in reason and "RESERVE" in reason))
             if pending_reserve is not None:
                 elapsed = (ts - pending_reserve["request_ts_ms"]) / 1000
-                if elapsed > 30:
+                if backend == "V3_SCALED_RAW" and (row.get("run_id") is None or prev is None or prev[0].get("run_id") != row.get("run_id")):
+                    pending_reserve["outcome"] = "RUN_BOUNDARY_BEFORE_CONCLUSION"
+                    record_reserve(pending_reserve)
+                    pending_reserve = None
+                elif prev is not None and (ts - prev[1]) / 1000 > MAX_GAP_SECONDS:
+                    pending_reserve["outcome"] = "GAP_BEFORE_CONCLUSION"
+                    record_reserve(pending_reserve)
+                    pending_reserve = None
+                elif elapsed > 30:
                     pending_reserve["outcome"] = "NO_GRAPH_NEUTRALITY_WITHIN_30S"
                     pending_reserve["observed_ts_ms"] = ""
-                    reserve_candidates.append(pending_reserve)
+                    record_reserve(pending_reserve)
                     pending_reserve = None
                 elif actual is not None and abs(actual) <= 50:
                     pending_reserve["outcome"] = "GRAPH_NEUTRALITY_CANDIDATE"
                     pending_reserve["observed_ts_ms"] = ts
                     pending_reserve["elapsed_s"] = round(elapsed, 3)
                     pending_reserve["observed_actual_w"] = actual
-                    reserve_candidates.append(pending_reserve)
+                    record_reserve(pending_reserve)
                     pending_reserve = None
             if (pending_reserve is None and is_reserve and tgt is not None
                     and abs(tgt) <= 25 and actual is not None and actual < -50):
@@ -484,7 +706,7 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
         warnings.append("SQLITE_CORE_DATA_EMPTY: graph daily statistics NOT_EVALUABLE; V4 fallback required")
     if pending_reserve is not None:
         pending_reserve["outcome"] = "WINDOW_ENDED_BEFORE_CONCLUSION"
-        reserve_candidates.append(pending_reserve)
+        record_reserve(pending_reserve)
     with reserve_path.open("w", newline="", encoding="utf-8") as handle:
         cols = ("request_ts_ms", "request_local", "request_soc", "request_target_w",
                 "request_actual_w", "observed_ts_ms", "elapsed_s", "observed_actual_w", "outcome")
@@ -492,10 +714,11 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
         writer.writeheader()
         writer.writerows(reserve_candidates)
     stats["reserve_graph_candidates"] = dict(Counter(x["outcome"] for x in reserve_candidates))
-    keys = ["date", "sqlite_samples", "observed_interval_s", "valid_soc_interval_s",
+    keys = ["date", "source", "sqlite_samples", "observed_interval_s", "valid_soc_interval_s",
             "valid_grid_interval_s", "valid_power_interval_s", "soc_start", "soc_end", "soc_min", "soc_max",
             "care_eligible_observed_s", "care_unknown_policy_s", "soc_below_r_s",
             "soc_at_or_below_n_s", "soc_at_or_below_e_s", "care_limit_samples",
+            "soc_below_r_s_coverage_s", "soc_at_or_below_n_s_coverage_s", "soc_at_or_below_e_s_coverage_s",
             "observed_charge_kwh", "observed_discharge_kwh", "observed_grid_import_kwh",
             "observed_grid_export_kwh", "normalization_gaps", "modes_seconds_json"]
     with daily_path.open("w", newline="", encoding="utf-8") as handle:
@@ -505,8 +728,9 @@ def export_sqlite(conn, dest, daily_path, reserve_path, segments, start_ms, end_
             d = daily[day]
             row = {"date": day, **{k: round(v, 4) if isinstance(v, float) else v
                                     for k, v in d.items() if k != "modes_s"}}
+            row["source"] = backend
             row["modes_seconds_json"] = json.dumps(d["modes_s"], sort_keys=True)
-            writer.writerow({k: row.get(k, "") for k in keys})
+            writer.writerow({k: nullable_daily(row, d).get(k, "") for k in keys})
     return stats, daily
 
 
@@ -531,16 +755,16 @@ def export_v4_daily(v4_path, daily_path, segments, warnings):
             d = daily[day]
             d["sqlite_samples"] = 0
             d["v4_samples"] = d.get("v4_samples", 0) + 1
-            soc = (finite(row.get("zendure_soc_percent"))
-                   if validflag(row.get("zendure_soc_valid")) and validflag(row.get("zendure_soc_fresh")) else None)
+            soc = usable_soc(row.get("zendure_soc_percent"), row.get("zendure_soc_valid")) if validflag(row.get("zendure_soc_fresh")) else None
             if soc is not None:
                 d["soc_start"] = soc if d["soc_start"] is None else d["soc_start"]
                 d["soc_end"] = soc
                 d["soc_min"] = soc if d["soc_min"] is None else min(soc, d["soc_min"])
                 d["soc_max"] = soc if d["soc_max"] is None else max(soc, d["soc_max"])
             policy, index = config_for_time(ts, segments, index)
-            in_season = in_care_season(ts, policy) if policy and validflag(policy.get("known")) else None
-            enabled = validflag(policy.get("care_enabled")) if policy and policy.get("care_enabled") is not None else None
+            policy = known_policy(policy, row.get("config_control_hash"))
+            in_season = in_care_season(ts, policy) if policy else None
+            enabled = recorded_flag(policy.get("care_enabled")) if policy else None
             if prev is not None:
                 last, last_ts, last_policy, last_season, last_enabled = prev
                 dt = (ts - last_ts)/1000.0
@@ -549,8 +773,7 @@ def export_v4_daily(v4_path, daily_path, segments, warnings):
                     x = daily[old_day]
                     x["observed_interval_s"] += dt
                     x["modes_s"][str(last.get("operating_mode") or "UNKNOWN")] += dt
-                    old_soc = (finite(last.get("zendure_soc_percent")) if
-                               validflag(last.get("zendure_soc_valid")) and validflag(last.get("zendure_soc_fresh")) else None)
+                    old_soc = usable_soc(last.get("zendure_soc_percent"), last.get("zendure_soc_valid")) if validflag(last.get("zendure_soc_fresh")) else None
                     if old_soc is not None:
                         x["valid_soc_interval_s"] += dt
                         if last_enabled is True and last_season is True and last_policy is not None:
@@ -559,8 +782,10 @@ def export_v4_daily(v4_path, daily_path, segments, warnings):
                                                            ("care_n", "soc_at_or_below_n_s", lambda a,b:a<=b),
                                                            ("care_e", "soc_at_or_below_e_s", lambda a,b:a<=b)):
                                 bound = finite(last_policy.get(field))
-                                if bound is not None and comparator(old_soc, bound):
-                                    x[key] += dt
+                                if bound is not None and 0 <= bound <= 100:
+                                    x[key + "_coverage_s"] = x.get(key + "_coverage_s", 0.) + dt
+                                    if comparator(old_soc, bound):
+                                        x[key] += dt
                         elif last_enabled is None or last_season is None:
                             x["care_unknown_policy_s"] += dt
                     g = (finite(last.get("grid_power_w")) if
@@ -580,6 +805,7 @@ def export_v4_daily(v4_path, daily_path, segments, warnings):
             "valid_grid_interval_s", "valid_power_interval_s", "soc_start", "soc_end", "soc_min", "soc_max",
             "care_eligible_observed_s", "care_unknown_policy_s", "soc_below_r_s",
             "soc_at_or_below_n_s", "soc_at_or_below_e_s", "care_limit_samples",
+            "soc_below_r_s_coverage_s", "soc_at_or_below_n_s_coverage_s", "soc_at_or_below_e_s_coverage_s",
             "observed_charge_kwh", "observed_discharge_kwh", "observed_grid_import_kwh",
             "observed_grid_export_kwh", "normalization_gaps", "modes_seconds_json"]
     with daily_path.open("w", newline="", encoding="utf-8") as out:
@@ -587,13 +813,8 @@ def export_v4_daily(v4_path, daily_path, segments, warnings):
         for day in sorted(daily):
             d = daily[day]
             result = {k: (round(v, 5) if isinstance(v, float) else v) for k,v in d.items() if k!='modes_s'}
-            # Lack of valid data is UNKNOWN, never zero energy inferred from absent readings.
-            if not d["valid_grid_interval_s"]:
-                result["observed_grid_import_kwh"] = result["observed_grid_export_kwh"] = ""
-            if not d.get("valid_power_interval_s"):
-                result["observed_charge_kwh"] = result["observed_discharge_kwh"] = ""
-            if not d["valid_soc_interval_s"]:
-                result["soc_below_r_s"] = result["soc_at_or_below_n_s"] = result["soc_at_or_below_e_s"] = ""
+            result["date"] = day
+            nullable_daily(result, d)
             result["modes_seconds_json"] = json.dumps(d["modes_s"], sort_keys=True)
             result["source"] = "V4_VALID_FRESH"
             result["v4_samples"] = d.get("v4_samples",0)
@@ -719,7 +940,8 @@ def main(argv=None):
                                if stage_counts.get("EMERGENCY_REQUESTED", 0) else "NOT_EVALUABLE_NO_STAGE_EVENT"),
     }
     report = {
-        "format": FORMAT, "controller_expected": "V18.0.0 / v18.0.0-20261027",
+        "format": FORMAT, "controller_expected": None,
+        "controller_identity_source": "Graph run app_version/build_id where recorded; V4 header does not encode build identity",
         "created_local": now.isoformat(), "window_start_local": start.isoformat(),
         "window_end_exclusive_local": end.isoformat(), "window_hours": round((end_ms-start_ms)/3600000, 4),
         "read_only": True, "network_calls": 0, "mqtt_publishes": 0,
@@ -734,9 +956,12 @@ def main(argv=None):
         "warnings": sorted(set(warnings)),
         "limits": {"max_v4_rows_exported": MAX_V4_ROWS, "max_sqlite_rows_exported": MAX_SQLITE_ROWS,
                    "max_v4_files": MAX_FILES, "max_v4_scanned_bytes": MAX_SCAN_BYTES,
-                   "max_integrated_gap_s": MAX_GAP_SECONDS},
+                   "max_integrated_gap_s": MAX_GAP_SECONDS, "max_config_segments": MAX_CONFIG_SEGMENTS,
+                   "max_reserve_candidates": MAX_EVENTS},
         "interpretation": [
-            "SQLite graph AC power lacks independent V4 valid/fresh flag: kWh are estimates, not validated physics.",
+            "SQLite Graph V3 values use tenths and recorded Quality-Flags; V2 uses native values and explicit validity if available. Graph kWh are estimates, not independently fresh V4 or validated physics.",
+            "A missing Quality-Flag bit means validity is not confirmed, not necessarily explicitly invalid. Missing raw values stay NULL; only valid observed intervals contribute to energy.",
+            "Graph run version/build is recorded per raw row where available. No current installed version is extrapolated to history.",
             "Daily observed durations exclude >15s gaps, are not whole-day uptime.",
             "Historical care policy UNKNOWN unless backed by known graph_config_timeline segments.",
             "Care stage events and sent commands prove requests, never independently prove physical effect.",

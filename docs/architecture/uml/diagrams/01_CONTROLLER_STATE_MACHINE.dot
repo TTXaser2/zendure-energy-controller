@@ -1,9 +1,9 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="01 — V18.3.0: Betriebszustände und Zyklusdispatch", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="01 — V18.4.3: Betriebszustände und Zyklusdispatch", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
- start [label="Zyklus / aktuelle Konfiguration",shape=ellipse]; gate [label="control_allowed?",shape=diamond]; passive [label="CONFIG_RECOVERY_PREFLIGHT\ncurrent_mode = startup_mode\npassive Telemetrie; kein Command"]; dispatch [label="Runtime-/Quellengates + Betriebswahl\nDetails: Blatt 02",shape=diamond]; safe [label="SAFE_STATE\n0-W-Neutralisierung angefordert\nFehlerstatus, keine Wirkungsbestätigung",fillcolor="#ffe9e5"];
+ start [label="Zyklus / aktuelle Konfiguration",shape=ellipse]; gate [label="control_allowed?",shape=diamond]; passive [label="CONFIG_RECOVERY_PREFLIGHT\ncurrent_mode = startup_mode\npassive Telemetrie; kein Command"]; dispatch [label="Runtime-/Quellengates + Betriebswahl\nSchutzbedarf separat beobachtet\nDetails: Blatt 02",shape=diamond]; safe [label="SAFE_STATE\n0-W-Neutralisierung angefordert\nFehlerstatus, keine Wirkungsbestätigung",fillcolor="#ffe9e5"];
  manual [label="Manual: STOP_HOLD\noder FIXED_CHARGE / FIXED_DISCHARGE\nSOC- und lokale Zielgrenzen"];
  night [label="NIGHT_DISCHARGE\noberhalb effektiver Stop-Grenze\nReserve erreicht: ggf. 0 W, dann AUTO"];
  auto [label="AUTO: Care-/Grid-/Harvest-Arbitration\nHOLD kann bisheriges Target halten"];
@@ -17,5 +17,5 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  auto->charge[label="Ladepfad"];auto->discharge[label="Entladepfad"];auto->hold[label="Grenze / Totband"];
  charge->rampc[label="Ladeabbau"];discharge->rampd[label="Entladeabbau"];rampc->hold[label="0"];rampd->hold[label="0"];
  passive->next;safe->next;manual->next;night->next;charge->next;discharge->next;rampc->next;rampd->next;hold->next;
- note [shape=note,fillcolor="#e9f4eb",label="Harvest, Fast O, Care-Stage und Cross-Charge sind keine neuen current_mode-Werte.\nSTOP/Safety und Command-Gates bleiben wirksam.\nNacht-Care-R: SAFE_STATE→HOLD nur mit neutralem Readback und frischer Istleistung innerhalb ±30 W.\nFeldfreigabe offen; Zustand ≠ Publish ≠ physische Wirkung."];next->note[style=dashed,arrowhead=none];
+ note [shape=note,fillcolor="#e9f4eb",label="Harvest, Fast O, Care-Stage und Cross-Charge sind keine neuen current_mode-Werte.\nSTOP/Safety und Command-Gates bleiben wirksam.\nNacht-Care-R: SAFE_STATE→HOLD nur mit neutralem Readback und frischer Istleistung innerhalb ±30 W.\nMQTT-Schreibverlust: Bedarf offen, Steuerfähigkeit fehlt.\nHTTP nur Lesepfad; Zustand ≠ Publish ≠ physische Wirkung."];next->note[style=dashed,arrowhead=none];
 }

@@ -49,11 +49,16 @@ class CommandReadbackEvidence:
         self._device = None
         self._generations = {'MQTT': 0, 'HTTP': None}
         self._records = {}
+        # A credible zero restriction survives missing data/reconnect within
+        # the same bound device. Only newer qualified positive evidence
+        # resolves it; this is in-memory observation, not an authorization.
+        self._cap_zero_receipts = {}
 
     def bind(self, device, http_generation=None):
         device = device if isinstance(device, str) and device.strip() else None
         if device != self._device:
             self._records.clear()
+            self._cap_zero_receipts.clear()
             self._device = device
         if http_generation is not None and http_generation != self._generations['HTTP']:
             self.invalidate('HTTP')
@@ -82,9 +87,12 @@ class CommandReadbackEvidence:
             return False  # retain cannot replace or refresh an independent live sample
         if old is not None and monotonic <= old.received_monotonic:
             return False  # late or equal receipt cannot replace newer evidence
+        admitted_value = evidence_value(key, raw, normalized)
         self._records[key, source] = Observation(
-            evidence_value(key, raw, normalized), epoch, monotonic,
+            admitted_value, epoch, monotonic,
             generation, bool(retained), True)
+        if key in ('chargeMaxLimit', 'inverseMaxPower') and admitted_value == 0 and not retained:
+            self._cap_zero_receipts[key] = max(monotonic, self._cap_zero_receipts.get(key, monotonic))
         return True
 
     def _fresh(self, source, obs, now_monotonic, max_age_s):
@@ -119,6 +127,47 @@ class CommandReadbackEvidence:
         if obs is None or obs.value != value or obs.received_epoch != epoch:
             return 'NOT_CURRENT_OR_UNBOUND'
         return 'CURRENT'
+
+    def qualified_selected_receipt(self, key, source, value, epoch, now_monotonic, max_age_s):
+        """Return the original immutable observation, never a refreshed cache time."""
+        if self.qualify_selected(key, source, value, epoch, now_monotonic, max_age_s) != 'CURRENT':
+            return None
+        return self._records.get((key, source))
+
+    def cap_disposition(self, key, source, value, epoch, now_monotonic, max_age_s):
+        """Directional optional cap evidence, never a permission on its own.
+
+        A credible zero is conservatively blocking pending model qualification.
+        An absent optional cap is not zero. Retain the former conservative
+        positive clamp even if its evidence ages; do not call it current.
+        """
+        if key not in ('chargeMaxLimit', 'inverseMaxPower'):
+            raise ValueError('not a directional cap')
+        fresh = {s: o for s in SOURCES
+                 if (o := self._records.get((key, s))) is not None
+                 and self._fresh(s, o, now_monotonic, max_age_s)}
+        if len(fresh) == 2 and fresh['MQTT'].value != fresh['HTTP'].value:
+            return {'state': 'CAP_CONFLICT', 'bound_w': 0, 'blocking': True}
+        if any(o.value == 0 for o in fresh.values()):
+            return {'state': 'CAP_ZERO_UNQUALIFIED', 'bound_w': 0, 'blocking': True}
+        selected = fresh.get(source)
+        zero_receipt = self._cap_zero_receipts.get(key)
+        if (selected is not None and type(value) is int and value > 0
+                and selected.value == value and selected.received_epoch == epoch
+                and (zero_receipt is None or selected.received_monotonic > zero_receipt)):
+            self._cap_zero_receipts.pop(key, None)
+            return {'state': 'CAP_CURRENT_POSITIVE', 'bound_w': value, 'blocking': False}
+        # A stale/omitted previously observed zero is not evidence that the
+        # restriction was lifted. A pre-zero positive cache cannot resolve it.
+        if zero_receipt is not None or (type(value) is int and value == 0):
+            return {'state': 'CAP_LAST_KNOWN_ZERO_UNRESOLVED', 'bound_w': 0, 'blocking': True}
+        # Unknown optional cap: no new authority from a stale property. A
+        # positive observed bound can only restrict the pre-existing fallback.
+        bounds = [o.value for o in fresh.values() if type(o.value) is int and o.value > 0]
+        if type(value) is int and value > 0:
+            bounds.append(value)
+        return {'state': 'CAP_UNKNOWN_CONSERVATIVE_BOUND' if bounds else 'CAP_UNKNOWN_OPTIONAL',
+                'bound_w': min(bounds) if bounds else None, 'blocking': False}
 
     def snapshot(self, now_monotonic, max_age_s):
         properties = {}

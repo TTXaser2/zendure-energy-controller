@@ -404,6 +404,8 @@ RESYNC_STATUS_KEYS = (
     "command_resync_suppressed_reason", "command_effect_state_category",
     "command_effect_state_reason", "command_effect_confirmed", "command_effect_confirmed_reason",
     "mqtt_commands_sent", "loop_counter",
+    "protection_demand_observation", "protection_execution_observation", "protection_incident_persistence", "protection_history_gap",
+    "command_unresolved_persistence", "command_continuity_arm_failed",
 )
 
 
@@ -411,6 +413,16 @@ def project_resync_status(data):
     if not isinstance(data, dict):
         raise ValueError("INVALID_STATUS_SHAPE")
     row = {key: data.get(key) for key in RESYNC_STATUS_KEYS}
+    if type(row.get("protection_history_gap")) is not bool:
+        row["protection_history_gap"] = None
+    # The SOC sample id is a process-local receipt identifier. Historical
+    # diagnosis needs the observed demand, not that identifier or any permit.
+    demand = row.get("protection_demand_observation")
+    row["protection_demand_observation"] = ({key: demand.get(key) for key in (
+        "cycle_id", "observed_epoch", "configuration_usable", "mode", "soc", "soc_limit_state",
+        "care_threshold_need", "care_episode_need", "manual_demand", "manual_requested_signed_w",
+        "manual_target_soc", "manual_config_bounded_signed_w", "manual_reason")}
+        if isinstance(demand, dict) else None)
     # Keep the controller-cycle classification for provenance. This additive
     # tri-state describes critical live evidence at the sampled status time,
     # not at archive time, and is neither stable recovery nor command authority.
@@ -465,6 +477,15 @@ def collect(args: argparse.Namespace) -> Path:
             write_text(work/'installer.log', redact_text(log_text, secret_values))
         except Exception as exc:
             write_text(work/'installer_log_copy_error.txt', f'{type(exc).__name__}: {exc}')
+    # Collect the explicit verifier report before rollback/cleanup. It is also
+    # covered by the same JSON redaction and private archive boundary as logs.
+    manifest_report = getattr(args, 'manifest_report', '')
+    if manifest_report and Path(manifest_report).is_file():
+        try:
+            report = json.loads(Path(manifest_report).read_text(encoding='utf-8'))
+            (work/'manifest_failure.json').write_text(json.dumps(report, indent=2, sort_keys=True)+'\n', encoding='utf-8')
+        except (OSError, ValueError, RecursionError) as exc:
+            write_text(work/'manifest_failure_capture_error.txt', type(exc).__name__)
     version_path=Path(args.target)/'version.py'
     (work/'installed_identity.json').write_text(json.dumps(read_identity(version_path),indent=2,sort_keys=True)+'\n',encoding='utf-8')
     (work/'package_identity.json').write_text(json.dumps(read_identity(PACKAGE_ROOT/'version.py'),indent=2,sort_keys=True)+'\n',encoding='utf-8')
@@ -521,6 +542,9 @@ def publish_resync_archive(work: Path, archive: Path) -> Path:
         temp.unlink(missing_ok=True)
     return archive
 
+
+ROLLBACK_OBSERVATION_SECONDS = 90
+ROLLBACK_RETRY_INTERVAL_SECONDS = 1
 
 ROLLBACK_UNITS = ("zendure-controller.service", "zendure-replay.service", "zendure-status-preview.service")
 
@@ -605,18 +629,26 @@ def capture_post_rollback(args):
     installed = read_identity(target / "version.py")
     endpoint = effective_local_web_endpoint(target=str(target))
     snapshots = {}
-    # The shell also enforces a hard overall deadline. Retry only observations,
-    # never service starts or writes. A previously inactive controller is not
-    # started merely to test it; a fresh rollback has no previous runtime.
-    if args.install_mode == "SUPPORTED_UPDATE" and before_active[ROLLBACK_UNITS[0]]:
-        for attempt in range(3):
+    attempts = 0
+    started = time.monotonic()
+    deadline = started + ROLLBACK_OBSERVATION_SECONDS
+    # The shell additionally bounds the whole capture (including redaction).
+    # Do not delay a failed restore or safety hold; only observe an actually
+    # restored prior runtime. A valid degraded snapshot remains a warning.
+    if (args.rollback_exit_code == 0 and args.install_mode == "SUPPORTED_UPDATE"
+            and before_active[ROLLBACK_UNITS[0]] and _rollback_identity_matches(installed, expected)):
+        while time.monotonic() < deadline:
+            attempts += 1
             snapshots = _rollback_runtime_snapshot(endpoint["base_url"])
             health, ready = snapshots.get("health", {}), snapshots.get("ready", {})
             if (_rollback_identity_matches(health, expected) and health.get("alive") is True
                     and _rollback_identity_matches(ready, expected) and type(ready.get("ready")) is bool):
                 break
-            if attempt < 2:
-                time.sleep(1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(ROLLBACK_RETRY_INTERVAL_SECONDS, remaining))
+    observation_elapsed = time.monotonic() - started
     services = _rollback_service_states()
     result, reason = rollback_verification(args.install_mode, args.rollback_exit_code, target.exists() or target.is_symlink(), expected, installed, before_active, services, snapshots)
     report = {"format": "ZEC_POST_ROLLBACK_DIAGNOSTICS_V1", "verification": result, "reason": reason,
@@ -626,7 +658,10 @@ def capture_post_rollback(args):
               "previous_service_activity": before_active, "observed_service_states": services,
               "local_web_endpoint": endpoint, "recorded_epoch_s": time.time(),
               "runtime_readiness_verified": result == "ROLLBACK_VERIFIED" and args.install_mode == "SUPPORTED_UPDATE",
-              "automatic_repairs_performed": False}
+              "automatic_repairs_performed": False,
+              "runtime_observation_attempts": attempts,
+              "runtime_observation_budget_seconds": ROLLBACK_OBSERVATION_SECONDS,
+              "runtime_observation_elapsed_seconds": round(observation_elapsed, 3)}
     with tempfile.TemporaryDirectory(prefix=".zec-post-rollback-", dir=work.parent) as temp:
         staged = Path(temp)
         for name, value in (("verification", report), *snapshots.items()):
@@ -682,6 +717,7 @@ def main(argv: Optional[Sequence[str]]=None) -> int:
     c.add_argument('--target',default='/opt/zendure-controller')
     c.add_argument('--config',default='/opt/zendure-controller/config.json')
     c.add_argument('--install-log',default='')
+    c.add_argument('--manifest-report',default='')
     c.add_argument('--since-epoch',default='')
     c.add_argument('--stage',default='manual_support')
     c.add_argument('--error-code',default='')

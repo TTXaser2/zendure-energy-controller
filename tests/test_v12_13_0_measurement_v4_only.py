@@ -13,6 +13,7 @@ from unittest.mock import patch
 import version
 from config_manager import DEFAULT_CONFIG, validate_config
 from csv_logger import GRAPH_EXPORT_SCHEMA, CsvRotatingLogger, measurement_schema_version, rows_to_csv
+from measurement_v4_contract import V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER
 from measurement_v4_contract import (
     EXTENDED_HEADER,
     MEASUREMENT_SCHEMA_NAME,
@@ -148,10 +149,10 @@ class V12130MeasurementV4OnlyTests(unittest.TestCase):
         self.assertEqual("ZEC-GRAPH-EXPORT-V1", row["schema"])
 
     def test_v4_current_header_allows_additive_fields_without_changing_legacy_contract(self):
-        self.assertEqual(278, len(STANDARD_HEADER))
-        self.assertEqual(281, len(EXTENDED_HEADER))
-        self.assertEqual("c68c9a10bd0fc5c362b2ecaa41c8807b09c873a21e018e453a736a44e4031c1f", hashlib.sha256(";".join(STANDARD_HEADER).encode()).hexdigest())
-        self.assertEqual("77afa735ef95de0303ff892e2b48e8ce08e3e8e447ed6aa0ad05c2616239466c", hashlib.sha256(";".join(EXTENDED_HEADER).encode()).hexdigest())
+        self.assertEqual(278, len(V18_3_STANDARD_HEADER))
+        self.assertEqual(281, len(V18_3_EXTENDED_HEADER))
+        self.assertEqual("c68c9a10bd0fc5c362b2ecaa41c8807b09c873a21e018e453a736a44e4031c1f", hashlib.sha256(";".join(V18_3_STANDARD_HEADER).encode()).hexdigest())
+        self.assertEqual("77afa735ef95de0303ff892e2b48e8ce08e3e8e447ed6aa0ad05c2616239466c", hashlib.sha256(";".join(V18_3_EXTENDED_HEADER).encode()).hexdigest())
 
     def test_off_mode_creates_no_csv(self):
         with tempfile.TemporaryDirectory() as tmp:

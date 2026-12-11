@@ -433,7 +433,17 @@ if [[ $WITH_FAST_CAPTURE_REPORT -eq 1 ]]; then
         [[ -f zec_measurement_manifest.json ]] && FAST_ARGS+=(--manifest zec_measurement_manifest.json)
         [[ -f zec_config_snapshots.json ]] && FAST_ARGS+=(--config-snapshots zec_config_snapshots.json)
         FAST_ARGS+=("${FAST_CSV[@]}")
-        "${FAST_ARGS[@]}" || warn "Fast Capture report returned FAIL; raw evidence remains in package"
+        if command -v ionice >/dev/null 2>&1; then
+          FAST_ARGS=(ionice -c3 "${FAST_ARGS[@]}")
+        fi
+        if command -v nice >/dev/null 2>&1; then
+          FAST_ARGS=(nice -n 15 "${FAST_ARGS[@]}")
+        fi
+        if command -v timeout >/dev/null 2>&1; then
+          timeout --kill-after=5s 120s "${FAST_ARGS[@]}" || warn "Fast Capture report rejected input or timed out; raw evidence remains in package"
+        else
+          warn "timeout command not found; skipping Fast Capture report to protect the Pi"
+        fi
       fi
     )
   else

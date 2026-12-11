@@ -132,7 +132,7 @@ class V1291StabilizationTests(unittest.TestCase):
 
     def test_update_script_cleans_stale_tests_but_not_v2_logs(self):
         script = (Path(__file__).resolve().parents[1] / "tools" / "install_zendure_controller.sh").read_text(encoding="utf-8")
-        self.assertIn("rsync -a --delete", script)
+        self.assertIn("rsync -a --checksum --delete", script)
         self.assertIn("--exclude 'logs/'", script)
         self.assertIn("--exclude '*.sqlite3'", script)
         self.assertIn("rollback_update", script)

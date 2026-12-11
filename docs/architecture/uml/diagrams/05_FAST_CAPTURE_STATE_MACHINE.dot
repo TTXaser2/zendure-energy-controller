@@ -1,10 +1,10 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="05 — V18.3.0: Fast Capture A400/R100", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="05 — V18.4.3: Fast Capture A400/R100", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
  entry [label="B isoliert, Modus off / shadow / active\nVerlassen von active mit O>0: Return-to-Baseline pending"];
- gates [label="Mode on + Primary/Harvest/CC enabled\nGrid/Primary/SOC/AC gültig und frisch, SOC < MAX\nCommand ready, Import ≤ 100 W, Limits > 0?",shape=diamond]; zero [label="Force-zero: O=0; return B\nContinuity reset bei harten Guards",fillcolor="#ffe9e5"];
+ gates [label="Mode on + Primary/Harvest/CC enabled\nGrid/Primary/SOC/AC gültig und frisch, SOC < MAX\nCommand ready, Import ≤ 100 W, Limits > 0?\nGemeinsame aktive Command-Safety separat",shape=diamond]; zero [label="Force-zero: O=0; return B\nContinuity reset bei harten Guards",fillcolor="#ffe9e5"];
  token [label="Vollständiges Grid/Primary/SOC/AC-Token-Tupel\nNur bei Änderung: monotonic Δt\nGap >10 s oder Δt≤0 nach erstem Sample: Reset"];
  release [label="E_eff <100 W + vorher bewiesener Branch + O>0?",shape=diamond]; r [label="CONTROLLED_RELEASE_NO_EXPORT\nBranch behalten, desired O=0\nR100 bei distinkter Beobachtung"];
  full [label="FULL_IDLE bestätigt?\nSOC ≥99%, |Primary P| ≤100 W, E_eff ≥100 W\n15 s distinkte Beobachtungen",shape=diamond]; f [label="FULL_IDLE: desired O = E_eff"];
@@ -13,5 +13,5 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  head [label="E_eff = effective_export (valid)\nHeadroom = max(0, ZendureLimit−B)\nO_desired begrenzen; A400 / R100 nur bei neuem Token\nErstes Sample/Gap: O=0; sonst altes O ohne neues Token"];
  out [label="Combined = min(Limit, B+O)\nshadow → B; active → Combined\nCross-Charge prüft danach erneut (Blatt 06)",fillcolor="#e9f4eb"];
  entry->gates;gates->zero[label="nein / off"];gates->token[label="ja"];token->release;release->r[label="ja"];release->full[label="nein"];full->f[label="ja"];full->near[label="nein"];near->n[label="ja"];near->unk[label="nein"];r->head;f->head;n->head;head->out;
- note [shape=note,fillcolor="#fff4dc",label="Care-PV-Absolutziel > B: Fast wird vor dem Step auf 0 gesetzt.\nDevice-Limit: frischer positiver gebundener Cap begrenzt Config-Limit; sonst Config-Limit.\nFast ist keine Betriebsart und kein Beleg physischer Ladeleistung."];out->note[style=dashed,arrowhead=none];
+ note [shape=note,fillcolor="#fff4dc",label="Care-PV-Absolutziel > B: Fast wird vor dem Step auf 0 gesetzt.\nDevice-Limit: glaubwürdige Null oder Konflikt sperrt; frischer positiver Cap begrenzt Config-Limit.\nUnbekannter optionaler Cap: Config-Limit, keine eigenständige Command-Freigabe.\nFast ist keine Betriebsart und kein Beleg physischer Ladeleistung."];out->note[style=dashed,arrowhead=none];
 }

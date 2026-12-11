@@ -31,7 +31,10 @@ def setup(*, preferred_http=True, rc=0, grid=444, level=66):
     worker = f.ZendureLocalApiWorker(f.ScriptedClient([report]),cfg)
     state=ControllerState()
     c,s,cfg,events=f.Rc18AsyncLocalApiTests().make_controller_with_worker(worker,cfg,state)
-    b=MqttBridge(s,lambda:cfg,NoopLogger()); c.mqtt=b
+    # Model the production single effective ConfigManager. The old fixture
+    # kept a second config dictionary, including a different journal path.
+    cfg=c.config_manager.get()
+    b=MqttBridge(s,c.config_manager.get,NoopLogger()); c.mqtt=b
     b.client=Mock(); b.client.publish.return_value=SimpleNamespace(rc=rc)
     b.start(); b.on_connect(b.client,None,None,0)
     return c,s,cfg,events,b,report
@@ -76,9 +79,10 @@ def test_http_current_without_critical_mqtt_is_not_effect_or_new_owner(rc):
     calls=accepted_calls(b); assert calls and all(t in {b.topics()[k] for k in ('smart_mode','ac_mode','input_limit','output_limit')} and not retain for t,_,retain in calls)
     assert s.mqtt_commands_sent==(len(calls) if rc==0 else 0)
     assert len(b.last_published_values)==(len({x[0] for x in calls}) if rc==0 else 0)
-    assert s.command_effect_category=='COMMAND_TELEMETRY_UNCERTAIN' and not s.command_effect_confirmed
+    expected_effect='COMMAND_TELEMETRY_UNCERTAIN' if rc==0 else 'COMMAND_WRITE_UNRESOLVED'
+    assert s.command_effect_category==expected_effect and not s.command_effect_confirmed
     assert s.current_mode=='HOLD'
-    diag=view_payload(cfg,s.snapshot())['diag'];assert diag['effect_raw']=='COMMAND_TELEMETRY_UNCERTAIN' and diag['effect_tone']!='ok'
+    diag=view_payload(cfg,s.snapshot())['diag'];assert diag['effect_raw']==expected_effect and diag['effect_tone']!='ok'
 
 
 def test_fallback_only_prefers_mqtt_soc_ac_but_exposes_http_readback_source():
@@ -150,7 +154,8 @@ def test_actual_auto_cycle_http_current_mqtt_critical_stale_is_not_fake_safe_sta
     c.run_once(cfg);s.update_data_validity_model(cfg);c.update_command_effect_monitor(cfg)
     assert s.current_mode=='HOLD' and s.soc_valid and s.actual_zendure_power_valid
     assert not s.zendure_mqtt_live_confirmed and not s.command_effect_confirmed
-    assert s.command_effect_category=='COMMAND_TELEMETRY_UNCERTAIN'
+    assert s.command_effect_category=='COMMAND_WRITE_UNRESOLVED'
+    assert s.has_unresolved_write
     assert s.mqtt_commands_sent==0
 
 

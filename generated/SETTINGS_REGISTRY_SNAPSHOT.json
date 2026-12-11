@@ -7214,7 +7214,7 @@
       ],
       "editability": "editable",
       "help": {
-        "extended": "Für eine verlässliche Command-Rückmeldung muss ZEC den vollständigen Gerätezustand aus Betriebsart und Lade-/Entladegrenzen aktuell kennen. Diese Zeit legt fest, wann solche Readbackwerte zu alt werden, um eine neue Zustandsbestätigung zu behaupten. Sie unterscheidet sich vom SOC- und Istleistungsalter und erlaubt weder neue Geräteschreibbefehle noch eine Umgehung des Single-Owner-Schutzes.",
+        "extended": "Für eine verlässliche Command-Rückmeldung muss ZEC den vollständigen Gerätezustand aus Betriebsart und Lade-/Entladegrenzen aktuell kennen. Diese Zeit legt fest, wann solche Readbackwerte zu alt werden, um eine neue Zustandsbestätigung zu behaupten. Sie unterscheidet sich vom SOC- und Istleistungsalter. Rückmeldungen aus einer erlaubten lokalen API müssen ebenfalls zum Gerät, zum aktuellen Auftrag und zum jeweiligen Nachweis passen. Ein abgelaufenes Zeitfenster oder eine neutrale Rückmeldung allein gibt einen unklaren früheren Schreibversuch nicht frei. Die Einstellung erlaubt keine neuen Schreibpfade.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 11,
@@ -12172,7 +12172,7 @@
       ],
       "editability": "editable",
       "help": {
-        "extended": "Damit darf ZEC die lesende lokale Zendure-API zusätzlich für SOC, Istleistung und gegebenenfalls Temperatur heranziehen. Welche Quelle Vorrang hat, regelt der separate Nur-Fallback-Schalter; MQTT bleibt der autorisierte Kommando-Transport. Eine API-Abfrage allein ist kein Nachweis neuer Gerätedaten und nicht jede lokale Quelle muss sekündlich liefern.",
+        "extended": "Damit darf ZEC die lesende lokale Zendure-API zusätzlich für SOC, Istleistung, gegebenenfalls Temperatur und qualifizierte Rückmeldungen zum Gerätezustand heranziehen. Die Quellenwahl erfolgt nach der getrennten Fallback-Regel und den jeweiligen Aktualitäts- und Gültigkeitsprüfungen. Auch bei frischen lokalen Daten benötigt ZEC weiterhin einen nutzbaren MQTT-Steuerpfad. Die Einstellung erlaubt keine HTTP-Schreibbefehle und bestätigt weder die Wirkung eines Befehls noch die Erreichung eines Schutzziels.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 12,

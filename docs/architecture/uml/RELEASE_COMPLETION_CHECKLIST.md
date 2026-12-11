@@ -24,3 +24,8 @@
 **Update 22.10.2026:** 22/22 DOT-Source- und Visualreviews durchgeführt; Beleg `SOURCE_REVIEW_V17_1_3.md`; diese Checkliste beschreibt historisch die damaligen Reviewpflichten, nicht erneut offene UML-Einzelreviews. Die vollständige Release-QA und Fresh-extract-Abnahme bleiben unverändert zwingend.
 
 **V18.3.0-Nachtrag CP201:** 26/26 Source-/Bildreviews abgeschlossen (Assistent; kein unabhängiges menschliches Audit), vollständiger `DOC_UML_RELEASE_GATE=PASS` am CP201. Obige historische Statusangaben sind nicht aktuelle PENDINGS. Finale Fresh-Extract-, Source-, Dokumentations-, Installer- und Release-QA bleiben offen.
+
+**V18.4.0-Nachtrag CP369:** 26/26 Atlasblätter im aktuellen Delta fachlich und visuell geprüft. Reviewdetails und Grenzen in SOURCE_AND_VISUAL_REVIEW.md. Software bleibt RELEASE_HOLD; vollständige fachliche Produktabnahme und finale Regression/Paketierung weiterhin offen.
+
+
+CP392: V18.4.3 gegenüber V18.4.2 – alle 26 Diagrammsemantiken REVIEWED_UNCHANGED; ausschließlich Versionslabel geändert. Blätter 07/09/21/26: einzige referenzierte Sourceänderung ist die Python-3.9-kompatible Annotation in mqtt_bridge.py, keine Änderung der Funktionskörper. Alle übrigen Source-Hashes identisch. SVG-Render bytegenau bis auf Label; PNG-Basis reproduziert, neue Render identischer Geometrie, Pixeldelta ausschließlich im Titel. Fachliche und visuelle CP378-Reviewbasis bleibt; kein Produkt-/Feld-/Release-PASS. Neue Installer-Startpfadprüfung im aktuellen As-built dokumentiert. RELEASE_HOLD.

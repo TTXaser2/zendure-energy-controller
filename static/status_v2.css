@@ -332,3 +332,16 @@ html[data-theme="dark"] .zec-wordmark{color:#f4f7fb}
 .zec-storage-details .zec-detail-row>span,.zec-storage-details .zec-detail-row>strong{min-width:0;max-width:100%;overflow-wrap:anywhere}
 .zec-storage-details .zec-detail-row>strong{margin-inline-start:auto}
 .zec-storage-details .zec-actual-row>strong{white-space:normal;line-height:1.2}
+
+/* P0: keep the existing diagnostic warning text and controls fully readable.
+   The topbar's nowrap is appropriate for its buttons, not its warning list.
+   Bound the dropdown by the available viewport, including narrow phones. */
+.zec-system-menu{min-width:0;width:min(380px,calc(100vw - 24px));white-space:normal;overflow-wrap:anywhere;max-height:calc(100vh - 80px);max-height:calc(100dvh - 80px);overflow-y:auto;overscroll-behavior:contain}
+/* Wrap the existing Zendure header only when necessary; no extra warning
+   element or height requirement for the healthy (hidden-chip) state. */
+.zec-zendure-card .zec-card-header{flex-wrap:wrap;row-gap:6px}
+.zec-zendure-card .zec-card-title{flex:0 1 auto;max-width:100%}
+.zec-zendure-card .zec-card-title h2{white-space:normal;overflow-wrap:anywhere}
+.zec-zendure-card .zec-card-actions{flex:0 1 auto;max-width:100%;margin-inline-start:auto}
+.zec-zendure-card .zec-warning-chip{height:auto;min-height:24px;min-width:0;max-width:100%;padding:4px 9px;white-space:normal;overflow:visible;text-overflow:clip;line-height:1.2;text-align:start}
+.zec-warning-chip [data-zec-warning-label]{min-width:0;overflow-wrap:anywhere}

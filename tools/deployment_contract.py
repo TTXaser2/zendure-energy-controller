@@ -21,6 +21,7 @@ import subprocess
 import stat
 import unicodedata
 import sys
+from zipfile import BadZipFile
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 STATE_SUPPORTED_UPDATE = "SUPPORTED_UPDATE"
@@ -49,7 +50,7 @@ ACTIVE_UNITS: Tuple[str, ...] = (
 )
 REQUIRED_TOOLS: Tuple[str, ...] = (
     "python3", "sudo", "systemctl", "unzip", "rsync", "tar", "curl",
-    "sha256sum", "install", "find", "visudo",
+    "sha256sum", "install", "find", "visudo", "flock",
 )
 PYTHON_IMPORTS: Tuple[Tuple[str, str], ...] = (
     ("fastapi", "fastapi"),
@@ -61,7 +62,7 @@ PYTHON_IMPORTS: Tuple[Tuple[str, str], ...] = (
 APT_TOOL_PACKAGES = {
     "unzip": "unzip", "rsync": "rsync", "tar": "tar", "curl": "curl",
     "sha256sum": "coreutils", "install": "coreutils", "find": "findutils",
-    "visudo": "sudo", "sudo": "sudo", "systemctl": "systemd", "python3": "python3",
+    "flock": "util-linux", "visudo": "sudo", "sudo": "sudo", "systemctl": "systemd", "python3": "python3",
 }
 APT_PYTHON_PACKAGES = {
     "fastapi": "python3-fastapi",
@@ -90,6 +91,12 @@ def _release_path_reason(relative_path: str) -> str:
         if part in VOLATILE_RELEASE_DIR_NAMES:
             return f"VOLATILE_DIR:{part}"
     name = path.name
+    if any(part.casefold() == ".zec_command_continuity.json" or part.casefold().startswith(".zec_command_continuity.json.")
+           for part in path.parts):
+        return "PRIVATE_COMMAND_CONTINUITY"
+    if any(part.casefold() == ".zec_protection_history.json" or part.casefold().startswith(".zec_protection_history.json.")
+           for part in path.parts):
+        return "PRIVATE_PROTECTION_HISTORY"
     if name in VOLATILE_RELEASE_FILE_NAMES:
         return f"VOLATILE_FILE:{name}"
     if name.endswith(VOLATILE_RELEASE_SUFFIXES):
@@ -506,12 +513,16 @@ def classify_installation(
 
 def cleanup_obsolete_python_caches(
     *, target: str | os.PathLike[str], staged_root: str | os.PathLike[str], apply: bool = False,
+    include_active: bool = False, require_empty: bool = False,
 ) -> Dict[str, Any]:
-    """Remove safe Python caches whose parent source tree no longer exists in the staged release.
+    """Validate and remove regenerable bytecode caches inside the deployment tree.
 
-    Only ``__pycache__`` directories below source parents absent from ``staged_root`` are eligible.
-    A cache is considered safe only when it contains regular ``.pyc``/``.pyo`` files (or is empty).
-    Symlinks, nested directories, or any other content block the whole operation before mutation.
+    The legacy default only removes orphaned caches. A release update MUST use
+    include_active=True: reproducible archive timestamps and equal source lengths
+    can make *old* timestamp-based bytecode appear valid for new source bytes.
+    Validate the entire selected inventory before any removal; never traverse
+    symlinks or protected user-data directories. require_empty is a read-only
+    post-copy barrier, including legacy adjacent/sourceless bytecode.
     """
     target_path = Path(target)
     staged_path = Path(staged_root)
@@ -520,43 +531,61 @@ def cleanup_obsolete_python_caches(
         "target": str(target_path),
         "staged_root": str(staged_path),
         "apply": bool(apply),
+        "include_active": bool(include_active),
+        "require_empty": bool(require_empty),
         "candidates": [],
         "removed": [],
         "blocked": [],
         "skipped_active": [],
     }
+    if require_empty and (apply or not include_active):
+        result.update(ok=False, error="INVALID_CACHE_VERIFICATION_MODE")
+        return result
+    if target_path.is_symlink() or staged_path.is_symlink():
+        result.update(ok=False, error="CACHE_ROOT_SYMLINK")
+        return result
     if not target_path.is_dir():
+        if include_active or require_empty:
+            result.update(ok=False, error="TARGET_ROOT_MISSING")
         return result
     if not staged_path.is_dir():
-        result["ok"] = False
-        result["error"] = "STAGED_ROOT_MISSING"
+        result.update(ok=False, error="STAGED_ROOT_MISSING")
         return result
 
-    for dirpath, dirnames, _filenames in os.walk(target_path, topdown=True, followlinks=False):
-        if "__pycache__" not in dirnames:
+    def walk_error(exc):
+        result["blocked"].append({"path": str(exc.filename), "reason": "CACHE_WALK_ERROR"})
+
+    # These directories are excluded by the existing rsync user-data/cache
+    # contract; none is a program import root. Do not touch their contents.
+    preserved_dirs = {"logs", "config-states", ".pytest_cache"}
+    for dirpath, dirnames, filenames in os.walk(target_path, topdown=True,
+                                                followlinks=False, onerror=walk_error):
+        if include_active:
+            dirnames[:] = [name for name in dirnames if name not in preserved_dirs]
+        if require_empty:
+            for name in filenames:
+                if name.endswith(VOLATILE_RELEASE_SUFFIXES):
+                    result["blocked"].append({"path": str(Path(dirpath) / name),
+                                              "reason": "ADJACENT_BYTECODE_PRESENT"})
+        if "__pycache__" not in dirnames and "__pycache__" not in filenames:
             continue
         cache = Path(dirpath) / "__pycache__"
-        dirnames.remove("__pycache__")
-        try:
-            parent_rel = cache.parent.relative_to(target_path)
-        except ValueError:
-            result["blocked"].append({"path": str(cache), "reason": "OUTSIDE_TARGET"})
-            continue
-        if (staged_path / parent_rel).exists():
+        if "__pycache__" in dirnames:
+            dirnames.remove("__pycache__")
+        parent_rel = cache.parent.relative_to(target_path)
+        if not include_active and (staged_path / parent_rel).exists():
             result["skipped_active"].append(str(cache))
             continue
         if cache.is_symlink():
             result["blocked"].append({"path": str(cache), "reason": "CACHE_SYMLINK"})
             continue
-
+        if not cache.is_dir():
+            result["blocked"].append({"path": str(cache), "reason": "CACHE_NOT_DIRECTORY"})
+            continue
         unsafe: list[str] = []
         try:
             for child in cache.iterdir():
-                if child.is_symlink():
-                    unsafe.append(str(child))
-                elif child.is_dir():
-                    unsafe.append(str(child))
-                elif not child.is_file() or child.suffix not in {".pyc", ".pyo"}:
+                if not stat.S_ISREG(child.lstat().st_mode) or child.suffix not in {".pyc", ".pyo"}:
                     unsafe.append(str(child))
         except OSError as exc:
             result["blocked"].append({"path": str(cache), "reason": f"CACHE_READ_ERROR:{exc}"})
@@ -567,10 +596,12 @@ def cleanup_obsolete_python_caches(
             })
             continue
         result["candidates"].append(str(cache))
+        if require_empty:
+            result["blocked"].append({"path": str(cache), "reason": "CACHE_PRESENT_AFTER_COPY"})
 
     if result["blocked"]:
         result["ok"] = False
-        result["error"] = "OBSOLETE_CACHE_CLEANUP_BLOCKED"
+        result["error"] = "PYTHON_CACHE_CHECK_BLOCKED" if include_active else "OBSOLETE_CACHE_CLEANUP_BLOCKED"
         return result
 
     if apply:
@@ -710,6 +741,205 @@ def dependency_matrix(*, tool_lookup=None, module_lookup=None) -> Dict[str, Any]
     }
 
 
+# DEP-003: Conservative additional-space budget; no credit for deletions,
+# compression, sparse files, hard links, or pre-existing rollback trees.
+SPACE_MIB = 1024 * 1024
+SPACE_RESERVE_MIN = 128 * SPACE_MIB
+
+
+def _space_location(path: Path) -> tuple[Path, int, int, int, Optional[int]]:
+    """Existing ancestor of a destination, using user-available blocks."""
+    path = path.absolute()
+    while True:
+        try:
+            info = path.stat()
+            break
+        except FileNotFoundError:
+            if path.is_symlink() or path == path.parent:
+                raise ValueError(f"UNRESOLVED_PATH:{path}")
+            path = path.parent
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"DESTINATION_NOT_DIRECTORY:{path}")
+    resolved = path.resolve(strict=True)
+    fs = os.statvfs(resolved)
+    if fs.f_frsize <= 0 or fs.f_bavail < 0 or fs.f_blocks <= 0:
+        raise ValueError(f"UNKNOWN_CAPACITY:{resolved}")
+    if fs.f_flag & getattr(os, "ST_RDONLY", 1):
+        raise ValueError(f"READ_ONLY_FILESYSTEM:{resolved}")
+    # Filesystems without a meaningful fixed inode count expose f_files=0.
+    inodes = fs.f_favail if fs.f_files > 0 else None
+    if inodes is not None and inodes < 0:
+        raise ValueError(f"UNKNOWN_INODES:{resolved}")
+    return resolved, info.st_dev, fs.f_frsize, fs.f_bavail * fs.f_frsize, inodes
+
+
+def _space_tree(path: Path, *, require_directory: bool = True) -> tuple[int, int]:
+    """Apparent bytes and object count, without following symlinks.
+
+    Read errors and nested devices are not silently ignored. In particular,
+    tar/rsync/rename cannot safely implement our restore across nested mounts.
+    """
+    first = path.lstat()
+    if require_directory and not stat.S_ISDIR(first.st_mode):
+        raise ValueError(f"NOT_REAL_DIRECTORY:{path}")
+    total = count = 0
+    pending = [path]
+    while pending:
+        item = pending.pop()
+        st = item.lstat()
+        if st.st_dev != first.st_dev:
+            raise ValueError(f"NESTED_FILESYSTEM:{item}")
+        count += 1
+        if stat.S_ISDIR(st.st_mode):
+            with os.scandir(item) as entries:
+                pending.extend(Path(entry.path) for entry in entries)
+        elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            total += st.st_size
+        else:
+            raise ValueError(f"UNSUPPORTED_FILE_TYPE:{item}")
+    return total, count
+
+
+def _space_reject_mounts(target: Path) -> None:
+    """Linux mountinfo also detects same-device bind mounts (rename EBUSY)."""
+    target = target.resolve(strict=False)
+    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+        for line in fh:
+            fields = line.split()
+            if len(fields) < 10 or "-" not in fields:
+                raise ValueError("INVALID_MOUNTINFO")
+            raw = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+            mount = Path(raw)
+            if mount == target or target in mount.parents:
+                raise ValueError(f"UNSUPPORTED_TARGET_MOUNT:{mount}")
+
+
+def _space_zip(path: Path) -> tuple[int, int]:
+    from zipfile import ZipFile
+    names = set()
+    dirs = set()
+    total = 0
+    count = 0
+    with ZipFile(path) as archive:
+        for entry in archive.infolist():
+            name = PurePosixPath(entry.filename)
+            mode = stat.S_IFMT(entry.external_attr >> 16)
+            if (name.is_absolute() or ".." in name.parts or not name.parts
+                    or "\\" in entry.filename or entry.filename in names
+                    or mode not in (0, stat.S_IFREG, stat.S_IFDIR)):
+                raise ValueError(f"UNSUPPORTED_ZIP_MEMBER:{entry.filename}")
+            names.add(entry.filename)
+            dirs.update(p for p in name.parents if p != PurePosixPath("."))
+            if entry.is_dir():
+                dirs.add(name)
+            else:
+                count += 1
+                total += entry.file_size
+    if not count:
+        raise ValueError("EMPTY_PACKAGE")
+    return total, count + len(dirs)
+
+
+def _space_budget(items: Sequence[tuple[str, Path, int, int]]) -> Dict[str, Any]:
+    devices: Dict[int, Any] = {}
+    for label, destination, size, objects in items:
+        if size < 0 or objects < 0:
+            raise ValueError("INVALID_ESTIMATE")
+        ancestor, dev, block, available, inodes = _space_location(destination)
+        # Per-object allocation/metadata allowance; apparent bytes deliberately
+        # overestimate compressed/sparse/hardlinked objects.
+        needed = size + objects * max(2 * block, 8192)
+        group = devices.setdefault(dev, {"device": dev, "available_bytes": available,
+            "available_inodes": inodes, "required_bytes": 0, "required_inodes": 0, "items": []})
+        group["available_bytes"] = min(group["available_bytes"], available)
+        previous = group["available_inodes"]
+        group["available_inodes"] = inodes if previous is None else previous if inodes is None else min(previous, inodes)
+        group["required_bytes"] += needed
+        group["required_inodes"] += objects
+        group["items"].append({"purpose": label, "path": str(destination), "existing_ancestor": str(ancestor),
+                               "bytes": needed, "objects": objects})
+    for group in devices.values():
+        group["reserve_bytes"] = max(SPACE_RESERVE_MIN, (group["required_bytes"] + 9) // 10)
+        group["total_required_bytes"] = group["required_bytes"] + group["reserve_bytes"]
+        group["total_required_inodes"] = group["required_inodes"] + max(128, (group["required_inodes"] + 9) // 10)
+        group["ok"] = (group["available_bytes"] >= group["total_required_bytes"] and
+                       (group["available_inodes"] is None or group["available_inodes"] >= group["total_required_inodes"]))
+    return {"ok": bool(devices) and all(g["ok"] for g in devices.values()), "devices": list(devices.values()),
+            "basis": "ADDITIONAL_CONCURRENT_BYTES_NO_RECLAIM_CREDIT", "capacity_is_snapshot": True}
+
+
+def installation_space_preflight(*, phase: str, stage: Path, archive: Optional[Path] = None,
+                                 staged_root: Optional[Path] = None, target: Optional[Path] = None,
+                                 mode: str = "", download: Optional[Path] = None,
+                                 root_backup: Optional[Path] = None, root_artifacts: Sequence[Path] = (),
+                                 graph_db: Optional[Path] = None) -> Dict[str, Any]:
+    """Read-only estimate of concurrent install/restore allocations.
+
+    The second phase runs after extraction: already allocated staging space
+    is reflected in f_bavail and not charged again. Live writers/quota changes
+    after the observation are not guarantees of future capacity.
+    """
+    try:
+        if phase == "stage":
+            if archive is None:
+                raise ValueError("MISSING_ARCHIVE")
+            if stage.exists() or stage.is_symlink():
+                raise ValueError(f"STAGE_ALREADY_EXISTS:{stage}")
+            size, count = _space_zip(archive)
+            items = [("package_extract_compile_smoke", stage, 3 * size + 32 * SPACE_MIB, 3 * count + 128)]
+        elif phase == "transaction":
+            if (staged_root is None or target is None or download is None or root_backup is None
+                    or not root_artifacts or mode not in (STATE_SUPPORTED_UPDATE, STATE_CLEAN_FRESH_INSTALL)):
+                raise ValueError("MISSING_TRANSACTION_INPUT")
+            if target.is_symlink():
+                raise ValueError(f"SYMLINK_TARGET:{target}")
+            _space_reject_mounts(target)
+            new_bytes, new_count = _space_tree(staged_root)
+            # rsync temporary files, bytecode, initial small runtime writes,
+            # plus installer evidence and support capture. No credit for rsync deletions.
+            items = [("install_copy_compile_runtime", target, 2 * new_bytes + 32 * SPACE_MIB, 2 * new_count + 128),
+                     ("stage_reports", stage, 16 * SPACE_MIB, 128),
+                     ("installer_reports_support", download, 64 * SPACE_MIB, 256),
+                     ("root_backup_metadata", root_backup, SPACE_MIB, 64)]
+            if mode == STATE_SUPPORTED_UPDATE:
+                old_bytes, old_count = _space_tree(target)
+                config_bytes = (target / "config.json").stat().st_size
+                # Tar headers/PAX, compression expansion, backup growth while
+                # services are stopping. Restore creates a full sibling tree.
+                growth = max(16 * SPACE_MIB, (old_bytes + 9) // 10)
+                items.extend([("complete_backup_tar_and_config", download,
+                               old_bytes + growth + old_count * 4096 + config_bytes, 2),
+                              ("complete_rollback_sibling_tree", target.parent,
+                               old_bytes + growth, old_count + 16),
+                              ("config_migration_copies", target, 4 * config_bytes, 16)])
+                if graph_db is None or not graph_db.is_absolute():
+                    raise ValueError("UNKNOWN_GRAPH_DATABASE_PATH")
+                db_path = graph_db.resolve(strict=True)
+                # Explicit external measurement DB is not copied by installer;
+                # account for startup/WAL headroom on its actual filesystem.
+                # Do not claim external-data rollback coverage.
+                if target.resolve() not in db_path.parents:
+                    db_bytes = db_path.stat().st_size
+                    items.append(("external_graph_runtime_headroom", db_path.parent,
+                                  max(32 * SPACE_MIB, db_bytes), 16))
+            elif target.exists():
+                raise ValueError(f"FRESH_TARGET_EXISTS:{target}")
+            for path in root_artifacts:
+                try:
+                    size, count = _space_tree(path, require_directory=False)
+                except FileNotFoundError:
+                    size = count = 0
+                # Privileged files are installed and individually restored via
+                # temporary siblings. Include old copies and new unit/helper.
+                items.extend([("root_artifact_backup", root_backup, size, count + 8),
+                              ("root_artifact_install_restore", path.parent, size + SPACE_MIB, count + 8)])
+        else:
+            raise ValueError("UNKNOWN_SPACE_PHASE")
+        return {"phase": phase, **_space_budget(items)}
+    except (OSError, ValueError, RuntimeError, BadZipFile) as exc:
+        return {"phase": phase, "ok": False, "error": f"CAPACITY_NOT_ESTABLISHED:{exc}", "devices": []}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -733,6 +963,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_cache.add_argument("--target", required=True)
     p_cache.add_argument("--staged-root", required=True)
     p_cache.add_argument("--apply", action="store_true")
+    p_cache.add_argument("--include-active", action="store_true")
+    p_cache.add_argument("--require-empty", action="store_true")
     p_cache.add_argument("--json", action="store_true")
     p_verify_manifest = sub.add_parser("verify-manifest")
     p_verify_manifest.add_argument("--root", required=True)
@@ -764,9 +996,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bw.add_argument("--path", required=True)
     p_bw.add_argument("--web-port", type=int, required=True)
     p_bw.add_argument("--json", action="store_true")
+    p_space = sub.add_parser("space-preflight")
+    p_space.add_argument("--phase", required=True, choices=("stage", "transaction"))
+    p_space.add_argument("--stage", required=True, type=Path)
+    for name in ("archive", "staged-root", "target", "download", "root-backup", "graph-db"):
+        p_space.add_argument("--" + name, type=Path)
+    p_space.add_argument("--root-artifact", action="append", type=Path, default=[])
+    p_space.add_argument("--mode", default="")
+    p_space.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.command == "classify":
+    if args.command == "space-preflight":
+        result = installation_space_preflight(phase=args.phase, stage=args.stage, archive=args.archive,
+            staged_root=args.staged_root, target=args.target, mode=args.mode, download=args.download,
+            root_backup=args.root_backup, root_artifacts=args.root_artifact, graph_db=args.graph_db)
+    elif args.command == "classify":
         result = classify_installation(
             root=args.root, expected_update_version=args.expected_version,
             expected_update_build=args.expected_build,
@@ -784,6 +1028,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.command == "cleanup-obsolete-caches":
         result = cleanup_obsolete_python_caches(
             target=args.target, staged_root=args.staged_root, apply=args.apply,
+            include_active=args.include_active, require_empty=args.require_empty,
         )
     elif args.command == "verify-manifest":
         result = verify_source_manifest(root=args.root, manifest_name=args.manifest, require_complete=args.require_complete, installed_tree=args.installed_tree)

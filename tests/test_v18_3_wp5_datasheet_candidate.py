@@ -18,6 +18,7 @@ def digest(path):
 def fixture_docs(tmp_path):
     docs = tmp_path / "docs"
     docs.mkdir()
+    shutil.copyfile(ROOT / "version.py", tmp_path / "version.py")
     for ext in ("pdf", "docx", "release.json"):
         shutil.copyfile(ROOT / "docs" / f"{STEM}.{ext}", docs / f"{STEM}.{ext}")
     return docs

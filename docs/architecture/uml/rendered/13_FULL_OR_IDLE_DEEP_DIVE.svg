@@ -9,7 +9,7 @@
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(21.6 942.6)">
 <title>G</title>
 <polygon fill="white" stroke="transparent" points="-21.6,21.6 -21.6,-942.6 574.6,-942.6 574.6,21.6 -21.6,21.6"/>
-<text text-anchor="middle" x="276.5" y="-901" font-family="DejaVu Sans" font-size="20.00">13 — V18.3.0: FULL_OR_IDLE und FULL_IDLE getrennt</text>
+<text text-anchor="middle" x="276.5" y="-901" font-family="DejaVu Sans" font-size="20.00">13 — V18.4.3: FULL_OR_IDLE und FULL_IDLE getrennt</text>
 <g id="clust1" class="cluster">
 <title>cluster_h</title>
 <polygon fill="white" stroke="#aeb8c2" points="71.5,-448 71.5,-831 525.5,-831 525.5,-448 71.5,-448"/>

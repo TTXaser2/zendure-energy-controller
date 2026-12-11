@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="06 — V18.3.0: symmetrische Cross-Charge-Korrektur", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="06 — V18.4.3: symmetrische Cross-Charge-Korrektur", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -13,5 +13,5 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  others [label="Discharge / Deadband / normale Netzpflege\nKontextabhängig korrigieren bzw. neutralisieren"];
  owner [label="Ein Command-Owner / Readback- und Effect-Gates\nKorrektur ≠ gemessener Gegenfluss",fillcolor="#e9f4eb"];
  start->metric;metric->eligible;eligible->unchanged[label="nein"];eligible->hyst[label="ja"];hyst->unchanged[label="nein"];hyst->corrected[label="ja"];corrected->caller;caller->old[label="bestehend"];caller->charge[label="Laden"];caller->others[label="andere"];old->owner;charge->owner;others->owner;
- note [shape=note,fillcolor="#fff4dc",label="Keine generische Safety-Abschaltung bei stale Primary: Korrektur inaktiv;\nseparater effective-export-Stale-Schutz im AUTO.\nEinzige Care-Notladeausnahme: ausdrücklich autorisierter wirtschaftlicher Bypass;\nkein Bypass von STOP, Geräte-/BMS- oder Command-Safety."];owner->note[style=dashed,arrowhead=none];
+ note [shape=note,fillcolor="#fff4dc",label="Keine generische Safety-Abschaltung bei stale Primary: Korrektur inaktiv;\nseparater effective-export-Stale-Schutz im AUTO.\nCare-Notladeausnahme: ausdrücklich autorisierter wirtschaftlicher Bypass.\nFestmodi M-A: keine zusätzliche wirtschaftliche CC-Sperre; Gegenfluss nur Diagnose;\nkein Bypass von STOP, Geräte-/BMS- oder Command-Safety."];owner->note[style=dashed,arrowhead=none];
 }

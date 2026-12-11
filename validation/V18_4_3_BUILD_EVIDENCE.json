@@ -1,0 +1,39 @@
+{
+  "format": "ZEC_BUILD_EVIDENCE_V1",
+  "release": {
+    "version": "18.4.3",
+    "label": "V18.4.3",
+    "build_id": "v18.4.3-20261211"
+  },
+  "status": "PASS",
+  "test_file_count": 387,
+  "full_regression": {
+    "status": "PASS",
+    "tests": 3887,
+    "subtests": 1226
+  },
+  "resourcewarning_regression": {
+    "status": "PASS",
+    "tests": 3887,
+    "subtests": 1226,
+    "warnings_mode": "error::ResourceWarning"
+  },
+  "scope": "Actual CP396 HELD autonomous dual regression; native Python 3.9.2 qualification and isolated transactions HELD only; exact FINAL package acceptance and field/publication separately required",
+  "qa_source_sha256": "393096f939b18d3443aa75d70a3d3121178e986f4c7d24c909108b0a9b4b8bb0",
+  "raw_evidence_sha256": {
+    "DUAL.json": "9bf2354ac2ba69c2a368baa26613a1fa19b96f348f57e810fd2ab0b05fe28375",
+    "regular.log": "e1ba60fd5fda12bc9f79b312bcfe138e0f28f6d93670ee2ad4f04b4939febcbb",
+    "strict.log": "0da5ca544bc5e2930f0417aa1d1992212ff028fde685fa05a225138e6e3c912e",
+    "collection.log": "9f154089c231b1f9b20d03ab2d5c1ac769e5a8395d3aece40703943338386583",
+    "PROJECTION_FILES.txt": "8f2854ab9b0f7526336f7ff22b85dbe0ea63ebb6379a457ae6bb53469ad80298",
+    "strict.worker.json": "11d2228dffef2d1b7235cb9fb16286044d42de2440145686d42eae7c89e7343b",
+    "PROJECTION_REVIEW.json": "9edc6b1931fa9a4a47d7b29e085234f7760100f8234df6ac917daadccd81b043",
+    "strict.run.json": "4eec0485040461f9af9771c807f723d87b1e5d52d155d394ea5b729a2a9cf2b7",
+    "regular.worker.json": "a0525b5de9cb18a0050086572000775f49bbe83da354d2666ef2f80cba606f9d",
+    "DEPENDENCIES.json": "071107a758899600d001a0a463148a3f6ae6a2a76631e90ddd3e6dab2b5792da",
+    "source_digest.txt": "908f0dceb054f7db4f9655ad37b9029c24d399f92754880fe9320f5e9cfc532e",
+    "regular.run.json": "193f2dea53a5b0d1cdb4872d875ee528972173f0d8a522fc92d48af07f4c4dd7"
+  },
+  "field_status": "FIELD_PENDING",
+  "publication_status": "PUBLICATION_PENDING"
+}

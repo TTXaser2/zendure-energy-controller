@@ -17,6 +17,7 @@ import tempfile
 import zipfile
 import shutil
 from tools import package_composition as composition, package_review_contract as review_contract, deployment_contract as deployment
+from tools import delivery_identity_gate as delivery
 from tools.package_composition import check_paths, safe_path, canonical_json, file_sha
 
 OID=re.compile(r'[0-9a-f]{40}\Z')
@@ -114,6 +115,8 @@ def _local_public_inventory(root, reviewed, *, retained, final_evidence_path=Non
         require(isinstance(meta,dict) and set(meta)=={'sha256','size','mode','reason'},'PUBLIC_REVIEW_SCHEMA:'+rel)
         require(isinstance(meta['sha256'],str) and SHA.fullmatch(meta['sha256']) and type(meta['size']) is int and meta['size']>=0
                 and meta['mode'] in MODES and isinstance(meta['reason'],str) and meta['reason'].strip(),'PUBLIC_REVIEW_INVALID:'+rel)
+        require(not composition.private_command_marker_path(rel), 'PRIVATE_COMMAND_CONTINUITY:'+rel)
+        require(not composition.private_protection_history_path(rel), 'PRIVATE_PROTECTION_HISTORY:'+rel)
         parts=PurePosixPath(rel).parts
         require(not any(p.casefold() in {'.git','__pycache__','.pytest_cache'} for p in parts),
                 'PRIVATE_OR_VOLATILE_PUBLIC_PATH:'+rel)
@@ -133,7 +136,7 @@ def _local_public_inventory(root, reviewed, *, retained, final_evidence_path=Non
 
 
 def _verify_final_installer_proof(proof, reviewed):
-    """Narrow GH3 bridge for V18.3.0 final installer build evidence only.
+    """Narrow GH3 bridge for exact versioned final installer build evidence only.
 
     The supplied anchors must originate in independently approved A7 review and
     exact installer bytes. Local consistency cannot establish authentic QA,
@@ -144,7 +147,8 @@ def _verify_final_installer_proof(proof, reviewed):
     }, 'FINAL_INSTALLER_PROOF_SCHEMA')
     plan, review = proof['plan'], proof['review']
     expected = review_contract.validate_review(review, expected_review_sha256=proof['expected_review_sha256'])
-    require(review['scope']=='FINAL_CANDIDATE' and review['version']=='18.3.0', 'FINAL_INSTALLER_SCOPE_REQUIRED')
+    require(review['scope']=='FINAL_CANDIDATE' and delivery.version_tuple(review['version']) >= (18,3,0), 'FINAL_INSTALLER_SCOPE_REQUIRED')
+    version=review['version']; label='V'+version; slug=label.replace('.','_')
     composition.validate_plan(plan)
     require((plan['version'],plan['build']) == (review['version'],review['build']), 'FINAL_INSTALLER_IDENTITY_MISMATCH')
     selected = composition.members(plan, 'installer')
@@ -162,7 +166,7 @@ def _verify_final_installer_proof(proof, reviewed):
     # Work on a private immutable-by-convention snapshot; never extract unverified
     # names or execute an installer. The existing A7 verifier checks ZIP metadata,
     # exact membership, every byte and CRC before the manifest is evaluated.
-    evidence='validation/V18_3_0_BUILD_EVIDENCE.json'; manifest='V18_3_0_SOURCE_MANIFEST.sha256'
+    evidence='validation/'+slug+'_BUILD_EVIDENCE.json'; manifest=slug+'_SOURCE_MANIFEST.sha256'
     with tempfile.TemporaryDirectory(prefix='zec-final-installer-proof-') as tmp:
         base=Path(tmp); copy=base/'installer.zip'; shutil.copyfile(path,copy)
         require(file_sha(copy)==anchor, 'FINAL_INSTALLER_ARCHIVE_COPY_DRIFT')
@@ -174,11 +178,11 @@ def _verify_final_installer_proof(proof, reviewed):
                 target=extracted/n;target.parent.mkdir(parents=True,exist_ok=True)
                 with z.open(prefix+n) as src,target.open('wb') as dst:shutil.copyfileobj(src,dst)
                 target.chmod(composition.member_mode(expected[n],'installer'))
-        require(deployment.read_identity(extracted/'version.py')=={'version':'18.3.0','label':'V18.3.0','build_id':review['build']}, 'FINAL_INSTALLER_VERSION_MISMATCH')
+        require(deployment.read_identity(extracted/'version.py')=={'version':version,'label':label,'build_id':review['build']}, 'FINAL_INSTALLER_VERSION_MISMATCH')
         installer=(extracted/'tools/install_zendure_controller.sh').read_text(encoding='utf-8')
-        require(re.findall(r'^ZEC_V18_3_0_RELEASE_HOLD=(.*)$',installer,re.M)==['0'], 'FINAL_INSTALLER_RELEASE_HOLD')
+        require(re.findall(r'^ZEC_'+re.escape(slug)+r'_RELEASE_HOLD=(.*)$',installer,re.M)==['0'], 'FINAL_INSTALLER_RELEASE_HOLD')
         require(deployment.verify_complete_source_manifest(root=extracted,manifest_name=manifest)['ok'], 'FINAL_INSTALLER_MANIFEST_INVALID')
-        require(deployment.verify_build_evidence(root=extracted,evidence_name=evidence,expected_version='18.3.0',expected_label='V18.3.0',expected_build=review['build'])['ok'], 'FINAL_INSTALLER_BUILD_EVIDENCE_INVALID')
+        require(deployment.verify_build_evidence(root=extracted,evidence_name=evidence,expected_version=version,expected_label=label,expected_build=review['build'])['ok'], 'FINAL_INSTALLER_BUILD_EVIDENCE_INVALID')
     return evidence, {'path':evidence,'review_sha256':proof['expected_review_sha256'],'installer_sha256':anchor,'plan_sha256':composition.plan_sha(plan),'identity_check':'PASS','release_gate':'NOT_EVALUATED'}
 
 
@@ -217,6 +221,45 @@ def plan_delta(root, reviewed, snapshot, *, expected_head, expected_tree, remote
             'desired_tree':tree_identity(local),'changes':changes,'remote_write_authorized':False}
     if proof_result is not None:result['final_installer_evidence_binding']=proof_result
     return result
+
+
+def plan_registered_delivery_delta(root, reviewed, snapshot, *, expected_head, expected_tree,
+                                   remote_only_dispositions, retained_baseline_dispositions=None,
+                                   final_installer_proof, contract_path, contract_sha256,
+                                   register_path, register_sha256):
+    """REL-001/GH3: compose exact registered delivery + A7 + Git tree identity.
+
+    This is a local pre-publication identity plan, not approval, not security
+    scanning, not proof of a server lease, and not a remote write. The register
+    and contract pins must come from the independent secured current record.
+    Publication cannot allocate a version or substitute a new installer.
+    """
+    require(isinstance(final_installer_proof,dict), 'FINAL_INSTALLER_PROOF_REQUIRED')
+    review=final_installer_proof.get('review')
+    require(isinstance(review,dict), 'FINAL_INSTALLER_REVIEW_REQUIRED')
+    review_contract.validate_review(review, expected_review_sha256=final_installer_proof.get('expected_review_sha256'))
+    result=delivery.verify_delivery(archive=final_installer_proof.get('archive_path'),
+        contract_path=contract_path, contract_sha256=contract_sha256,
+        register_path=register_path, register_sha256=register_sha256,
+        version=review['version'], build_id=review['build'], intent='retry')
+    require(result['gate']=='PASS' and result['decision']=='EXACT_RETRY', 'REGISTERED_DELIVERY_REQUIRED')
+    record=result['record']
+    require(record['installer_sha256']==final_installer_proof.get('expected_archive_sha256'),
+            'REGISTERED_INSTALLER_PROOF_MISMATCH')
+    plan=plan_delta(root,reviewed,snapshot,expected_head=expected_head,expected_tree=expected_tree,
+                    remote_only_dispositions=remote_only_dispositions,
+                    retained_baseline_dispositions=retained_baseline_dispositions,
+                    final_installer_proof=final_installer_proof)
+    require(plan['final_installer_evidence_binding']['installer_sha256']==record['installer_sha256'],
+            'REGISTERED_INSTALLER_PROOF_MISMATCH')
+    # Detect accidental changes between the two independent checks. No claim
+    # of atomic server-side transfer; the uploader must recheck exact bytes.
+    require(blob_identity(final_installer_proof['archive_path'])['sha256']==record['installer_sha256']
+            and blob_identity(register_path)['sha256']==register_sha256
+            and blob_identity(contract_path)['sha256']==contract_sha256, 'REGISTERED_INPUT_DRIFT')
+    plan['delivery_identity_binding']={'decision':'EXACT_RETRY','record':record,
+        'register_sha256':register_sha256,'verified_manifest_entries':result['verified_manifest_entries']}
+    return plan
 
 
 def verify_post_merge(snapshot, *, expected_commit, plan):

@@ -171,6 +171,8 @@ class ZendureLocalApiSnapshot:
     latest_parse_warning_count: int = 0
     successful_data: Optional[ZendureLocalApiSuccessfulData] = None
     successful_data_config_generation: int = 0
+    # Start of this exact successful report, not the most recent attempt.
+    last_success_request_started_monotonic: Optional[float] = None
 
     def backoff_remaining_s(self, now_monotonic: Optional[float] = None) -> float:
         if self.backoff_until_monotonic is None:
@@ -457,6 +459,7 @@ class ZendureLocalApiWorker:
                             last_attempt_monotonic=finished_monotonic,
                             last_success_wall_epoch=finished_wall,
                             last_success_monotonic=finished_monotonic,
+                            last_success_request_started_monotonic=started_monotonic,
                             request_duration_ms=duration_ms,
                             consecutive_error_count=0,
                             backoff_until_monotonic=None,

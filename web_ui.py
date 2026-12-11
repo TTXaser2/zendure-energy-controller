@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse, Response, StreamingResponse
 
 from config_manager import CONFIG_SCHEMA, ConfigManager, validate_config
+from protection_execution import protection_readiness_observation
 from settings_model import build_settings_model
 from settings_service import SettingsService
 from config_bundle import BUNDLE_MAX_BYTES, BundleError, build_bundle
@@ -370,12 +371,14 @@ def build_ready_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, 
     unhealthy_lifecycle = lifecycle in {
         "MISMATCH_CONFIRMED", "RECOVERY_VERIFYING", "TELEMETRY_UNCERTAIN",
         "LATE_EFFECT_NEUTRALIZING", "LATE_EFFECT_NEUTRAL_STABILIZING",
-        "COMMAND_STATE_VERIFYING",
+        "COMMAND_STATE_VERIFYING", "UNRESOLVED_WRITE",
     }
     no_open_episode = not any((
         bool(snap.get("command_uncertain_mqtt_active")),
         bool(snap.get("command_not_effective_active")),
         bool(snap.get("command_late_effect_guard_active")),
+        bool(snap.get("command_unresolved_write")),
+        bool(snap.get("command_continuity_arm_failed")),
         unhealthy_lifecycle,
     ))
     checks["command_guards"] = {
@@ -384,6 +387,8 @@ def build_ready_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, 
         "not_effective_active": bool(snap.get("command_not_effective_active")),
         "late_effect_guard_active": bool(snap.get("command_late_effect_guard_active")),
         "lifecycle_state": lifecycle,
+        "unresolved_write": bool(snap.get("command_unresolved_write")),
+        "continuity_arm_failed": bool(snap.get("command_continuity_arm_failed")),
         "effect_category": snap.get("command_effect_category"),
     }
 
@@ -417,6 +422,14 @@ def build_ready_payload(cfg: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, 
     return {
         "status": status,
         "ready": not failed and not safe_state,
+        # Runtime/installation readiness is not a physical protection proof.
+        # Preserve its existing gates and expose the independent observation.
+        "readiness_scope": "RUNTIME_PREREQUISITES_ONLY",
+        "protection": {
+            **(snap.get("protection_readiness_observation") or protection_readiness_observation(None, 0, "NOT_CHECKED")),
+            "mqtt_write_path_available": mqtt_ok and command_path_ok,
+            "http_write_authorized": False,
+        },
         "version": APP_VERSION,
         "build_id": APP_BUILD_ID,
         "uptime_seconds": snap.get("uptime_seconds"),
@@ -1374,6 +1387,9 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
             live_shelly_sampler.stop()
 
     app = FastAPI(title="Zendure Energy Controller", version=APP_VERSION, lifespan=lifespan)
+    # The productive owner drains historical protection entries after the
+    # control loop exits, before releasing the host-global instance lock.
+    app.state.operational_event_journal = event_journal
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     if os.path.isdir(static_dir):
         app.mount("/static", StaticFiles(directory=static_dir), name="static")
@@ -4299,6 +4315,16 @@ def _power_limit_public_text(reason: Any) -> str:
         "ZENDURE_DEVICE_INVERSE_MAX_POWER": "Zendure-Gerätecap inverseMaxPower",
         "ZENDURE_DEVICE_CHARGE_LIMIT": "Zendure-Gerätecap Laden",
         "ZENDURE_DEVICE_DISCHARGE_LIMIT": "Zendure-Gerätecap Entladen",
+        "ZENDURE_CHARGE_CAP_ZERO_UNQUALIFIED": "Laden gesperrt: Zendure meldet 0 W; Gerätecap ungeklärt",
+        "ZENDURE_DISCHARGE_CAP_ZERO_UNQUALIFIED": "Entladen gesperrt: Zendure meldet 0 W; Gerätecap ungeklärt",
+        "ZENDURE_CHARGE_CAP_LAST_KNOWN_ZERO_UNRESOLVED": "Ladesperre: letzte 0-W-Gerätegrenze noch nicht aufgelöst",
+        "ZENDURE_DISCHARGE_CAP_LAST_KNOWN_ZERO_UNRESOLVED": "Entladesperre: letzte 0-W-Gerätegrenze noch nicht aufgelöst",
+        "ZENDURE_CHARGE_CAP_CONFLICT": "Laden gesperrt: widersprüchliche Gerätegrenzen",
+        "ZENDURE_DISCHARGE_CAP_CONFLICT": "Entladen gesperrt: widersprüchliche Gerätegrenzen",
+        "DEVICE_CAP_CHANGED_BEFORE_DISPATCH": "Leistungsbefehl unterbrochen: Gerätegrenze geändert",
+        "LATE_EFFECT_GUARD": "Steuerung gesperrt: Neutralisierungsprüfung noch offen",
+        "UNRESOLVED_WRITE": "Aktive Steuerung nicht verfügbar: Gerätekommando ungeklärt",
+        "COMMAND_CONTINUITY_UNAVAILABLE": "Aktive Steuerung nicht verfügbar: Safety-Persistenz nicht beschreibbar",
     }
     text = str(reason or "NONE").strip().upper()
     if text in {"", "NONE"}:
@@ -4739,6 +4765,7 @@ def _command_effect_public_status(value: Any) -> tuple[str, str]:
         "command_partially_effective": ("Teilwirkung · Tracking unzureichend", "warn"),
         "command_recovery_verifying": ("Kommandoabgleich ausgeführt · Wirkung offen", "warn"),
         "command_state_verifying": ("Flash-Schutz/Command-State wird geprüft", "warn"),
+        "command_write_unresolved": ("Gerätekommando ungeklärt · aktive Steuerung gesperrt", "bad"),
         "command_charge_acceptance_limited": ("Ladeannahme bei hohem SOC begrenzt", "warn"),
         "uncertain": ("Telemetrie für Wirkung unklar", "warn"),
         "command_telemetry_uncertain": ("Telemetrie für Wirkung unklar", "warn"),
@@ -4829,6 +4856,8 @@ def _command_resync_public_reason(value: Any) -> str:
         "RESYNC_AFTER_NEUTRALIZATION_MISMATCH": "nach nicht wirksamer 0-W-Neutralisierung",
         "STARTUP": "nach Controllerstart",
         "RESYNC_SUPPRESSED_COOLDOWN": "wegen laufender Cooldown-Zeit nicht erneut gesendet",
+        "HTTP_ZERO_RECOVERY_BUDGET_EXHAUSTED": "Recovery-Versuchsbudget ausgeschöpft; Anlage vor Ort prüfen",
+        "HTTP_ZERO_RECOVERY_HISTORY_UNAVAILABLE": "Recovery-Versuchshistorie nicht verfügbar; Anlage vor Ort prüfen",
     }
     upper = raw.upper()
     if upper.startswith("RESYNC_AFTER_CONFIRMED_MISMATCH"):
@@ -4984,6 +5013,54 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
 
     primary_present = _primary_storage_present(cfg, s)
     warnings: List[str] = []
+    if s.get("command_continuity_arm_failed"):
+        warnings.append("Safety-Persistenz nicht verfügbar: aktive Steuerung gesperrt. Speicher prüfen; Anlage vor Ort prüfen und Herstellersteuerung nur bei gesichert exklusiver Steuerungsautorität nutzen.")
+    if s.get("protection_incident_persistence") == "DEGRADED":
+        if s.get("protection_history_gap") is True:
+            warnings.append("Schutzvorfall-Historie nicht zuverlässig verfügbar: Frühere Aufzeichnung möglicherweise unterbrochen. Aktuelle Schutzwarnungen beachten; Anlage vor Ort prüfen.")
+        else:
+            warnings.append("Schutzvorfall-Historie nicht zuverlässig verfügbar. Aktuelle Schutzwarnungen beachten; Anlage vor Ort prüfen.")
+    protection_execution = s.get("protection_execution_observation")
+    if (isinstance(protection_execution, dict) and type(protection_execution.get("cycle_id")) is int
+            and type(s.get("loop_counter")) is int
+            and 0 <= s["loop_counter"] - protection_execution["cycle_id"] <= 1):
+        protection_reasons = {
+            "CONFIGURATION_UNAVAILABLE": "Konfiguration nicht freigegeben",
+            "UNRESOLVED_WRITE": "Gerätekommando ungeklärt",
+            "COMMAND_CONTINUITY_UNAVAILABLE": "Safety-Persistenz nicht verfügbar",
+            "LATE_EFFECT_GUARD": "Neutralisierungsprüfung noch offen",
+            "MQTT_DISCONNECTED": "MQTT getrennt",
+            "MQTT_COMMAND_PATH_UNAVAILABLE": "MQTT-Sendepfad nicht verfügbar",
+            "MQTT_LOCAL_TRANSPORT_UNAVAILABLE": "Lokaler MQTT-Sendepfad nicht verfügbar; Broker und Netzwerk prüfen",
+            "HTTP_ZERO_RECOVERY_BUDGET_EXHAUSTED": "Recovery-Versuchsbudget ausgeschöpft; Anlage vor Ort prüfen",
+            "HTTP_ZERO_RECOVERY_HISTORY_UNAVAILABLE": "Recovery-Versuchshistorie nicht verfügbar; Anlage vor Ort prüfen",
+            "SAFE_STATE": "Safe-State aktiv",
+            "DEVICE_POWER_CAP_BLOCKED": "Geräteleistungsgrenze sperrt",
+            "CONFIGURED_POWER_LIMIT_ZERO": "konfigurierte Leistungsgrenze 0 W",
+            "COMMAND_PREPARATION": "Command-Vorbereitung läuft",
+            "SOC_OBSERVATION_CHANGED_OR_STALE": "SOC erneut bewerten",
+            "SOC_OR_INTENT_UNKNOWN": "SOC oder Auftrag nicht bewertbar",
+            "PREVIOUS_CRITICAL_NEED_NOT_REASSESSED": "zuvor kritischer SOC noch nicht erneut bewertet",
+            "EXPLICIT_STOP": "STOP hat Vorrang",
+            "OPPOSITE_MANUAL_INTENT": "entgegengesetzter Festmodus aktiv",
+            "MANUAL_CHARGE_NOT_REQUIRED": "Festladung fordert keine weitere Ladung an",
+            "NO_QUALIFIED_REQUESTED_DIRECTION": "angeforderter Leistungsfluss nicht nachgewiesen",
+        }
+        for field, title in (("critical_care", "Kritischer Battery-Care-Bedarf: Schutzziel offen"),
+                             ("manual", "Manueller Auftrag nicht bestätigt")):
+            item = protection_execution.get(field)
+            if isinstance(item, dict) and item.get("attention_required") is True:
+                reason = protection_reasons.get(item.get("reason"), "Ausführbarkeit nicht bewertbar")
+                prefix = "Letzter abgeschlossener Zyklus: " if protection_execution["cycle_id"] != s["loop_counter"] else ""
+                warnings.append(f"{prefix}{title} · {reason}. Anlage vor Ort prüfen; Herstellersteuerung nur bei gesichert exklusiver Steuerungsautorität nutzen.")
+        counterflow = protection_execution.get("manual_counterflow")
+        if (isinstance(counterflow, dict) and counterflow.get("status") == "OPPOSING_FLOW_OBSERVED"
+                and type(counterflow.get("zendure_ac_signed_w")) in (int, float)
+                and counterflow["zendure_ac_signed_w"] != 0):
+            prefix = "Letzter abgeschlossener Zyklus: " if protection_execution["cycle_id"] != s["loop_counter"] else ""
+            direction = ("Zendure lädt, Primärspeicher entlädt" if counterflow["zendure_ac_signed_w"] > 0
+                         else "Zendure entlädt, Primärspeicher lädt")
+            warnings.append(f"{prefix}Festmodus: gegenläufige Speicherleistung beobachtet ({direction}).")
     if mode == "SAFE_STATE":
         warnings.append("Safe-State aktiv")
     if s.get("command_uncertain_mqtt_active"):
@@ -5019,7 +5096,16 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
     )
     if mqtt_guidance_needed:
         warnings.append("Zendure Live-Status fehlt oder ist unvollständig: Ursache nicht belegt")
-    if s.get("command_not_effective_active"):
+    if s.get("mqtt_command_path_validity_reason") == "MQTT_LOCAL_TRANSPORT_UNAVAILABLE":
+        warnings.append("Lokaler MQTT-Sendepfad nicht verfügbar: Broker und Netzwerk prüfen. "
+                        "Der letzte Verbindungsstatus ist kein Sendebeleg. "
+                        "Bei offenem Schutzziel Anlage vor Ort prüfen.")
+    if s.get("command_unresolved_write") or effect_state_for_warning == "COMMAND_WRITE_UNRESOLVED":
+        warnings.append("Zendure-Gerätekommando ungeklärt · aktive Steuerung nicht verfügbar")
+        command_warning_title = "Gerätekommando ungeklärt"
+        command_warning = str(s.get("command_effect_state_reason") or s.get("command_effect_reason") or
+            "Aktive Steuerung nicht verfügbar. Anlage vor Ort prüfen; Herstellersteuerung nur bei gesichert exklusiver Autorität nutzen.")
+    elif s.get("command_not_effective_active"):
         command_warning_title = "Sollwertwirkung prüfen"
         command_warning = str(s.get("command_not_effective_reason") or "Sollwert nicht wirksam: Ziel und Istleistung stimmen nicht plausibel überein.")
     elif active_command_intent and not bool(s.get("zendure_flash_protection_active")):
@@ -5350,7 +5436,8 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
     api_request_text = "—" if api_request_ms is None else f"letzter Request {api_request_ms:.1f} ms"
     api_apply_text = "nicht im letzten Zyklus" if api_apply_ms is None else f"{api_apply_ms:.3f} ms"
     mqtt_public, mqtt_tone = _zendure_mqtt_public_status(s.get("zendure_mqtt_overall_status"))
-    effect_raw = s.get("command_effect_state_category") or s.get("command_effect_category") or ""
+    effect_raw = ("COMMAND_WRITE_UNRESOLVED" if s.get("command_unresolved_write") else
+                  s.get("command_effect_state_category") or s.get("command_effect_category") or "")
     effect_public, effect_tone = _command_effect_public_status(effect_raw)
     try:
         timing_obj = json.loads(str(s.get("last_cycle_timing_json") or "{}"))
@@ -5591,7 +5678,7 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
             "text": _mode_public_text(mode, target, s),
             "target": _signed_power_phrase(target),
             "target_raw": target,
-            "target_label": "Wirksames Ziel" if show_fixed_limit else "Ziel",
+            "target_label": ("Aktuelles Ziel" if target_limit_reason == "LATE_EFFECT_GUARD" else "Wirksames Ziel") if show_fixed_limit else "Ziel",
             "requested_target": fixed_requested_text,
             "limit_text": fixed_limit_text,
             "limit_reason": target_limit_reason if show_fixed_limit else "",

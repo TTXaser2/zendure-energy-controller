@@ -1,11 +1,11 @@
 {
-  "release_version": "18.3.0",
-  "release_label": "V18.3.0",
-  "build_id": "v18.3.0-20261201",
-  "document_status": "FINAL_CONTENT_VISUAL_REVIEW_PASS_RELEASE_APPROVAL_EXTERNAL",
-  "docx_sha256": "2e4e16e31412e3ad9570d939c222c41684b0c19d0bf7a8e49746f660aa6fd64d",
-  "pdf_sha256": "c86f24c58ff56b4fe81bd6532af9ba2fd8be8019bfb4f5ebde67f77f4c87377f",
-  "source_candidate": "V18.3.0 CP282 product scope unchanged; deployment correction, release status bound externally",
+  "release_version": "18.4.3",
+  "release_label": "V18.4.3",
+  "build_id": "v18.4.3-20261211",
+  "document_status": "CONTENT_VISUAL_REVIEW_PASS_EXTERNAL_TECHNICAL_RELEASE_REQUIRED",
+  "docx_sha256": "ffa492780dd11a3826643729bd4e72173e749fc6c61dd9c892c65efb46bbf39c",
+  "pdf_sha256": "8f14c6a428cf01d0bc0ddb40774c353079fdc2e0187362a6642755b81219a338",
+  "source_candidate": "CP397 final staging; CP396 held native Python 3.9.2 full startup, dual QA and isolated transaction PASS; exact final artifact acceptance separately required",
   "field_acceptance": "NOT_EVALUABLE_BEFORE_INSTALLATION",
   "release_hold": false
 }

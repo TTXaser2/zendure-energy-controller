@@ -696,6 +696,48 @@ def charts_html(result: Dict[str, Any]) -> str:
     html_parts.append("</div>")
     return "".join(html_parts)
 
+PROTECTION_REPORT_LABELS = {
+    "protection_care_execution_status": "Care-Ausführung",
+    "protection_manual_execution_status": "Festmodus-Ausführung",
+    "protection_manual_counterflow_status": "Beobachteter Gegenfluss",
+    "protection_care_threshold_need": "Care-Schutzbedarf (Schwelle)",
+    "protection_care_episode_need": "Care-Schutzbedarf (Episode)",
+    "protection_manual_demand": "Festmodus-Auftrag",
+    "protection_incident_persistence": "Incident-Persistenz",
+    "protection_demand_configuration_usable": "Nutzbare Schutzkonfiguration",
+    "protection_demand_current": "Aktuelle Bedarfsbeobachtung",
+    "protection_critical_need_seen": "Kritischer Bedarf beobachtet",
+    "protection_care_attention_required": "Care-Handlungsbedarf",
+    "protection_manual_attention_required": "Festmodus-Handlungsbedarf",
+}
+PROTECTION_REPORT_NOTE = ("Nur protokollierte, deduplizierte Messpunkte; keine Ereignisanzahl, Dauer, "
+                          "kausale Kommandowirkung oder bestätigte SOC-Zielerreichung. "
+                          "Fehlende oder unbekannte Werte sind kein Erfolgsnachweis.")
+
+
+def protection_report_rows(result):
+    observations = (result.get("v4_analysis") or {}).get("protection_observations")
+    if not observations:
+        return []
+    rows = [("Messpunkte mit erkannten Schutzdaten", observations["rows_with_recognized_observation"]),
+            ("Messpunkte ohne erkannte Schutzdaten", observations["rows_without_recognized_observation"]),
+            ("Physische Zielerreichung", "Nicht bewertbar (NOT_EVALUABLE)")]
+    for field, label in PROTECTION_REPORT_LABELS.items():
+        counts = observations["counts"].get(field, {})
+        values = [f"{code}: {count}" for code, count in counts.items() if count]
+        rows.append((label, "; ".join(values) if values else "Keine Messpunkte"))
+    return rows
+
+
+def protection_summary_html(result):
+    rows = protection_report_rows(result)
+    if not rows:
+        return ""
+    return ('<h3 id="schutzbeobachtungen">Historische Schutzbeobachtungen</h3>'
+            + '<p class="section-intro">' + html.escape(PROTECTION_REPORT_NOTE) + "</p>"
+            + "<table>" + _table(rows) + "</table>")
+
+
 def text_report(result: Dict[str, Any]) -> str:
     fq = result.get("fair_regulator_quality") or {}; ce = result.get("command_efficiency") or {}; db = result.get("deadband") or {}
     lines = [
@@ -721,6 +763,11 @@ def text_report(result: Dict[str, Any]) -> str:
         f"MQTT-Kommandos gesamt: {ce.get('commands_total',0)}, pro aktiver Stunde: {_per_hour(ce.get('commands_per_active_hour',0))}",
         "", "Ereignisse", "----------",
     ]
+    protection_rows = protection_report_rows(result)
+    if protection_rows:
+        # Insert before the existing event section.
+        lines[-3:-3] = ["", "Historische Schutzbeobachtungen", PROTECTION_REPORT_NOTE,
+                        *(f"{label}: {value}" for label, value in protection_rows)]
     for event in result.get("events", [])[:80]:
         lines.append(f"{event.get('time', '-')}: [{event.get('severity', '-')}] {event.get('text', '-')}")
     if not result.get("events"):

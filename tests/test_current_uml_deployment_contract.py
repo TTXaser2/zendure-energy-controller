@@ -71,7 +71,7 @@ def test_current_executable_mode(path, mode):
 
 def test_deferred_care_balance_remains_in_release_snapshot():
     text=(ROOT/'docs/ZEC_Master_Backlog.md').read_text()
-    sections=re.findall(r'^### ZEC-BL-GRAPH-BATCARE-BALANCE-001\s*\n([\s\S]*?)(?=^#{1,3} |\Z)', text,re.M)
+    sections=re.findall(r'^### ZEC-BL-GRAPH-BATCARE-BALANCE-001(?:[ \t]+–[^\n]+)?[ \t]*\n([\s\S]*?)(?=^#{1,3} |\Z)', text,re.M)
     assert any('DEFERRED_STAGE_B' in s and 'NO_SOURCE_AUTHORIZATION' in s for s in sections)
 
 
@@ -79,9 +79,13 @@ def check_deployment_order(text):
     sequence=('\npackage_preflight\n','\nsystem_dependency_preflight\n','\nclassify_mode\n',
               '\nmode_specific_preflight\n','PREFLIGHT_RESULT=PASS','SAFE_TO_INSTALL=yes',
               'INSTALLATION_STARTED=1','sudo tar -czf "$BACKUP" zendure-controller',
-              'BACKUP_CREATED=1','UPDATE_TREE_MUTATED=1','rsync -a --delete')
+              'BACKUP_CREATED=1','UPDATE_TREE_MUTATED=1','rsync -a --checksum --delete')
     positions=[text.index(token) for token in sequence]
     assert positions==sorted(positions)
+    copy_pos=text.index('rsync -a --checksum --delete')
+    early_verify=text.index('verify_manifest_at "$TARGET"',copy_pos)
+    assert copy_pos < early_verify < text.index('python3 tools/migrate_config_to_current.py',copy_pos)
+    assert early_verify < text.index('sudo install -o root -g root',copy_pos)
     package=text.split('package_preflight() {',1)[1].split('\n}',1)[0]
     for token in ('verify_manifest_at "$STAGED_ROOT"','verify_build_evidence_at "$STAGED_ROOT"',
                   'verify_release_tree_hygiene_at "$STAGED_ROOT"','verify_runtime_readiness_smoke "$STAGED_ROOT"'):

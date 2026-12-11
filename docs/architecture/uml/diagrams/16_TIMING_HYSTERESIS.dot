@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="16 — V18.3.0: Zeitachsen und Bestätigungen", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="16 — V18.4.3: Zeitachsen und Bestätigungen", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -13,6 +13,6 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  c [label="Care-Stufenjournal: abgeschlossene Controllerzyklen\nZwei verschiedene steigende Zyklus-IDs, gleiche Stufe + Floor\nDuplikat ignorieren; Rücksprung startet Kandidat neu"];
  ce [label="Persistierter Cursor / Event in DB-Transaktion\nphysical_effect_confirmed=false; keine Statuspoll-Ereignisse"];
  cycle->h;h->ht->hc;cycle->f;f->ft->fc;cycle->c;c->ce;
- note [shape=note,fillcolor="#fff4dc",label="S3: lokale Kalendergrenzen und Zeitprofile, keine monotone Persistenzuhr.\nUnabhängige Frische und Wall-Clock-Historie nicht verwechseln.\nKeine Hardwarewirkung aus einer Zeitbestätigung ableiten."];
+ note [shape=note,fillcolor="#fff4dc",label="S3: lokale Kalendergrenzen und Zeitprofile, keine monotone Persistenzuhr.\nUnabhängige Frische und Wall-Clock-Historie nicht verwechseln.\nHTTP-Wirkungs-/Retry-Evidenz: Original-Receipt, GET-Start nach Operation,\ndistinkte Reports; keine Verlängerung durch Cache.\nBegrenzte Care-Fortführung ohne Write separat (08).\nSchutzbedarfshistorie ist keine Wiederfreigabe alter Intents.\nKeine Hardwarewirkung aus einer Zeitbestätigung ableiten."];
  hc->note[style=dashed,arrowhead=none];fc->note[style=dashed,arrowhead=none];ce->note[style=dashed,arrowhead=none];
 }

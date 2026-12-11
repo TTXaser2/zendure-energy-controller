@@ -90,6 +90,12 @@ zec_restore_installation_tree() {
         echo "FEHLER: Rollback-Extraktion fehlgeschlagen; Zielbaum unverändert, Staging: $stage" >&2
         return 1
     fi
+    # Do not activate an older tree that may not understand negative command
+    # evidence, or remove newer evidence by replacing the current tree.
+    if ! zec_command_history_absent "$target" || ! zec_command_history_absent "$restored" privileged; then
+        echo "ROLLBACK_SAFETY_HOLD: Command-Historie vorhanden oder nicht prüfbar; beide Bestände bleiben erhalten: $stage" >&2
+        return 79
+    fi
     if ! zec_root_run mv -T "$target" "$rescued"; then
         echo "FEHLER: Zielbaum konnte nicht gesichert werden; Staging: $stage" >&2
         return 1
@@ -102,4 +108,71 @@ zec_restore_installation_tree() {
     fi
     echo "Vorheriger fehlgeschlagener Installationsbaum privat gesichert: $rescued"
     return 0
+}
+
+# Negative evidence must not disappear during a destructive tree transition.
+# Absence is only an inventory observation, never device completion evidence.
+# Treat malformed, temporary, symlink and case-variant markers as evidence too.
+zec_command_history_absent() {
+    local target="$1" found
+    local -a runner=()
+    [ "${2:-}" != privileged ] || runner=(zec_root_run)
+    "${runner[@]}" test -d "$target" && "${runner[@]}" test ! -L "$target" || return 1
+    found="$("${runner[@]}" find "$target" -maxdepth 1 -mindepth 1 \
+        \( -iname '.zec_command_continuity.json' -o -iname '.zec_command_continuity.json.*' \) \
+        -print -quit)" || return 1
+    [ -z "$found" ]
+}
+
+# A successful stop command alone is not the final quiescence proof.
+zec_verify_stopped_unit() {
+    local unit="$1" active pid
+    active="$(systemctl show "$unit" --property=ActiveState --value)" || return 1
+    pid="$(systemctl show "$unit" --property=MainPID --value)" || return 1
+    [ "$active" = inactive ] && [ "$pid" = 0 ]
+}
+
+# Hold the same kernel lock as instance_owner.py while the stopped tree is
+# backed up or modified. The trusted owner directory must not be concurrently
+# renamed by unrelated administrators. Do not truncate the diagnostic payload.
+zec_acquire_stopped_owner_lock() {
+    local target="$1" path old_umask
+    [ -z "${ZEC_STOPPED_OWNER_FD:-}" ] || return 0
+    path="$target/zendure_controller.instance.lock"
+    [ -d "$target" ] && [ ! -L "$target" ] || return 1
+    [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+    old_umask="$(umask)" || return 1
+    umask 077
+    if ! exec {ZEC_STOPPED_OWNER_FD}>>"$path"; then
+        umask "$old_umask"
+        return 1
+    fi
+    umask "$old_umask"
+    if ! flock -n -x "$ZEC_STOPPED_OWNER_FD"; then
+        zec_release_stopped_owner_lock
+        return 1
+    fi
+    # Guard accidental replacement of the lock pathname after opening it.
+    if [ -L "$path" ] || [ ! "$path" -ef "/proc/$$/fd/$ZEC_STOPPED_OWNER_FD" ]; then
+        zec_release_stopped_owner_lock
+        return 1
+    fi
+}
+
+zec_release_stopped_owner_lock() {
+    if [ -n "${ZEC_STOPPED_OWNER_FD:-}" ]; then
+        exec {ZEC_STOPPED_OWNER_FD}>&-
+        unset ZEC_STOPPED_OWNER_FD
+    fi
+}
+
+# Marker bytes and modes, including malformed evidence, are not normalized by
+# the installer. Prune marker directories as well as file/symlink variants.
+zec_normalize_install_permissions() {
+    local target="$1"
+    local -a marker=( \( -iname '.zec_command_continuity.json' -o -iname '.zec_command_continuity.json.*' -o -iname '.zec_protection_history.json' -o -iname '.zec_protection_history.json.*' \) -prune -o )
+    find "$target" "${marker[@]}" -type d -exec chmod 750 {} + || return 1
+    find "$target" "${marker[@]}" -type f -exec chmod 640 {} + || return 1
+    find "$target" "${marker[@]}" -type f -name '*.sh' -exec chmod 750 {} + || return 1
+    find "$target" "${marker[@]}" -type f -path '*/tools/*.py' -exec chmod 750 {} + || return 1
 }

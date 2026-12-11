@@ -135,6 +135,7 @@
       MIN_SOC_LIMIT:'Minimaler SOC erreicht',
       SAFE_STATE:'Schutzmodus aktiv',
       MQTT_DISCONNECTED:'MQTT-Verbindung getrennt',
+      MQTT_LOCAL_TRANSPORT_UNAVAILABLE:'Lokaler MQTT-Sendepfad nicht verfügbar',
       ZENDURE_MQTT_STALE:'Zendure-Telemetrie veraltet',
       GRID_STALE:'Netzmessung veraltet',
       SOC_STALE:'SOC veraltet',
