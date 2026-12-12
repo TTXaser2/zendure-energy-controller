@@ -1,13 +1,18 @@
-# Zendure Energy Controller – V18.4.3
+# Zendure Energy Controller – V18.4.4
 
-**Releasekandidat:** `18.4.3 / V18.4.3 / v18.4.3-20261211` · Installation nur aus separat technisch freigegebenem Paket. Letzter tatsächlich veröffentlichter und installierter Stand: V18.3.0 (`v18.3.0-20261201`). Keine Installation aus einem Sourcecheckpoint.
+**Finale Paketstufe – externe technische Freigabe erforderlich.**
 
-ZEC steuert Zendure-Speicher unter Berücksichtigung von Netzleistung, Speicherzuständen und Schutzgrenzen. Der freigegebene Kandidatenumfang umfasst die Hybrid-Verbesserung von Schutzbedarf, Festmodi, Command-Readback und Recovery, die mobile Warnungsdarstellung, 7D-Exportkorrektur, Speicherreserve und Auslieferungsidentität. MQTT ist der einzige Schreibpfad; HTTP liefert qualifizierte Leseevidenz. Ein tatsächlicher MQTT-Schreibausfall wird als fehlende Steuerungs-/Schutzfähigkeit eskaliert, nicht als physisch erfülltes Ziel. Keine produktiven HTTP-Writes, keine EVCC-Interlock-, SetConfig- oder Hersteller-Arbitrationsfreigabe.
+V18.4.4 / `v18.4.4-20261211` · FINAL_STAGING. Updatebasis V18.4.3 / `v18.4.3-20261211` (Feldbericht 11.12.2026 15:42 MEZ FULL_READY).
 
-- [Installations- und Feldabnahmevertrag (Kandidat)](README_INSTALLATION_V18_4_3.md)
+- Statusfarben getrennt nach tatsächlich ausgewählter gültiger SoC-/Leistungstelemetrie, MQTT-Gerätedaten, Readiness und Commandwirkung. HTTP-API eindeutig benannt. MQTT-Stale bleibt als eigene Warnung sichtbar; keine Grünfärbung echter Safety-/Commandfehler. Warnungsgruppenzähler im Popup erläutert.
+- Battery-Care-Schutzbilanz im vorhandenen Info-Popup, On-demand read-only aus bestehendem Journal; letzte Anforderung und letzte bestätigte Wirkung separat. Unvollständige Historie bleibt unbekannt. Tagesgraph unterscheidet strukturierte Reserve-Anforderung, bestätigte Neutralisierung, Stage-Wechsel und Notladevorfall/Recovery. Keine rückwirkende Care-Kausalität aus SoC-Kurven.
+- Telemetriestrategie: Nur MQTT / MQTT bevorzugt mit HTTP-Fallback / HTTP bevorzugt. Bestehende Keys, Werte, Defaults, Preview-/Commit-Pfad und Expertenparameter bleiben; Diagnose separat. Fehlende HTTP-Ersatztelemetrie erhält kontextspezifische Hilfe. MQTT bleibt einziger Commandowner, keine HTTP-Writes.
+- Regler-, Safety-, Command- und Recoverylogik gegenüber V18.4.3 unverändert. Kein Eingriff in bestehende Messdaten, keine Schema-/Migrationsänderung für dieses Delta. Physische Schutzwirkung aller Ladeepisoden weiterhin separat FIELD_PENDING.
+
+CP400 fokussierte QA 118 Tests + 26 Subtests und Browser 45/45; CP402 fokussierte QA 90 Tests + 394 Subtests und Browser 21/21 bestanden. CP405: autonome Dualregression je 3.902 Tests + 1.226 Subtests bestanden. Exakte finale Paketabnahme und technische Freigabe separat erforderlich. Keine Installation aus dem Checkpoint.
+
+- [Installation](README_INSTALLATION_V18_4_4.md)
 - [Dokumentationsindex](docs/INDEX.md)
-- [UML-Atlas (Kandidat)](docs/architecture/uml/INDEX.md)
-- [As-built](docs/architecture/ZEC_V18_4_3_As_Built.md)
-- [Releaseumfang](docs/releases/v18.4.3/RELEASE_INFO_V18_4_3.md)
-
-**Finale Paketstufe – externe technische Freigabe erforderlich.** V18.4.0, V18.4.1 und V18.4.2 sind unveränderlich registrierte, im Feld fehlgeschlagene private Pakete; nicht erneut installieren. Die beiden ersten Fehler (rsync-Größe/Mtime-Kollision und veralteter Python-Bytecode) wurden im V18.4.2-Feldablauf real behoben nachgewiesen. Der dritte Fehler betraf eine beim Import ausgewertete Union-Annotation unter Python 3.9.2. V18.4.3 korrigiert die Annotation und prüft tatsächliche Programmeinstiege mit dem systemd-Zielinterpreter vor der produktiven Mutation. CP396: native Python-3.9.2-Qualifikation, autonome Dualregression und acht isolierte Transaktionen bestanden. Exakte finale technische Paketabnahme und Feldabnahme separat erforderlich. Keine neue Regler- oder Safety-Semantik; keine Pi-/OS-Migration.
+- [UML-Atlas](docs/architecture/uml/INDEX.md)
+- [As-built](docs/architecture/ZEC_V18_4_4_As_Built.md)
+- [Releaseumfang](docs/releases/v18.4.4/RELEASE_INFO_V18_4_4.md)

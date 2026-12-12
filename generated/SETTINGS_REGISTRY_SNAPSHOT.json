@@ -11859,7 +11859,7 @@
         },
         "level": "base",
         "search_terms": [
-          "Zendure lokale API Diagnose aktiv",
+          "HTTP-API Diagnoseseite aktiv",
           "ZENDURE_LOCAL_API_ENABLED",
           "Schnittstellen & Datenquellen",
           "Zendure Local API",
@@ -12116,7 +12116,7 @@
         },
         "level": "base",
         "search_terms": [
-          "Zendure lokale API nur als Fallback",
+          "MQTT-Telemetrie bevorzugen (HTTP als Fallback)",
           "ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY",
           "Schnittstellen & Datenquellen",
           "Zendure Local API",
@@ -12181,7 +12181,7 @@
         },
         "level": "base",
         "search_terms": [
-          "Zendure lokale API für Telemetrie nutzen",
+          "HTTP-API für Telemetrie nutzen",
           "ZENDURE_LOCAL_API_USE_FOR_TELEMETRY",
           "Schnittstellen & Datenquellen",
           "Zendure Local API",
@@ -12192,7 +12192,7 @@
           "FOR",
           "TELEMETRY"
         ],
-        "short": "Wenn aktiv, darf der Controller die lokale Zendure-API als zusätzliche Telemetriequelle für SOC, Istleistung und Akkutemperatur verwenden. Das ist ein Fallback gegen den bekannten Fall, dass Zendure nach Broker-/Raspberry-Neustart keine MQTT-Sensordaten mehr publiziert.",
+        "short": "Aus: nur MQTT-Telemetrie. Ein: gültige HTTP-Telemetrie kann verwendet werden. Die Auswahl MQTT bevorzugt (HTTP als Fallback) oder HTTP bevorzugt erfolgt über den nächsten Schalter. Lokale Geräte-IP erforderlich; unabhängig von der Diagnoseseite. Kommandos bleiben MQTT.",
         "when": "Nur bei gültiger lokaler Geräteverbindung. Ergänzende Werte werden auf Aktualität geprüft; diese Einstellung sendet keine zusätzlichen Leistungskommandos."
       },
       "key": "ZENDURE_LOCAL_API_USE_FOR_TELEMETRY",

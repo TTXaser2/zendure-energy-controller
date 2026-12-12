@@ -1,11 +1,11 @@
 {
-  "release_version": "18.4.3",
-  "release_label": "V18.4.3",
-  "build_id": "v18.4.3-20261211",
-  "document_status": "CONTENT_VISUAL_REVIEW_PASS_EXTERNAL_TECHNICAL_RELEASE_REQUIRED",
-  "docx_sha256": "ffa492780dd11a3826643729bd4e72173e749fc6c61dd9c892c65efb46bbf39c",
-  "pdf_sha256": "8f14c6a428cf01d0bc0ddb40774c353079fdc2e0187362a6642755b81219a338",
-  "source_candidate": "CP397 final staging; CP396 held native Python 3.9.2 full startup, dual QA and isolated transaction PASS; exact final artifact acceptance separately required",
+  "release_version": "18.4.4",
+  "release_label": "V18.4.4",
+  "build_id": "v18.4.4-20261211",
+  "document_status": "CONTENT_VISUAL_REVIEW_PASS_FINAL_STAGING",
+  "docx_sha256": "9a53b0d31dcc3d4a1cb32bf6a885df82b41ea6fc093ce9b2022ef756fb533f97",
+  "pdf_sha256": "bd76d69ddf97b0b5b02e8c33e4caae298f17dd77d4ab61309ae43e41a1eac6fd",
+  "source_candidate": "CP405 held dual PASS; three final-stage pages visually reviewed; external technical acceptance separate",
   "field_acceptance": "NOT_EVALUABLE_BEFORE_INSTALLATION",
   "release_hold": false
 }

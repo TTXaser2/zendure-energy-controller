@@ -29,3 +29,6 @@
 
 
 CP392: V18.4.3 gegenüber V18.4.2 – alle 26 Diagrammsemantiken REVIEWED_UNCHANGED; ausschließlich Versionslabel geändert. Blätter 07/09/21/26: einzige referenzierte Sourceänderung ist die Python-3.9-kompatible Annotation in mqtt_bridge.py, keine Änderung der Funktionskörper. Alle übrigen Source-Hashes identisch. SVG-Render bytegenau bis auf Label; PNG-Basis reproduziert, neue Render identischer Geometrie, Pixeldelta ausschließlich im Titel. Fachliche und visuelle CP378-Reviewbasis bleibt; kein Produkt-/Feld-/Release-PASS. Neue Installer-Startpfadprüfung im aktuellen As-built dokumentiert. RELEASE_HOLD.
+
+
+CP404: V18.4.4 gegenüber CP398. 09/18/21/23/26: unabhängige Messwert-/Transportbewertung, Readiness, Journalabfrage on demand und getrennte Reserve-/Stage-/Notlade-Marker; Settingswahl bildet bestehende Booleans ab. 25: Primärgrenzen unverändert. Kein Eingriff in Regelung, Writer, Safety, Evidenzkausalität. 26/26 frühere PNGs reproduziert; 21 ausschließlich Versionslabel, 5 geänderte Blätter visuell geprüft. Zusätzliche Source-Bindungen für Popup, Marker und Settings ergänzt. Assistenzreview, kein unabhängiger menschlicher Audit; RELEASE_HOLD, keine Produkt-/Feldfreigabe.

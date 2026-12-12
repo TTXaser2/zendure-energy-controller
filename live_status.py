@@ -40,7 +40,7 @@ def zendure_source_summary(soc_source: Any, soc_current: bool,
     sources = (soc if soc_current else set()) | (ac if ac_current else set())
     if not sources:
         return "Telemetrie nicht aktuell" if soc or ac else "Quelle unbekannt"
-    label = "API + MQTT" if len(sources) == 2 else ("lokale API" if "API" in sources else "MQTT")
+    label = "HTTP-API + MQTT" if len(sources) == 2 else ("HTTP-API" if "API" in sources else "MQTT")
     complete = bool(soc and ac and soc_current and ac_current)
     return f"{label} · {'aktuell' if complete else 'teilweise aktuell'}"
 

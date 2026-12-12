@@ -154,7 +154,7 @@
     if (!ring) return;
     const n = validSoc(soc);
     ring.style.setProperty('--soc', n === null ? 0 : n);
-    ring.classList.toggle('is-unknown', n === null);
+    ring.classList.toggle('is-unknown', n === null || tone === 'unknown');
     ring.classList.toggle('is-warn', tone === 'warn');
     ring.classList.toggle('is-bad', tone === 'bad');
     const value = $('.zec-soc-ring-inner strong', ring);
@@ -730,7 +730,11 @@
           }
         }
       }
-      if(this.careMarkers().length)entries.push('<span class="zec-legend-item">◆ bestätigter Notladevorfall / Reserve wiederhergestellt</span>');
+      const markerKinds=new Set(this.careMarkers().map(m=>m.kind));
+      for(const [kind,label,tone] of [['stage_transition','Care-Stufenwechsel (Anforderung/Policy, keine Wirkungsbestätigung)','is-care-grid'],['reserve_requested','Reservebegrenzung angefordert','is-care-grid'],['reserve_neutral_confirmed','Entladeschutz: Neutralisierung bestätigt','is-care'],['failure_confirmed','Notladung nicht wirksam','is-care-emergency'],['reserve_recovered','Reserve wiederhergestellt','is-care']]){
+        if(markerKinds.has(kind))entries.push(`<span class="zec-legend-item"><i class="zec-legend-line is-dashed ${tone}"></i>${escapeHtml(label)}</span>`);
+      }
+      if(this.careDetails&&!markerKinds.size)entries.push('<span class="zec-legend-item">Keine belegten Care-Marker im verfügbaren Tagesverlauf</span>');
       const windows=adjacentValues(segments.filter(s=>s.known!==false&&s.night_start&&s.night_end).map(s=>`${s.night_start}–${s.night_end}`));
       if(windows.length)entries.push(`<span class="zec-legend-item"><i class="zec-legend-area"></i>Nachtfenster ${escapeHtml(windows.join(' → '))}</span>`);
       if(segments.some(s=>s.known===false))entries.push('<span class="zec-legend-item">Historische Konfiguration teilweise nicht verfügbar</span>');
@@ -870,7 +874,7 @@
       for(const marker of this.careMarkers()){
         const minute=number(marker.minute);
         if(minute===null||minute<0||minute>=1440)continue;
-        ctx.strokeStyle=marker.kind==='failure_confirmed'?css('--zec-red'):(marker.kind==='stage_transition'?css('--zec-amber'):css('--zec-green'));
+        ctx.strokeStyle=marker.kind==='failure_confirmed'?css('--zec-red'):(['stage_transition','reserve_requested'].includes(marker.kind)?css('--zec-amber'):css('--zec-green'));
         ctx.lineWidth=1.5;ctx.setLineDash([3,3]);ctx.beginPath();
         ctx.moveTo(x(minute),pad.t);ctx.lineTo(x(minute),h-pad.b);ctx.stroke();ctx.setLineDash([]);
       }
@@ -908,7 +912,11 @@
         if(markers.length||careAt){
           const failures=markers.filter(item=>item.kind==='failure_confirmed').length;
           const transitions=markers.filter(item=>item.kind==='stage_transition').length;
+          const requests=markers.filter(item=>item.kind==='reserve_requested').length;
+          const confirmations=markers.filter(item=>item.kind==='reserve_neutral_confirmed').length;
           const eventSummary=failures?`${markers.length} Ereignisse · ${failures} × Ladung nicht wirksam`:
+            confirmations?`${markers.length} Ereignisse · Neutralisierung bestätigt`:
+            requests?`${markers.length} Ereignisse · Reservebegrenzung angefordert`:
             transitions?`${markers.length} Ereignisse · ${transitions} Anforderungswechsel, Wirkung offen`:
             markers.length?`${markers.length} gespeicherte Care-Ereignisse`:
             `Schutzgrenze ${fmtSoc(careAt.effective_discharge_floor_soc)} (Konfiguration)`;
@@ -933,7 +941,8 @@
   function setupInfoPopovers(){
     const pop=$('#zecInfoPopover'), title=$('#zecInfoTitle'), body=$('#zecInfoText'), closeButton=$('#zecInfoClose');let current=null;
     const mobileQuery=window.matchMedia('(max-width:620px)');
-    const close=()=>{pop.hidden=true;pop.classList.remove('is-mobile-panel','is-warning-panel');pop.style.left='';pop.style.top='';current=null;};
+    let careRequest=null;
+    const close=()=>{careRequest?.abort();careRequest=null;pop.hidden=true;pop.classList.remove('is-mobile-panel','is-warning-panel');pop.style.left='';pop.style.top='';current=null;};
     const humanApiMode=value=>({"Fallback-only":"Nur als Rückfallquelle","fallback-only":"Nur als Rückfallquelle","primary":"Primärquelle","disabled":"Deaktiviert"})[String(value||'')]||String(value||'—');
     const humanWorker=value=>({"IDLE":"wartet / inaktiv","RUNNING":"aktiv","BACKOFF":"wartet nach Fehler","DISABLED":"deaktiviert"})[String(value||'').toUpperCase()]||String(value||'—');
     const renderBody=(button)=>{
@@ -957,7 +966,34 @@
       body.scrollTop=0;
     };
     const positionDesktop=(button)=>{const r=button.getBoundingClientRect();const pr=pop.getBoundingClientRect();let left=r.right-pr.width;let top=r.bottom+8;if(left<12)left=12;if(left+pr.width>innerWidth-12)left=innerWidth-pr.width-12;if(top+pr.height>innerHeight-12)top=r.top-pr.height-8;pop.style.left=`${Math.max(12,left)}px`;pop.style.top=`${Math.max(12,top)}px`;};
-    const open=(button)=>{current=button;title.textContent=button.dataset.infoTitle||'Information';renderBody(button);pop.hidden=false;pop.classList.toggle('is-mobile-panel',mobileQuery.matches);pop.classList.toggle('is-warning-panel',button.classList.contains('zec-warning-chip'));pop.style.left='';pop.style.top='';requestAnimationFrame(()=>{body.scrollTop=0;if(!mobileQuery.matches)positionDesktop(button);});};
+    const loadCareHistory=async(button)=>{
+      const request=new AbortController();careRequest=request;
+      const section=document.createElement('section');section.className='zec-info-section';
+      const heading=document.createElement('h4');heading.textContent='Battery Care · Schutzbilanz';section.appendChild(heading);
+      const content=document.createElement('div');content.textContent='Gespeicherte Eingriffe werden gelesen…';content.setAttribute('role','status');section.appendChild(content);body.prepend(section);
+      const stamp=value=>typeof value==='number'&&Number.isFinite(value)&&value>0?new Date(value*1000).toLocaleString('de-DE'):'Nicht belegt';
+      const timeout=setTimeout(()=>request.abort(),5000);
+      try{
+        const response=await fetch(apiUrl('/status-care-history'),{cache:'no-store',signal:request.signal});
+        if(!response.ok)throw new Error('history unavailable');
+        const data=await response.json();
+        if(current!==button||careRequest!==request||pop.hidden)return;
+        content.textContent='';
+        if(data.status!=='recorded'){content.textContent='Gespeicherte Schutz-Historie nicht verfügbar.';return;}
+        const names={RESERVE_POLICY:'Entladeschutz',PV_PRIORITY_REQUESTED:'PV-Pflegeladung',GRID_REQUESTED:'Netzpflegeladung',EMERGENCY_REQUESTED:'Notladung'};
+        for(const [key,label] of Object.entries(names)){
+          const stage=data.stages?.[key]||{};
+          const row=document.createElement('div');row.className='zec-info-grid';
+          for(const [k,v] of [[label+' · Anforderung',stamp(stage.last_request_epoch)],['Letzte bestätigte Wirkung',stamp(stage.last_effect_epoch)]]){
+            const l=document.createElement('span');l.textContent=k;const b=document.createElement('b');b.textContent=v;row.append(l,b);
+          }content.appendChild(row);
+        }
+        const note=document.createElement('p');note.className='zec-info-note';note.textContent='Nur gespeicherte Beobachtungen'+(data.truncated?' (Auszug begrenzt)':'')+'. Nicht belegt bedeutet weder ausgefallen noch nie erfolgt. Ladeanforderungen allein belegen keine Gerätewirkung.';content.appendChild(note);
+        if(!mobileQuery.matches)positionDesktop(button);
+      }catch(_){if(current===button&&careRequest===request&&!pop.hidden)content.textContent='Gespeicherte Schutz-Historie nicht verfügbar.';}
+      finally{clearTimeout(timeout);}
+    };
+    const open=(button)=>{careRequest?.abort();careRequest=null;current=button;title.textContent=button.dataset.infoTitle||'Information';renderBody(button);pop.hidden=false;pop.classList.toggle('is-mobile-panel',mobileQuery.matches);pop.classList.toggle('is-warning-panel',button.classList.contains('zec-warning-chip'));pop.style.left='';pop.style.top='';if(button.dataset.zecCareHelp==='zendure')loadCareHistory(button);requestAnimationFrame(()=>{body.scrollTop=0;if(!mobileQuery.matches)positionDesktop(button);});};
     $$('.zec-info-button,.zec-warning-chip').forEach(btn=>{btn.addEventListener('click',e=>{e.stopPropagation();current===btn&&!pop.hidden?close():open(btn);});});
     closeButton?.addEventListener('click',e=>{e.stopPropagation();close();});
     document.addEventListener('click',e=>{if(!e.target.closest('.zec-info-button,.zec-warning-chip')&&!e.target.closest('#zecInfoPopover'))close();});
@@ -1041,7 +1077,11 @@
           text('zendure.system_soc_text',fmtSoc(record.soc_fresh?record.soc_percent:null));
           // Source attribution follows the same 1-Hz sample as power and SOC.
           if(typeof record.source_text==='string')text('zendure.source',record.source_text);
-          setRing('zendure',record.soc_fresh?record.soc_percent:null,record.soc_fresh?(latestStructure?.zendure?.tone||'ok'):'unknown');
+          setRing('zendure',record.soc_fresh?record.soc_percent:null,record.soc_fresh?(latestStructure?.zendure?.units?.[0]?.tone||'unknown'):'unknown');
+          const zf=$('[data-card="zendure"] .zec-card-footer');
+          const socCurrent=record.soc_fresh===true && ['MQTT','Lokale API'].includes(record.soc_source);
+          const acCurrent=record.fresh===true && ['MQTT','Lokale API','MQTT + Lokale API'].includes(record.ac_source);
+          if(zf)setDot(zf,socCurrent&&acCurrent?'ok':(socCurrent||acCurrent?'warn':'unknown'));
         }
       }
       const meta=latestStructure?.[key];

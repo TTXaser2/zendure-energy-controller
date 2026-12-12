@@ -143,7 +143,7 @@ class V12112Rc3StatusV2Tests(unittest.TestCase):
         s.update({"zendure_mqtt_overall_status":"ZENDURE_MQTT_RETAINED_ONLY", "zendure_mqtt_live_confirmed":False})
         payload = web_ui.build_status_view_payload(cfg, s)
         self.assertIn('Zendure-App', payload['zendure']['command_warning'])
-        self.assertTrue(any('Zendure Live-Status' in x for x in payload['system']['warnings']))
+        self.assertTrue(any('Zendure-MQTT-Telemetrie' in x for x in payload['system']['warnings']))
 
     def test_rejected_measurement_diagnostics_are_bounded_scalars_under_existing_lock(self):
         source = inspect.getsource(controller_logic.ZendureController)

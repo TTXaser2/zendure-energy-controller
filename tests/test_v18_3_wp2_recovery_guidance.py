@@ -17,7 +17,7 @@ def test_manual_app_action_is_optional_not_a_resync_promise(status,connected):
     assert 'keine bestätigte Kommandowirkung' in warning
     assert 'synchronisiert den aktiven Sollwert' not in warning
     if not connected: assert 'Brokerverbindung prüfen' in warning
-    assert any('Zendure Live-Status' in w for w in p['system']['warnings'])
+    assert any('Zendure-MQTT-Telemetrie' in w for w in p['system']['warnings'])
     html=render_status_page_v2({'UI_MODE':'standard'},p,analysis_available=True,analysis_port=8081)
     assert 'Ursache nicht belegt' in html
 

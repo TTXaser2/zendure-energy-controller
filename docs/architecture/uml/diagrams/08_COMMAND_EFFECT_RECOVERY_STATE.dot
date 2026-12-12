@@ -1,5 +1,5 @@
 digraph Effect {
- graph [rankdir=TB,bgcolor=white,pad=.25,nodesep=.26,ranksep=.35,labelloc=t,label="08 — Command Effect & Recovery | V18.4.3",fontname="DejaVu Sans",fontsize=20];
+ graph [rankdir=TB,bgcolor=white,pad=.25,nodesep=.26,ranksep=.35,labelloc=t,label="08 — Command Effect & Recovery | V18.4.4",fontname="DejaVu Sans",fontsize=20];
  node [shape=box,style="rounded,filled",fillcolor=white,fontname="DejaVu Sans",fontsize=10.5,margin=".13,.07"];
  edge [fontname="DejaVu Sans",fontsize=9,color="#444444"];
  entry [group="main",label="Effect Monitor: ausstehende MQTT-Writes abgleichen\nUngeklärter Write: getrennte Recovery, kein aktiver Retry\nVorbereitung: keine Wirkung eines ungesendeten Targets behaupten"];

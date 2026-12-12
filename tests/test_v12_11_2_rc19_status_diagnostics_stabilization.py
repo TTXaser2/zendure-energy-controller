@@ -274,9 +274,9 @@ class Rc19LocalApiUiTests(unittest.TestCase):
         self.assertEqual("letzter Request 30.2 ms", result["diag"]["api_request_text"])
         self.assertEqual([], result["events"]["technical_restrictions"])
         rendered = status_page_v2.render_status_page_v2(cfg, result, analysis_available=True, analysis_port=8090)
-        self.assertIn("API-Hintergrundworker", rendered)
-        self.assertIn("Zendure Local API, asynchron", rendered)
-        self.assertIn("API-Snapshotübernahme, synchron", rendered)
+        self.assertIn("HTTP-Hintergrundworker", rendered)
+        self.assertIn("Zendure HTTP-API, asynchron", rendered)
+        self.assertIn("HTTP-Snapshotübernahme, synchron", rendered)
 
     def test_api_fallback_active_is_named(self):
         _, result = self._api_payload(zendure_telemetry_source="LOCAL_API", zendure_local_api_fallback_active=True,

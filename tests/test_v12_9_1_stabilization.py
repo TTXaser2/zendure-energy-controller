@@ -126,7 +126,7 @@ class V1291StabilizationTests(unittest.TestCase):
         s.update({"zendure_mqtt_overall_status":"ZENDURE_MQTT_RETAINED_ONLY", "zendure_mqtt_live_confirmed":False})
         cfg = {"MANUAL_MODE":"AUTO", "NIGHT_DISCHARGE_ENABLED":False, "MEASUREMENT_LOG_MODE":"off"}
         html = build_status_page(cfg, s)
-        self.assertIn("Zendure Live-Status", html)
+        self.assertIn("MQTT-Live-Daten fehlen", html)
         self.assertIn("Zendure-App", html)
         self.assertIn('data-zec-warning="zendure"', html)
 

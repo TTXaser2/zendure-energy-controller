@@ -152,7 +152,7 @@
       let text = `Derzeit ohne Wirkung: ${driverLabel} erfüllt die Aktivierungsbedingung nicht.`;
       if (s.key.startsWith('MANUAL_FIXED_') || s.key.startsWith('MANUAL_') && s.key.endsWith('_AFTER_TARGET')) text = 'Gespeichert, aber derzeit inaktiv: Der zugehörige feste manuelle Modus ist nicht ausgewählt.';
       else if (s.key.startsWith('NIGHT_')) text = 'Gespeichert, aber derzeit inaktiv: Nachtbetrieb ist ausgeschaltet.';
-      else if (s.key.startsWith('ZENDURE_LOCAL_API_') && s.key !== 'ZENDURE_LOCAL_API_ENABLED') text = 'Derzeit ohne Wirkung: Die lokale Zendure-API ist ausgeschaltet.';
+      else if (s.key.startsWith('ZENDURE_LOCAL_API_') && rule.key === 'ZENDURE_LOCAL_API_USE_FOR_TELEMETRY') text = 'Derzeit ohne Wirkung: HTTP-Telemetrie ist ausgeschaltet.';
       else if (s.key.startsWith('MEASUREMENT_') && currentByKey('MEASUREMENT_LOG_MODE') === 'off') text = 'Derzeit ohne Wirkung: Measurement-Logging ist ausgeschaltet.';
       messages.push({kind:'inactive', text});
     }
@@ -204,9 +204,9 @@
       if (reserve !== null && reserve !== '' && Number(reserve) < n('MIN_SOC_PERCENT')) notices.push({kind:'warning',text:'Der Nacht-Reserve-SOC liegt unter dem globalen Mindest-SOC und wird beim Preview blockiert.'});
       if (reserve !== null && reserve !== '' && Number(reserve) > n('MAX_SOC_PERCENT')) notices.push({kind:'warning',text:'Der Nacht-Reserve-SOC liegt über MAX_SOC; die feste Nachtentladung kann dadurch sehr früh oder gar nicht starten.'});
     }
-    if (categoryName === 'Schnittstellen & Datenquellen' && currentByKey('ZENDURE_LOCAL_API_ENABLED') === true) {
+    if (categoryName === 'Schnittstellen & Datenquellen' && currentByKey('ZENDURE_LOCAL_API_USE_FOR_TELEMETRY') === true) {
       const interval = n('INTERVAL_SECONDS');
-      if (n('ZENDURE_LOCAL_API_CONTROL_TIMEOUT_CAP_SECONDS') >= .75*interval) notices.push({kind:'warning',text:'Local-API-Control-Timeout erreicht mindestens 75 % des Regelintervalls; bei Nutzung im relevanten Pfad steigt das Laufzeitrisiko.'});
+      if (n('ZENDURE_LOCAL_API_CONTROL_TIMEOUT_CAP_SECONDS') >= .75*interval) notices.push({kind:'warning',text:'HTTP-Abfrage-Timeout erreicht mindestens 75 % des Regelintervalls; die asynchrone Erfassung kann verzögert werden.'});
       if (n('ZENDURE_LOCAL_API_TIMEOUT_SECONDS') >= interval) notices.push({kind:'warning',text:'Der volle Local-API-Timeout ist mindestens so lang wie das Regelintervall. Der Zugriff läuft asynchron, kann aber Snapshot-Aktualisierung verzögern.'});
     }
     return notices;
@@ -334,6 +334,7 @@
     category.sections.forEach(section => section.settings.forEach(s => {
       if (!settingVisibleInMode(s)) return;
       if (s.key === NIGHT_COMPOUNDS.start.minute || s.key === NIGHT_COMPOUNDS.end.minute) return;
+      if (app.mode === 'standard' && s.key === TELEMETRY_FALLBACK && telemetryPair()) return;
       count += 1;
     }));
     return count;
@@ -481,6 +482,53 @@
     }
     return `<div class="primary-source-guide ${status}" data-primary-source-profile="${esc(profile)}"><div class="primary-source-guide-copy"><b>${esc(title)}</b><span>${esc(detail)}</span><small>${esc(meta)}</small></div><button type="button" class="primary-source-jump" data-primary-source-jump="${esc(targetKey)}">Zu den Quellen-Einstellungen</button></div>`;
   }
+  const TELEMETRY_USE = 'ZENDURE_LOCAL_API_USE_FOR_TELEMETRY';
+  const TELEMETRY_FALLBACK = 'ZENDURE_LOCAL_API_TELEMETRY_FALLBACK_ONLY';
+  const TELEMETRY_LABELS = {mqtt:'Nur MQTT', fallback:'MQTT bevorzugt · HTTP-Fallback', http:'HTTP bevorzugt'};
+  function telemetryPair() {
+    const use = settingByKey(TELEMETRY_USE), fallback = settingByKey(TELEMETRY_FALLBACK);
+    return use && fallback && use.value_type === 'bool' && fallback.value_type === 'bool'
+      && applicabilityVisible(use) && applicabilityVisible(fallback) ? [use, fallback] : null;
+  }
+  function telemetryMode(use, fallback) {
+    if (use === false) return 'mqtt';
+    if (use === true && fallback === true) return 'fallback';
+    if (use === true && fallback === false) return 'http';
+    return '';
+  }
+  function telemetryStrategyHtml() {
+    const pair = telemetryPair();
+    if (!pair) return '';
+    const [use, fallback] = pair;
+    const selected = telemetryMode(currentValue(use), currentValue(fallback));
+    const effective = telemetryMode(use.effective, fallback.effective);
+    const configured = telemetryMode(use.configured, fallback.configured);
+    const dirty = pair.some(spec => app.draft.has(spec.key));
+    const issues = issueForKeys(pair.map(spec => spec.key));
+    const disabled = !pair.every(spec => spec.editable && spec.available !== false);
+    const label = mode => TELEMETRY_LABELS[mode] || 'Nicht bestimmt';
+    const ipMissing = selected !== 'mqtt' && selected !== '' && !String(currentByKey('ZENDURE_LOCAL_IP') || '').trim();
+    return `<article class="setting-row${dirty?' dirty':''}${issues.some(i=>i.blocking)?' has-error':''}" data-telemetry-strategy${app.mode==='standard'?` data-setting="${TELEMETRY_USE}"`:''}>
+      <div class="setting-copy"><div class="setting-title-line"><label class="setting-label" for="telemetryStrategy">Zendure-Telemetriequelle</label>${helpButton('setting', TELEMETRY_USE, use.label)}</div><div class="setting-help">Wählt die Strategie für SoC, Leistung und Rückmeldungen. Die tatsächliche Datenquelle und ihre Gültigkeit zeigt die Statusseite. Die HTTP-Diagnoseseite ist unabhängig.</div></div>
+      <div class="setting-editor"><div class="setting-control"><select id="telemetryStrategy"${disabled?' disabled':''}>${selected?'':'<option value="" selected disabled>Bitte auswählen …</option>'}${Object.entries(TELEMETRY_LABELS).map(([key,text])=>`<option value="${key}"${selected===key?' selected':''}>${esc(text)}</option>`).join('')}</select></div>
+      <div class="setting-help">Wirksame Konfiguration: <b>${esc(label(effective))}</b>${dirty || configured!==effective?` · Gespeichert: ${esc(label(configured))}`:''}<br>Kommandopfad: MQTT (HTTP-Kommandos noch nicht verfügbar).</div>${ipMissing?'<div class="setting-help">Lokale Geräte-IP für HTTP konfigurieren; ohne IP ist keine HTTP-Telemetrie möglich.</div>':''}${issueHtml(issues)}<div class="field-meta"><span class="meta-pill live">Änderungen prüfen und speichern wie bisher</span></div></div></article>`;
+  }
+  function setTelemetryStrategy(mode) {
+    const pair = telemetryPair();
+    if (!pair || !Object.prototype.hasOwnProperty.call(TELEMETRY_LABELS, mode) || !pair.every(spec => spec.editable && spec.available !== false)) return;
+    const [use, fallback] = pair;
+    // MQTT only leaves the inactive preference untouched, including a prior draft.
+    const changes = [[use,mode !== 'mqtt']];
+    if (mode !== 'mqtt') changes.push([fallback, mode === 'fallback']);
+    changes.forEach(([spec,value]) => {
+      if (same(value,spec.configured)) app.draft.delete(spec.key); else app.draft.set(spec.key,value);
+      clearValidationIssuesForKeys([spec.key]);
+      validateSingleSetting(spec,value).forEach(addValidationIssue);
+    });
+    app.preview = null;
+    scheduleRenderAfterInput();
+    requestAnimationFrame(()=>$('#telemetryStrategy')?.focus({preventScroll:true}));
+  }
   function settingHtml(s) {
     const visible = dependencyVisible(s);
     if (!settingVisibleInMode(s)) return '';
@@ -572,7 +620,9 @@
     body += categoryGuidanceHtml(c.name);
     let renderedSettings = 0;
     c.sections.forEach((section, index) => {
-      const rowParts = section.settings.map(settingHtml).filter(Boolean);
+      const hasTelemetry = section.settings.some(s => s.key === TELEMETRY_USE) && telemetryPair();
+      const rowParts = section.settings.filter(s => !hasTelemetry || app.mode === 'expert' || ![TELEMETRY_USE,TELEMETRY_FALLBACK].includes(s.key)).map(settingHtml).filter(Boolean);
+      if (hasTelemetry) rowParts.unshift(telemetryStrategyHtml());
       renderedSettings += rowParts.length;
       if (!rowParts.length) return;
       // Registry position is stable across visibility filters; category identity
@@ -960,6 +1010,8 @@
     scheduleRenderAfterInput();
   }
   function bindInputs() {
+    const telemetry = $('#telemetryStrategy');
+    if (telemetry) telemetry.onchange = () => setTelemetryStrategy(telemetry.value);
     $$('[data-night-time]').forEach(el => {
       el.onchange = () => setNightCompound(el.dataset.nightTime, el.value);
     });
@@ -1134,7 +1186,7 @@
   function targetForSettingKey(key) {
     const kind = nightCompoundForKey(key);
     if (kind) return document.querySelector(`[data-compound="night-${kind}"]`);
-    return document.querySelector(`[data-setting="${CSS.escape(key)}"]`);
+    return document.querySelector(`[data-setting="${CSS.escape(key)}"]`) || ([TELEMETRY_USE,TELEMETRY_FALLBACK].includes(key) ? $('[data-telemetry-strategy]') : null);
   }
   function logicalIssueTargets(keys) {
     const out = [];
