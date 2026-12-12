@@ -13,9 +13,10 @@ import math
 import os
 import sqlite3
 from typing import Any, Mapping, Sequence
+from pathlib import Path
 
 from battery_care_policy import in_care_season
-from battery_care_stage_events import STAGES
+from battery_care_stage_events import REQUESTED, STAGES
 from measurement_db import resolve_measurement_db_path
 
 
@@ -148,11 +149,100 @@ def care_day_lines(segments: Sequence[Mapping[str, Any]], day: str,
     return sorted(result, key=lambda item: (item["start_minute"], item["end_minute"]))
 
 
+def _reserve_evidence(encoded: Any) -> tuple[bool, bool]:
+    """Existing reserve journal: request and independently confirmed neutral effect."""
+    try:
+        data = json.loads(encoded or "{}")
+        if not isinstance(data, dict):
+            return False, False
+        target = data.get("requested_target_w")
+        cycle = data.get("cycle_id")
+        if type(target) not in (int, float) or target != 0 or type(cycle) is not int or cycle <= 0:
+            return False, False
+        soc, floor = data.get("soc"), data.get("reserve_soc")
+        if not all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 100 for v in (soc, floor)) or soc > floor:
+            return False, False
+        power = data.get("measured_power_w")
+        confirmed = (data.get("physical_effect_confirmed") is True
+                     and type(power) in (int, float) and math.isfinite(power) and abs(power) <= 30)
+        return True, confirmed
+    except (ValueError, TypeError, OverflowError):
+        return False, False
+
+
+def care_last_interventions(journal_path: str, *, limit: int = 10000) -> dict[str, Any]:
+    """On-demand bounded view of retained journal evidence, never a new recorder.
+
+    Null means no qualified timestamp in the read window, not 'never occurred'.
+    Stage events prove dispatch intent, not physical charging or causal energy.
+    """
+    stages = {key: {"last_request_epoch": None, "last_effect_epoch": None}
+              for key in ("RESERVE_POLICY", "PV_PRIORITY_REQUESTED", "GRID_REQUESTED", "EMERGENCY_REQUESTED")}
+    result = {"status": "unavailable", "truncated": None, "stages": stages,
+              "scope": "RETAINED_JOURNAL_OBSERVATIONS_ONLY"}
+    path = Path(journal_path).absolute()
+    if not path.is_file():
+        result["status"] = "not_recorded"
+        return result
+    conn = None
+    try:
+        cap = max(1, min(10000, int(limit)))
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)
+        rows = conn.execute(
+            "SELECT event_type,started_at,ended_at,status,"
+            "CASE WHEN length(detail_json)<=16384 THEN detail_json ELSE NULL END "
+            "FROM operational_events WHERE event_type IN "
+            "('battery_care_stage_transition','battery_care_reserve_reached') "
+            "ORDER BY started_at DESC,id DESC LIMIT ?", (cap + 1,))
+        result.update(status="recorded", truncated=False)
+
+        def latest(stage, field, epoch):
+            if type(epoch) not in (int, float) or not math.isfinite(epoch) or epoch <= 0:
+                return
+            prev = stages[stage][field]
+            if prev is None or epoch > prev:
+                stages[stage][field] = epoch
+
+        for idx, (kind, started, ended, status, encoded) in enumerate(rows):
+            if idx >= cap:
+                result["truncated"] = True
+                break
+            if kind == "battery_care_reserve_reached":
+                requested, confirmed = _reserve_evidence(encoded)
+                if requested:
+                    latest("RESERVE_POLICY", "last_request_epoch", started)
+                if (confirmed and status == "resolved" and type(started) in (int, float)
+                        and type(ended) in (int, float) and ended >= started):
+                    latest("RESERVE_POLICY", "last_effect_epoch", ended)
+                continue
+            try:
+                info = json.loads(encoded or "{}")
+                if not isinstance(info, dict):
+                    continue
+                stage = info.get("stage_to")
+                cycle, watts = info.get("controller_cycle_id"), info.get("requested_power_w")
+                if (stage in REQUESTED and info.get("stage_from") in STAGES
+                        and info.get("source") == "distinct_completed_controller_cycles"
+                        and info.get("physical_effect_confirmed") is False
+                        and type(cycle) is int and cycle > 0 and type(watts) is int and watts > 0):
+                    latest(stage, "last_request_epoch", started)
+            except (ValueError, TypeError, OverflowError):
+                continue
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        result.update(status="unavailable", truncated=None)
+        for stage in stages.values():
+            stage.update(last_request_epoch=None, last_effect_epoch=None)
+    finally:
+        if conn is not None:
+            conn.close()
+    return result
+
+
 def care_day_incidents(config: Mapping[str, Any], day: str, *, limit: int = 150) -> dict[str, Any]:
     """Bounded, read-only event-history query (not the recent-event UI window).
 
-    Only persisted confirmed emergency failures and persisted resolved times
-    qualify. Missing DB/tables are explicit, not invented 'no incidents'.
+    Existing emergency incidents, observed stage changes and structured reserve
+    requests/effects are separate marker families. Missing history is explicit.
     """
     target_day = date.fromisoformat(day)
     start = datetime.combine(target_day, datetime.min.time()).timestamp()
@@ -214,6 +304,32 @@ def care_day_incidents(config: Mapping[str, Any], day: str, *, limit: int = 150)
                               "physical_effect_confirmed": False})
             except (ValueError, TypeError, OverflowError):
                 continue
+        # Reserve events are not charge episodes. Keep request and confirmed
+        # neutral effect separate; never infer either from the SoC curve.
+        try:
+            reserves = conn.execute(
+                "SELECT id,started_at,ended_at,status,"
+                "CASE WHEN length(detail_json)<=16384 THEN detail_json ELSE NULL END "
+                "FROM operational_events WHERE event_type='battery_care_reserve_reached' "
+                "AND ((started_at>=? AND started_at<?) OR (ended_at>=? AND ended_at<?)) "
+                "ORDER BY started_at,id LIMIT ?",
+                (start, end, start, end, max(1, min(300, int(limit)))),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            reserves = []
+        for event_id, started, ended, status, encoded in reserves:
+            requested, confirmed = _reserve_evidence(encoded)
+            for epoch, kind in ((started, "reserve_requested" if requested else None),
+                                (ended, "reserve_neutral_confirmed" if confirmed and status == "resolved"
+                                 and type(started) in (int, float) and type(ended) in (int, float)
+                                 and ended >= started else None)):
+                if kind is None or type(epoch) not in (int, float) or not start <= epoch < end:
+                    continue
+                local = datetime.fromtimestamp(epoch)
+                items.append({"event_id": int(event_id), "kind": kind,
+                              "minute": local.hour * 60 + local.minute + local.second / 60,
+                              "source": "persistent_reserve_event",
+                              "physical_effect_confirmed": kind == "reserve_neutral_confirmed"})
         return {"status": "recorded", "items": sorted(items, key=lambda r: (r["minute"], r["event_id"]))}
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return {"status": "unavailable", "items": []}

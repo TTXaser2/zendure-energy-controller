@@ -105,7 +105,7 @@ if [ ! -e "$TARGET" ]; then
   fi
 fi
 case "$INSTALLED_VERSION/$INSTALLED_BUILD" in
-  "18.4.3/v18.4.3-20261211"|"18.4.2/v18.4.2-20261210"|"18.4.1/v18.4.1-20261210"|"18.4.0/v18.4.0-20261210"|"18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
+  "18.4.4/v18.4.4-20261211"|"18.4.3/v18.4.3-20261211"|"18.4.2/v18.4.2-20261210"|"18.4.1/v18.4.1-20261210"|"18.4.0/v18.4.0-20261210"|"18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
   *) echo "FEHLER: Uninstaller verweigert unbekannte/partielle Installation: $INSTALLED_VERSION / $INSTALLED_BUILD"; false ;;
 esac
 STATE="$(python3 "$SCRIPT_DIR/deployment_contract.py" classify --expected-version "$INSTALLED_VERSION" --expected-build "$INSTALLED_BUILD" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"

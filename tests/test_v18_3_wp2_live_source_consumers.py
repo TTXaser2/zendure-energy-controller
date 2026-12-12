@@ -60,7 +60,7 @@ def test_newer_soc_cannot_refresh_older_ac_pair():
     assert structural['source']==live['source_text']=='MQTT · teilweise aktuell'
 
 
-@pytest.mark.parametrize('fallback,source,summary', [(True,'MQTT','MQTT · aktuell'),(False,'Lokale API','lokale API · aktuell')])
+@pytest.mark.parametrize('fallback,source,summary', [(True,'MQTT','MQTT · aktuell'),(False,'Lokale API','HTTP-API · aktuell')])
 def test_actual_source_not_shared_label_or_transport(fallback,source,summary):
     _,state,cfg,_,_,_,_=setup(fallback=fallback)
     state.zendure_telemetry_source='misleading shared label'
@@ -77,7 +77,7 @@ def test_mixed_pair_and_disconnect_preserve_original_receipts():
     before=(state._soc_received_monotonic,dict(state._power_received_monotonic))
     live=build_live_status(cfg,state)['zendure']
     assert live['ac_source']=='MQTT + Lokale API' and live['soc_source']=='MQTT'
-    assert live['source_text']=='API + MQTT · aktuell'
+    assert live['source_text']=='HTTP-API + MQTT · aktuell'
     assert payload(cfg,state.snapshot())['zendure']['source']==live['source_text']
     assert (state._soc_received_monotonic,dict(state._power_received_monotonic))==before
 

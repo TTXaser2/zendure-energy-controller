@@ -120,6 +120,7 @@ class V12114WarningCounterTests(unittest.TestCase):
         self.assertEqual("warn", payload["system"]["kind"])
         self.assertEqual("Warnung 2", payload["system"]["label"])
         self.assertEqual(1, len([x for x in payload["system"]["warnings"] if x.startswith("Offenes Betriebsereignis:")]))
+        self.assertIn("Offenes Betriebsereignis: Zendure-Telemetrie nicht aktuell (2 offene Gruppen)", payload["system"]["warnings"])
 
 
 if __name__ == "__main__":

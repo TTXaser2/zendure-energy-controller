@@ -2,7 +2,7 @@ digraph Atlas {
 graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.25,ranksep=0.4,labelloc=t,fontname="DejaVu Sans",fontsize=17];
 node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=10,margin="0.12,0.08"];
 edge [fontname="DejaVu Sans",fontsize=9,color="#455a64"];
-label="09 — V18.4.3 Komponenten und Evidenzpfade";
+label="09 — V18.4.4 Komponenten und Evidenzpfade";
 subgraph cluster_obs {label="Quellen / ausgewählte Beobachtungen"; color="#aabccc";
  grid [label="Grid: SMA UDP / Shelly HTTP\nWert + Plausibilität + Frische"];
  primary [label="Primärspeicher: EVCC / Custom MQTT / Modbus\nPower, SoC, Kapazität getrennt qualifiziert"];
@@ -19,7 +19,7 @@ cycle [label="finish_cycle: Graphpunkt, V4 / CSV bzw. DB-Queue\nV3-Writer: Run /
 journal [label="OperationalEventJournal: eigener 2-s-Worker\nCare-Stufe: 2 verschiedene abgeschlossene Zyklen\nReserve: Anforderung ≠ bestätigte Neutralität\n100%-Beobachter; Hersteller-SoC (26), dedupliziert\nSchutzbedarfshistorie: kein aktueller Command-Permit"];
 urgent [label="Bestätigter Notlade-Mismatch (08)\nkurzer Write-through, Fehlerstatus / Retry\nRecovery anhand frischer SoC-Proben",fillcolor="#fff3d5"];
 core->cycle; state->journal;cmd->urgent [style=dashed];urgent->journal;
-live [label="Status-Live 1 s / Struktur 3 s (21)\nQuellenfrische, Readback, HOLD, Pi-Ampel\nHerstellerstatus nur Diagnose\nFehlende Schutzfähigkeit: Warnung/Eskalation"];
+live [label="Status-Live 1 s / Struktur 3 s (21)\nQuellenfrische, Readback, HOLD, Pi-Ampel\nMesswertgültigkeit unabhängig vom MQTT-Pfad\nCare-Popup: Journal on demand, keine Geräteabfrage\nHerstellerstatus nur Diagnose\nFehlende Schutzfähigkeit: Warnung/Eskalation"];
 care [label="Graph V3 / Care-Cross-DB (23)\nread-only: Run, Policy, GAP, Inspector\nkeine Care-Kausalität"];
 analyzer [label="Fast-Capture Field Analyzer\nread-only"];
 state->live; journal->live; cycle->care;journal->care;cycle->analyzer;

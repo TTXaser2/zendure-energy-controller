@@ -14,7 +14,7 @@ class TestRC15UiGraphPolish(unittest.TestCase):
         self.assertIn('class="zec-storage-layout', html)
         self.assertIn('class="zec-soc-ring', html)
         self.assertIn('data-zec-warning="zendure"', html)
-        self.assertIn('Zendure Live-Status', html)
+        self.assertIn('MQTT-Live-Daten fehlen', html)
         self.assertIn('Zendure-App', html)
         self.assertNotIn('zec-alert-strip', html)
 

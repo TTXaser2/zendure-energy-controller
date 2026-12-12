@@ -9,7 +9,7 @@
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(20.16 928.07)">
 <title>CommandSeq</title>
 <polygon fill="white" stroke="transparent" points="-20.16,20.16 -20.16,-928.07 1093.66,-928.07 1093.66,20.16 -20.16,20.16"/>
-<text text-anchor="middle" x="536.75" y="-887.91" font-family="DejaVu Sans" font-size="20.00">07 — V18.4.3: MQTT Command&#45;Owner und gestufte Vorbereitung</text>
+<text text-anchor="middle" x="536.75" y="-887.91" font-family="DejaVu Sans" font-size="20.00">07 — V18.4.4: MQTT Command&#45;Owner und gestufte Vorbereitung</text>
 <!-- start -->
 <g id="node1" class="node">
 <title>start</title>

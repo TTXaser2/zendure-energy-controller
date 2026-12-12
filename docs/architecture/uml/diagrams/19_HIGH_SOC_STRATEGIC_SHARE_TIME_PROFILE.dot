@@ -39,7 +39,7 @@ pipeline->e;
 
 meaning [shape=note,fillcolor="#eef7ff",label="Begriffsebenen sauber trennen:\nHIGH_SMA_SOC = Harvest-Branch/Reason\nmorning|midday|afternoon|default = Zeitprofil\nSTRATEGIC_SHARE|EXPORT_CAPTURE|BOTH_EQUAL = Auswahlprovenienz\nCHARGE/HOLD/... = current_mode\n→ STRATEGIC_SHARE ist kein Betriebsmodus."];
 math->meaning[style=dashed,arrowhead=none];
-future [shape=note,fillcolor="#fff7df",label="Aktueller V18.4.3-Sourcevertrag:\nVier HARVEST_HIGH_SMA_SOC_PROFILE_*-TIME-Settings;\n_harvest_time_profile() liest konfigurierbare Grenzen.\nUngültige Uhrzeit: jeweiliger Default; falsche Reihenfolge: alle Defaults."];
+future [shape=note,fillcolor="#fff7df",label="Aktueller V18.4.4-Sourcevertrag:\nVier HARVEST_HIGH_SMA_SOC_PROFILE_*-TIME-Settings;\n_harvest_time_profile() liest konfigurierbare Grenzen.\nUngültige Uhrzeit: jeweiliger Default; falsche Reihenfolge: alle Defaults."];
 profiles->future[style=dashed,arrowhead=none];
 rule [shape=note,fillcolor="#f7f7f7",label="Normative Grenze:\nAktuell vermeidbare Einspeisung hat Vorrang vor strategischer Ladeverteilung.\nDarum gewinnt ExportCapture immer dann, wenn Strategic Share weniger Zendure-Ladung verlangen würde."];
 compare->rule[style=dashed,arrowhead=none];

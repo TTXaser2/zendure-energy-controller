@@ -1,0 +1,39 @@
+{
+  "format": "ZEC_BUILD_EVIDENCE_V1",
+  "release": {
+    "version": "18.4.4",
+    "label": "V18.4.4",
+    "build_id": "v18.4.4-20261211"
+  },
+  "status": "PASS",
+  "test_file_count": 390,
+  "full_regression": {
+    "status": "PASS",
+    "tests": 3902,
+    "subtests": 1226
+  },
+  "resourcewarning_regression": {
+    "status": "PASS",
+    "tests": 3902,
+    "subtests": 1226,
+    "warnings_mode": "error::ResourceWarning"
+  },
+  "scope": "Actual CP405 held autonomous dual regression; exact final artifact acceptance separately required. Native target preflight at normal installation; no current native field PASS claimed.",
+  "qa_source_sha256": "ad3bd0138bfab2b5ea6756c57d97d52bac4c42525a6b78814988d7f1592c9825",
+  "raw_evidence_sha256": {
+    "DEPENDENCIES.json": "071107a758899600d001a0a463148a3f6ae6a2a76631e90ddd3e6dab2b5792da",
+    "DUAL.json": "7ccf767c836e90d048adfbba60affcdb87c401394d592ee3fc269c2ba8de8616",
+    "strict.log": "de535350f4e9d9089e12fa1867ae6b1d01c7d584986337528ebf9ca00e2df623",
+    "collection.log": "fca2e1bfd805dd61727769095f268c4e87b598990be5ec2e1c23aa2a71709308",
+    "strict.run.json": "693ee46cdaa22810371ec4e780f1147d9e9151e4061858bf9b02c336d92fe995",
+    "strict.worker.json": "fcdbbc6e610b9461846ebba5887d474962f250aed9db51584acdf8764545b28f",
+    "PROJECTION_REVIEW.json": "9adcf4cee3f418ea94b884fe094c672bd55267060181b93ca56f283b2994a56d",
+    "regular.log": "9a46f252a5ddd1d53f45373622da12d6cba173cae6dba70978d18f287e619fcb",
+    "regular.run.json": "b9fa0d2b31033e80a91723fce5226d65421639b4155cf123d7b5acd8ceb9c0a4",
+    "source_digest.txt": "a99ea2ec2bcec325f877886cf2f2d33fe6b5e37efb07b462c6866ef2a97bb4c2",
+    "PROJECTION_FILES.txt": "889784390276c28b49d2d8ee371d77dc30474b3c68f805c4f4d2d41f0698bbfd",
+    "regular.worker.json": "9510c8fc79f86abb13b090ad570c645f6387eb2514997caa57b6302d38679981"
+  },
+  "field_status": "FIELD_PENDING",
+  "publication_status": "PUBLICATION_PENDING"
+}

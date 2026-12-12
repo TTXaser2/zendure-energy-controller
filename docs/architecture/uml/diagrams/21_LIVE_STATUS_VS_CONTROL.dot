@@ -2,7 +2,7 @@ digraph Atlas {
 graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.25,ranksep=0.4,labelloc=t,fontname="DejaVu Sans",fontsize=17];
 node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=10,margin="0.12,0.08"];
 edge [fontname="DejaVu Sans",fontsize=9,color="#455a64"];
-label="21 — V18.4.3 Status, Messung und Regler: getrennte Takte";
+label="21 — V18.4.4 Status, Messung und Regler: getrennte Takte";
 rx [label="Hintergrundquellen: SMA / Shelly / MQTT / Modbus / lokale API\nOriginale Beobachtungszeit, Geräte- und Quellenkontext"];
 state [label="ControllerState / Empfänger-Snapshots\nPrimärleistung und SoC separat frisch; Zendure AC und SoC separat\nPlausibilität, monotones Alter, Source-Validity"];
 rx->state;
@@ -12,7 +12,7 @@ struct [label="GET /status-view-data — Poll 3.000 ms\nState, Care, Readback, H
 state->control;state->live;state->struct;
 ctx [shape=note,fillcolor="#fff3d5",label="MQTT-Kontextvergleich unter State-Lock, rein lesend.\nMismatch: Power/SoC/Alter/Last-Value ausblenden.\nProducer/Control invalidieren alten Kontext separat.\nVerspäteter GET verändert keine neue Quellenbindung."];
 live->ctx [style=dashed,arrowhead=none];
-merge [label="Statuskarten K01–K07\nseparate server_epoch_ms / snapshot_epoch_ms Watermarks\nLive-Reapply nur wenn Live-Zeit ≥ Strukturzeit\nMehrgeräte-SoC: kapazitätsgewichtete Struktur bleibt erhalten\nSafety-/Command-Warnung nicht durch normales Live-Label ersetzen\nKeine Schutzwirkungsbehauptung aus HTTP-Lesedaten"];
+merge [label="Statuskarten K01–K07\nseparate server_epoch_ms / snapshot_epoch_ms Watermarks\nLive-Reapply nur wenn Live-Zeit ≥ Strukturzeit\nMehrgeräte-SoC: kapazitätsgewichtete Struktur bleibt erhalten\nSafety-/Command-Warnung nicht durch normales Live-Label ersetzen\nMesswertfarbe aus gültiger selektierter Quelle; MQTT separat\nReadiness bestimmt Regelungsstatus; keine Schutzwirkungsbehauptung aus HTTP-Lesedaten"];
 live->merge;struct->merge;
 mini [label="GET /grid-mini-data — Poll 3.000 ms\n5/15 min: tatsächliche Controllerpunkte; 60 min: Minutenwerte\nältere V3-Buckets, aktuelle Rohsamples bevorzugt; keine Gap-Interpolation"];
 history [label="SoC-Tagesverlauf / Graph-Historie (25)\nPrimär-MIN/MAX getrennt nullable mit Sampleprovenienz\nkeine heutige Konfiguration als historische Grenze"];

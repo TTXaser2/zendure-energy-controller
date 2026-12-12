@@ -1,5 +1,5 @@
 digraph CommandSeq {
- graph [rankdir=TB, bgcolor="white",pad=.28,nodesep=.28,ranksep=.42,labelloc=t,label="07 — V18.4.3: MQTT Command-Owner und gestufte Vorbereitung",fontname="DejaVu Sans",fontsize=20];
+ graph [rankdir=TB, bgcolor="white",pad=.28,nodesep=.28,ranksep=.42,labelloc=t,label="07 — V18.4.4: MQTT Command-Owner und gestufte Vorbereitung",fontname="DejaVu Sans",fontsize=20];
  node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=11,margin=".14,.08"];
  edge [fontname="DejaVu Sans",fontsize=9,color="#45576b"];
  start [label="Aktueller signed Target → Intent\nKonfiguration, SOC, Richtungs-Cap, Late-Effect-Guard",shape=ellipse];

@@ -1405,7 +1405,9 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
     @app.get("/", response_class=HTMLResponse)
     def homepage():
         cfg = config_manager.get()
-        return html_or_headless(build_status_page, cfg, state.snapshot(),
+        snap = state.snapshot()
+        snap["settings_runtime"] = config_manager.status()
+        return html_or_headless(build_status_page, cfg, snap,
             full_soc_observed_epoch=event_journal.full_soc_last_epoch(cfg))
 
     @app.get("/status_old", response_class=HTMLResponse)
@@ -1433,12 +1435,20 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
             if cached is not None and built is not None and 0 <= now - built < 1.0:
                 return dict(cached)
         snap = state.snapshot()
+        snap["settings_runtime"] = config_manager.status()
         cfg = config_manager.get()
         payload = build_status_view_payload(cfg, snap,
             full_soc_observed_epoch=event_journal.full_soc_last_epoch(cfg))
         with status_view_lock:
             status_view_cache.update({"built_monotonic": now, "payload": payload})
         return payload
+
+    @app.get("/status-care-history")
+    def status_care_history():
+        # Only requested when the existing card information popup is opened.
+        # No device IO, no journal initialization, no extra polling cycle.
+        from battery_care_graph_history import care_last_interventions
+        return care_last_interventions(event_journal.path())
 
     @app.get("/status-live-data")
     def status_live_data():
@@ -1822,6 +1832,7 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
             return HTMLResponse(build_headless_page(cfg), status_code=403)
         token = csrf_token_for(request)
         snap = state.snapshot()
+        snap["settings_runtime"] = config_manager.status()
         status_payload = build_status_view_payload(cfg, snap)
         response = HTMLResponse(build_settings_page(
             cfg, csrf_token=token, system_payload=status_payload.get("system"),
@@ -2161,7 +2172,9 @@ def create_app(config_manager: ConfigManager, state: ControllerState, on_config_
 
     @app.get("/graph", response_class=HTMLResponse)
     def graph_page():
-        return html_or_headless(build_graph_page, config_manager.get(), state.snapshot())
+        snap = state.snapshot()
+        snap["settings_runtime"] = config_manager.status()
+        return html_or_headless(build_graph_page, config_manager.get(), snap)
 
     @app.get("/logs/current.csv")
     def current_csv_log():
@@ -5095,7 +5108,7 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
         or (bool(s.get("mqtt_connected")) and mqtt_overall in {"ZENDURE_MQTT_STALE", "ZENDURE_MQTT_PARTIAL_STALE"})
     )
     if mqtt_guidance_needed:
-        warnings.append("Zendure Live-Status fehlt oder ist unvollständig: Ursache nicht belegt")
+        warnings.append("Zendure-MQTT-Telemetrie fehlt oder ist unvollständig: Ursache nicht belegt")
     if s.get("mqtt_command_path_validity_reason") == "MQTT_LOCAL_TRANSPORT_UNAVAILABLE":
         warnings.append("Lokaler MQTT-Sendepfad nicht verfügbar: Broker und Netzwerk prüfen. "
                         "Der letzte Verbindungsstatus ist kein Sendebeleg. "
@@ -5121,8 +5134,8 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
         command_warning_title = "MQTT-Zustand unsicher"
         command_warning = str(s.get("command_uncertain_mqtt_reason") or "Letzter aktiver Sollwert wurde bei unsicherem Zendure-MQTT-Zustand gesendet.")
     elif mqtt_guidance_needed:
-        command_warning_title = "Zendure Live-Status fehlt"
-        command_warning = "Zendure Live-Status fehlt oder ist unvollständig. " + _mqtt_recovery_guidance(bool(s.get("mqtt_connected")))
+        command_warning_title = "MQTT-Live-Daten fehlen"
+        command_warning = "Zendure-MQTT-Telemetrie fehlt oder ist unvollständig. " + _mqtt_recovery_guidance(bool(s.get("mqtt_connected")))
 
     soc_age = _safe_float(s.get("last_soc_update_age_seconds"))
     soc_explicitly_valid = bool(s.get("soc_valid", True) and s.get("soc_fresh", True))
@@ -5188,7 +5201,12 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
         max_charge_w=cfg.get("MAX_CHARGE_POWER_W"),
         max_discharge_w=cfg.get("MAX_DISCHARGE_POWER_W"),
     )
-    zendure_tone = "warn" if command_warning else (units[0].get("tone") if len(units) == 1 else ("warn" if any(u.get("tone") != "ok" for u in units) else "ok"))
+    # Card footer is selected telemetry quality, never command or MQTT alarm colour.
+    # The independent SoC ring retains its per-unit SOC boundary semantics.
+    selected_telemetry = _selected_telemetry_diagnostics(
+        s, soc_current=zendure_soc_current and system_soc is not None, power_current=power_current)
+    zendure_tone = ("ok" if all(o["current"] for o in selected_telemetry.values()) else
+                    "warn" if any(o["current"] for o in selected_telemetry.values()) else "unknown")
 
     primary_power = _safe_float(_first_snapshot_value(
         s, "sma_battery_display_power", "second_battery_power_w", "norm_second_battery_power_w", "sma_battery_power", "second_battery_power"
@@ -5347,8 +5365,8 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
     fixed_projection = fixed_mode_projection_text(cfg, s, mode)
     night_projection = night_mode_projection_text(cfg, s, mode) if mode == "NIGHT_DISCHARGE" else ""
     projection = fixed_projection or night_projection
-    mode_tone = "bad" if mode == "SAFE_STATE" else ("warn" if command_warning else "ok")
-    mode_status = "Schutzmodus aktiv" if mode == "SAFE_STATE" else ("Regelung eingeschränkt" if command_warning else "Regelung aktiv · aktuell")
+    # The actual mode/command readiness is assigned below, after source diagnostics.
+    # No device I/O and no change to the readiness endpoint or safety gates.
 
     db_path = str(s.get("measurement_db_path") or resolve_measurement_db_path(cfg) or "")
     metrics = get_system_metrics(db_path or "/", ttl_s=5.0)
@@ -5381,8 +5399,6 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
     api_error_code = str(s.get("zendure_local_api_latest_error_code") or "NONE")
     telemetry_source = str(s.get("zendure_telemetry_source") or "").strip()
     fallback_active = bool(s.get("zendure_local_api_fallback_active"))
-    selected_telemetry = _selected_telemetry_diagnostics(s, soc_current=zendure_soc_current and system_soc is not None,
-                                                        power_current=power_current)
     selected_api = [key for key, item in selected_telemetry.items()
                     if item["current"] and item["source"] in ("Lokale API", "MQTT + Lokale API")]
     selected_mqtt = [key for key, item in selected_telemetry.items()
@@ -5549,18 +5565,18 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
         1 for event in active_event_rows
         if str(event.get("event_type") or "") == "battery_care_emergency_failure"
     )
-    seen_event_titles = set()
+    grouped_events = {}
     for event in active_event_rows:
-        title = str(event.get("title") or event.get("event_type") or "Betriebsereignis").strip()
-        marker = title.casefold()
-        if not title or marker in seen_event_titles:
-            continue
-        seen_event_titles.add(marker)
-        if str(event.get("event_type") or "") == "battery_care_emergency_failure" and care_failure_count > 1:
-            title += f" ({care_failure_count} offene Vorfälle)"
+        title = str(event.get("title") or event.get("event_type") or "Betriebsereignis").strip() or "Betriebsereignis"
+        marker = (str(event.get("severity") or "").lower(), title.casefold())
+        grouped_events.setdefault(marker, []).append(event)
+    for (severity, _), group in grouped_events.items():
+        event = group[0]
+        title = str(event.get("title") or event.get("event_type") or "Betriebsereignis").strip() or "Betriebsereignis"
+        if len(group) > 1:
+            noun = "Vorfälle" if event.get("event_type") == "battery_care_emergency_failure" else "Gruppen"
+            title += f" ({len(group)} offene {noun})"
         warnings.append(f"Offenes Betriebsereignis: {title}")
-        if len(seen_event_titles) >= 5:
-            break
     open_error_count = sum(1 for e in active_event_rows if str(e.get("severity") or "").lower() == "error")
     open_warning_count = sum(1 for e in active_event_rows if str(e.get("severity") or "").lower() == "warning")
     active_warning_group_count = base_warning_count + open_warning_count
@@ -5622,6 +5638,37 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
                          "valid": s.get("mqtt_command_path_valid") is True,
                          "age_s": s.get("mqtt_command_path_age_seconds")}
     readback_diagnostics = _readback_diagnostics(s)
+    try:
+        runtime_ready = bool(build_ready_payload(cfg, s)["ready"])
+    except (TypeError, ValueError, OverflowError):
+        runtime_ready = False
+    if isinstance(s.get("settings_runtime"), dict) and s["settings_runtime"].get("control_allowed") is False:
+        runtime_ready = False
+    http_telemetry_current = (api_worker_enabled and identity_status == "MATCHED"
+                              and api_snapshot_valid and not api_snapshot_stale
+                              and len(selected_api) == 2 and not selected_mqtt)
+    http_replaces_mqtt = (http_telemetry_current and runtime_ready and cycle_rule_tone == "ok"
+                         and not cycle_slow_warning and readback_diagnostics.get("quality") in
+                         {"HTTP_COMPLETE", "BOTH_COMPLETE_AGREE", "MIXED"}
+                         and not readback_diagnostics.get("conflicts"))
+    mqtt_only_warning = command_warning_title == "MQTT-Live-Daten fehlen"
+    if mqtt_only_warning:
+        if http_telemetry_current:
+            command_warning += " Die ausgewählte HTTP-Telemetrie ist aktuell. MQTT bleibt der Kommandopfad."
+        elif not cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY"):
+            command_warning += " In Settings die lokale HTTP-API für Telemetrie aktivieren und die Geräte-IP konfigurieren, sofern unterstützt."
+        elif not local_ip_present:
+            command_warning += " In Settings die lokale Geräte-IP für die HTTP-API konfigurieren."
+        else:
+            command_warning += " HTTP-Ersatztelemetrie nicht vollständig gültig: Geräte-IP und Erreichbarkeit prüfen."
+    mode_restricted = (not runtime_ready or cycle_rule_tone != "ok" or cycle_slow_warning
+                       or bool(command_warning and not (mqtt_only_warning and http_replaces_mqtt)))
+    mode_tone = "bad" if mode == "SAFE_STATE" else ("warn" if mode_restricted else "ok")
+    mode_status = "Schutzmodus aktiv" if mode == "SAFE_STATE" else ("Regelung eingeschränkt" if mode_restricted else "Regelung aktiv · aktuell")
+    # A missing MQTT telemetry stream with valid HTTP and command prerequisites
+    # is a warning, not a failed command path. Broker/command faults are never downgraded.
+    if http_replaces_mqtt and mqtt_tone == "bad":
+        mqtt_tone = "warn"
     diagnostic_summary = _diagnostic_summary(
         rule_tone=cycle_rule_tone, broker_connected=s.get("mqtt_connected") is True,
         mqtt_tone=mqtt_tone, recovery_phase=mqtt_recovery["phase"], api_tone=api_tone,
@@ -5629,12 +5676,14 @@ def build_status_view_payload(cfg: Dict[str, Any], s: Dict[str, Any], *,
         selected=selected_telemetry, transport=command_transport, readback=readback_diagnostics,
         command_complete=bool(s.get("zendure_command_state_complete")), effect_tone=effect_tone, effect_raw=effect_raw,
         cycle_slow_warning=cycle_slow_warning)
+    if http_replaces_mqtt and diagnostic_summary["reasons"] == ["MQTT-Broker / Gerätegruppen: eingeschränkt"]:
+        diagnostic_summary["text"] = "Regelung bereit · MQTT-Telemetrie eingeschränkt"
     if mode == "SAFE_STATE":
         status_kind = "bad"
         system_status = "Safe-State"
     elif open_error_count:
         status_kind = "bad"
-        system_status = f"Fehler {open_error_count}"
+        system_status = f"Fehler {open_error_count}" + (f" · Warnung {active_warning_group_count}" if active_warning_group_count else "")
     elif active_warning_group_count:
         status_kind = "warn"
         system_status = f"Warnung {active_warning_group_count}"

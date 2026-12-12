@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# ZEC private correction staging after CP382: not an installable release.
+# ZEC V18.4.4 held release staging; not an installable release.
 # Safety contract: no product mutation before preflight, build proof, manifest,
 # platform dependency checks and verified backup; on failure support+rollback.
 set -Eeuo pipefail
@@ -11,12 +11,12 @@ PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
 unset ZEC_STOPPED_OWNER_FD
 
-EXPECTED_VERSION_ARG="v18_4_3"
-EXPECTED_SOURCE_VERSION="18.3.0"
-EXPECTED_SOURCE_BUILD_ID="v18.3.0-20261201"
-EXPECTED_TARGET_VERSION="18.4.3"
-EXPECTED_TARGET_BUILD_ID="v18.4.3-20261211"
-SOURCE_MANIFEST="V18_4_3_SOURCE_MANIFEST.sha256"
+EXPECTED_VERSION_ARG="v18_4_4"
+EXPECTED_SOURCE_VERSION="18.4.3"
+EXPECTED_SOURCE_BUILD_ID="v18.4.3-20261211"
+EXPECTED_TARGET_VERSION="18.4.4"
+EXPECTED_TARGET_BUILD_ID="v18.4.4-20261211"
+SOURCE_MANIFEST="V18_4_4_SOURCE_MANIFEST.sha256"
 TARGET="/opt/zendure-controller"
 BOOTSTRAP="$TARGET/.zec_first_install_bootstrap.json"
 DOWNLOAD_DIR="/home/pi/Downloads"
@@ -31,9 +31,9 @@ shift || true
 
 # Hard development hold: never infer authorization from a candidate version.
 # No bypass flag. Final release change requires actual gate evidence.
-ZEC_V18_4_3_RELEASE_HOLD=0
-if [ "$ZEC_V18_4_3_RELEASE_HOLD" -eq 1 ]; then
-  echo "RELEASE_HOLD: V18.4.3 is not installable without its final package gates." >&2
+ZEC_V18_4_4_RELEASE_HOLD=0
+if [ "$ZEC_V18_4_4_RELEASE_HOLD" -eq 1 ]; then
+  echo "RELEASE_HOLD: V18.4.4 is not installable without its final package gates." >&2
   exit 78
 fi
 
@@ -95,8 +95,8 @@ ROLLBACK_STARTED=0
 SUPPORT_WORK=""
 SUPPORT_ZIP=""
 BACKUP="$DOWNLOAD_DIR/zendure-controller-backup-${STAMP}.tar.gz"
-CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.4.3.${STAMP}.json"
-ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.4.3-root-artifacts-${STAMP}"
+CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.4.4.${STAMP}.json"
+ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.4.4-root-artifacts-${STAMP}"
 INSTALL_REPORT="$DOWNLOAD_DIR/zec_${VERSION}_install_report_${STAMP}.json"
 INSTALL_REPORT_COMPAT="/tmp/zec_${VERSION}_install_report.json"
 BACKUP_SHA256=""
@@ -121,7 +121,7 @@ start_support_capture() {
   local tool="$SCRIPT_DIR/zec_support_bundle.py"
   [ -f "$tool" ] || return 0
   SUPPORT_WORK="$(python3 "$tool" collect \
-    --label "v18.4.3-installer-failure" --output-dir "$DOWNLOAD_DIR" \
+    --label "v18.4.4-installer-failure" --output-dir "$DOWNLOAD_DIR" \
     --target "$TARGET" --config "$TARGET/config.json" --install-log "$INSTALL_LOG" \
     --manifest-report "$MANIFEST_FAILURE_REPORT" \
     --since-epoch "$INSTALL_START_EPOCH" --stage "$stage" --error-code "$code" \
@@ -253,7 +253,7 @@ on_error() {
   trap - ERR EXIT
   set +e
   echo
-  echo "FEHLER: V18.4.3 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
+  echo "FEHLER: V18.4.4 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
   start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"
   local rollback_result="not_required_preflight" rollback_rc="" rollback_epoch
   ROLLBACK_VERIFICATION="NOT_APPLICABLE"
@@ -346,10 +346,10 @@ verify_release_tree_hygiene_at() {
 verify_build_evidence_at() {
   local root="$1"
   PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/deployment_contract.py" verify-build-evidence \
-    --root "$root" --evidence "validation/V18_4_3_BUILD_EVIDENCE.json" \
-    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.4.3" \
+    --root "$root" --evidence "validation/V18_4_4_BUILD_EVIDENCE.json" \
+    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.4.4" \
     --expected-build "$EXPECTED_TARGET_BUILD_ID" --json >/dev/null
-  echo "Build-Testevidenz für V18.4.3 verifiziert."
+  echo "Build-Testevidenz für V18.4.4 verifiziert."
 }
 
 verify_js_at() {
@@ -631,7 +631,7 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
     cat "$STAGE_BASE/obsolete_cache_cleanup.json" >&2
     false
   fi
-  echo "Kopiere V18.4.3-Dateien; Benutzerdaten bleiben erhalten..."
+  echo "Kopiere V18.4.4-Dateien; Benutzerdaten bleiben erhalten..."
   # Reproducible ZIP timestamps plus equal lengths do not prove equal bytes.
   rsync -a --checksum --delete \
     --exclude 'config.json' --exclude 'config.json.last-good*' --exclude 'logs/' \
@@ -658,7 +658,7 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   (cd "$TARGET" && python3 tools/migrate_config_to_current.py --config config.json --json >"$STAGE_BASE/migration_result.json")
   (cd "$TARGET" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_verify_prestart.json")
 else
-  echo "Erzeuge saubere V18.4.3-Fresh-Installation ohne config.json..."
+  echo "Erzeuge saubere V18.4.4-Fresh-Installation ohne config.json..."
   sudo install -d -o pi -g pi -m 0750 "$TARGET"
   rsync -a --exclude '__pycache__/' --exclude '.pytest_cache/' "$STAGED_ROOT/" "$TARGET/"
   sudo chown -R pi:pi "$TARGET"
@@ -804,7 +804,7 @@ else
     echo "WARNUNG: Controller ist noch nicht global ready=true, aber der Produktivstart ist sicher bestätigt."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
   else
-    echo "FEHLER: V18.4.3 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
+    echo "FEHLER: V18.4.4 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
     false
   fi
