@@ -24,9 +24,11 @@ def check_hold_prefix(path):
     lines=[x.strip() for x in text[:end].splitlines() if x.strip() and not x.lstrip().startswith('#')]
     assert lines[0]=='set -Eeuo pipefail'
     assert lines[1:4]==['SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"','PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"','source "$SCRIPT_DIR/root_artifact_transaction.sh"']
+    # Clear inherited owner-lock metadata before any lock acquisition.
+    assert lines[4]=='unset ZEC_STOPPED_OWNER_FD'
     i=lines.index('VERSION="${1:-}"'); assignment_keys={'EXPECTED_VERSION_ARG','EXPECTED_SOURCE_VERSION','EXPECTED_SOURCE_BUILD_ID','EXPECTED_TARGET_VERSION','EXPECTED_TARGET_BUILD_ID','SOURCE_MANIFEST','TARGET','BOOTSTRAP','DOWNLOAD_DIR','DEFAULT_WEB_PORT'}
-    assert {x.split('=',1)[0] for x in lines[4:i]}==assignment_keys and len(lines[4:i])==len(assignment_keys)
-    assert all(re.fullmatch(r'[A-Z_]+=(?:"[A-Za-z0-9_./${}-]+"|[0-9]+)',x) for x in lines[4:i])
+    assert {x.split('=',1)[0] for x in lines[5:i]}==assignment_keys and len(lines[5:i])==len(assignment_keys)
+    assert all(re.fullmatch(r'[A-Z_]+=(?:"[A-Za-z0-9_./${}-]+"|[0-9]+)',x) for x in lines[5:i])
     assert lines[i+1]=='[ "$VERSION" = "$EXPECTED_VERSION_ARG" ] || {'
     assert lines[i+2].startswith('echo "FEHLER: Aufruf: ') and lines[i+2].endswith(' >&2') and '`' not in lines[i+2] and '$(' not in lines[i+2]
     assert lines[i+3:i+6]==['exit 2','}','shift || true']
@@ -39,11 +41,11 @@ def test_current_hold_prefix_rejects_symlink(tmp_path):
     path=tmp_path/'installer';path.symlink_to(INSTALLER)
     with pytest.raises(AssertionError):check_hold_prefix(path)
 
-@pytest.mark.parametrize('fault',['mutation','hold_flip','exit_removed'])
+@pytest.mark.parametrize('fault',['mutation','hold_flip','exit_removed','owner_fd_unset_removed'])
 def test_current_hold_prefix_rejects_mutation(tmp_path,fault):
     check_hold_prefix(INSTALLER)
     path=tmp_path/'installer';text=INSTALLER.read_text();key=EXPECTED['hold_key'];flag='1' if EXPECTED['stage']=='HELD' else '0'
-    old,new={'mutation':('shift || true','shift || true\ntouch /tmp/never-executed'), 'hold_flip':(key+'='+flag+'\n',key+'='+('0' if flag=='1' else '1')+'\n'),'exit_removed':('    exit 78','    :')}[fault]
+    old,new={'mutation':('shift || true','shift || true\ntouch /tmp/never-executed'), 'hold_flip':(key+'='+flag+'\n',key+'='+('0' if flag=='1' else '1')+'\n'),'exit_removed':('    exit 78','    :'), 'owner_fd_unset_removed':('unset ZEC_STOPPED_OWNER_FD','export ZEC_STOPPED_OWNER_FD=9')}[fault]
     # Existing file indents by two spaces; match token without indent.
     old=old.strip() if fault=='exit_removed' else old
     assert old in text

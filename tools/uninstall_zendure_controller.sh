@@ -4,6 +4,7 @@
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
+unset ZEC_STOPPED_OWNER_FD
 TARGET="/opt/zendure-controller"
 DOWNLOAD_DIR="/home/pi/Downloads"
 MODE=""
@@ -104,7 +105,7 @@ if [ ! -e "$TARGET" ]; then
   fi
 fi
 case "$INSTALLED_VERSION/$INSTALLED_BUILD" in
-  "18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
+  "18.4.3/v18.4.3-20261211"|"18.4.2/v18.4.2-20261210"|"18.4.1/v18.4.1-20261210"|"18.4.0/v18.4.0-20261210"|"18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
   *) echo "FEHLER: Uninstaller verweigert unbekannte/partielle Installation: $INSTALLED_VERSION / $INSTALLED_BUILD"; false ;;
 esac
 STATE="$(python3 "$SCRIPT_DIR/deployment_contract.py" classify --expected-version "$INSTALLED_VERSION" --expected-build "$INSTALLED_BUILD" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
@@ -118,6 +119,7 @@ case "$SCRIPT_DIR/" in
 esac
 cd "$SCRIPT_DIR"
 
+command -v flock >/dev/null || { echo "FEHLER: flock fehlt (util-linux)."; false; }
 echo "UNINSTALL_MODE=$MODE"
 echo "INSTALLED_VERSION=$INSTALLED_VERSION"
 echo "USER_DATA_BACKUP=$([ "$BACKUP_USER_DATA" -eq 1 ] && echo yes || echo no)"
@@ -150,8 +152,33 @@ if [ "$BACKUP_USER_DATA" -eq 0 ] && [ "$CONFIRM_NO_BACKUP" -ne 1 ]; then
   fi
 fi
 
+# Validate the private backup destination before stopping the runtime.
 if [ "$BACKUP_USER_DATA" -eq 1 ]; then
   mkdir -p "$BACKUP_DIR"
+  BACKUP_REAL="$(cd "$BACKUP_DIR" && pwd -P)"
+  case "$BACKUP_REAL/" in
+    "$TARGET_REAL/"*) echo "FEHLER: Backupziel liegt im zu entfernenden ZEC-Verzeichnis."; false ;;
+  esac
+fi
+
+# The final restore archive must include incidents created during shutdown.
+# Do not hide stop failures; the controller owner may otherwise still write.
+MUTATION_STARTED=1
+for unit in zendure-controller.service zendure-replay.service zendure-status-preview.service; do
+  load="$(systemctl show "$unit" --property=LoadState --value)"
+  case "$load" in
+    loaded|masked) sudo systemctl disable --now "$unit" ;;
+    not-found) [ "$unit" != zendure-controller.service ] ;;
+    *) echo "FEHLER: Nicht verifizierbarer Dienstzustand: $unit"; false ;;
+  esac
+  zec_verify_stopped_unit "$unit" || { echo "FEHLER: Dienst nicht nachweislich beendet: $unit"; false; }
+done
+# Keep the existing host-global owner lock held throughout the final backup
+# and removal. Do not truncate its diagnostic contents or follow symlinks.
+zec_acquire_stopped_owner_lock "$TARGET" || { echo "FEHLER: Controller-Owner ist aktiv oder nicht prüfbar."; false; }
+echo "FINAL_BACKUP_QUIESCENCE=OWNER_LOCK_HELD"
+
+if [ "$BACKUP_USER_DATA" -eq 1 ]; then
   args=(--target "$TARGET" --output-dir "$BACKUP_DIR" --label "${MODE,,}")
   [ "$INCLUDE_MEASUREMENT" -eq 1 ] && args+=(--include-measurement-data)
   BACKUP_JSON="$(python3 "$SCRIPT_DIR/backup_zec_user_data.py" "${args[@]}")"
@@ -162,8 +189,12 @@ else
   echo "WARNUNG: Benutzerdatenbackup wurde explizit deaktiviert."
 fi
 
-MUTATION_STARTED=1
-sudo systemctl disable --now zendure-controller.service zendure-replay.service zendure-status-preview.service >/dev/null 2>&1 || true
+# Do not make an unresolved history disappear via a reset or backup opt-out.
+# Preserve the stopped original tree and any final backup for explicit recovery.
+if ! zec_command_history_absent "$TARGET"; then
+  echo "UNINSTALL_SAFETY_HOLD: Ungeklärte oder nicht prüfbare Command-Historie. ZEC bleibt beendet; Originalbaum und Backup erhalten. Anlage vor Ort prüfen, Herstellerverfahren nur mit exklusiver Steuerungsautorität und bestätigten Schutzgrenzen. Nicht erneut installieren oder Marker löschen."
+  false
+fi
 sudo rm -rf "$TARGET"
 for path in "${ROOT_ARTIFACTS[@]}"; do sudo rm -f "$path"; done
 sudo systemctl daemon-reload

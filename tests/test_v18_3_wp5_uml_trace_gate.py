@@ -18,9 +18,12 @@ def atlas(tmp_path):
         for ref in d['source_symbols']:
             name=ref.split('::',1)[0];p=root/name
             if not p.exists():p.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,p)
-    for name in ('version.py','README.md','docs/INDEX.md','docs/architecture/README.md','docs/architecture/ZEC_V18_3_0_As_Built.md'):
+    from version import APP_VERSION_LABEL
+    asbuilt = 'docs/architecture/ZEC_' + APP_VERSION_LABEL.replace('.', '_') + '_As_Built.md'
+    for name in ('version.py','README.md','docs/INDEX.md','docs/architecture/README.md',asbuilt):
         p=root/name;p.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,p)
-    assert check(root,require_manual=False,verify_dot=False)['gate']=='PASS'
+    baseline = check(root,require_manual=False,verify_dot=False)
+    assert baseline['gate']=='PASS', baseline['errors']
     return root,manifest,m
 
 def result(root):return check(root,require_manual=False,verify_dot=False)

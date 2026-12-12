@@ -468,11 +468,37 @@ V17_S3_DIAGNOSTIC_FIELDS = {
     "harvest_s3_override_reason",
 }
 
+# Preserve the exact published V18.3.0 contract and extend only the current
+# development header. Standard stays scalar-only; no process-local identity.
+V18_3_STANDARD_HEADER: List[str] = list(STANDARD_HEADER)
+P0_PROTECTION_BOOL_FIELDS = (
+    "protection_demand_configuration_usable", "protection_demand_current",
+    "protection_critical_need_seen", "protection_care_attention_required",
+    "protection_manual_attention_required",
+)
+P0_PROTECTION_NUMBER_FIELDS = (
+    "protection_demand_soc_percent", "protection_care_threshold_target_soc",
+    "protection_care_episode_target_soc", "protection_manual_requested_signed_w",
+    "protection_manual_config_bounded_signed_w", "protection_manual_target_soc",
+    "protection_observed_ac_signed_w", "protection_manual_counterflow_primary_signed_w",
+    "protection_manual_counterflow_significant_w",
+)
+P0_PROTECTION_TEXT_FIELDS = (
+    "protection_demand_mode", "protection_demand_soc_limit_state",
+    "protection_care_threshold_need", "protection_care_episode_need",
+    "protection_manual_demand", "protection_care_execution_status",
+    "protection_care_execution_reason", "protection_manual_execution_status",
+    "protection_manual_execution_reason", "protection_manual_counterflow_status",
+    "protection_manual_counterflow_reason", "protection_incident_persistence",
+)
+P0_PROTECTION_FIELDS = list(P0_PROTECTION_BOOL_FIELDS + P0_PROTECTION_NUMBER_FIELDS + P0_PROTECTION_TEXT_FIELDS)
+STANDARD_HEADER = V18_3_STANDARD_HEADER + P0_PROTECTION_FIELDS
+
 # Historical RC header contracts must stay byte/column compatible.  New
 # V16.1 diagnostic capability fields and V17 Fast Capture evidence belong only
 # to the current V4 header and must not leak into reconstructed RC17-and-earlier schemas.
 RC17_STANDARD_HEADER: List[str] = [
-    field for field in STANDARD_HEADER
+    field for field in V18_3_STANDARD_HEADER
     if field not in RC18_ASYNC_LOCAL_API_FIELDS
     and field not in V16_1_SMA_DISCHARGE_FLOOR_FIELDS
     and field not in V17_FAST_CAPTURE_FIELDS
@@ -507,6 +533,7 @@ EXTENDED_FIELDS: List[str] = [
 ]
 
 EXTENDED_HEADER: List[str] = STANDARD_HEADER + EXTENDED_FIELDS
+V18_3_EXTENDED_HEADER: List[str] = V18_3_STANDARD_HEADER + EXTENDED_FIELDS
 RC17_EXTENDED_HEADER: List[str] = RC17_STANDARD_HEADER + EXTENDED_FIELDS
 RC16_EXTENDED_HEADER: List[str] = RC16_STANDARD_HEADER + EXTENDED_FIELDS
 RC15_EXTENDED_HEADER: List[str] = RC15_STANDARD_HEADER + EXTENDED_FIELDS
@@ -585,6 +612,10 @@ EXTENDED_GROUP_STATUS_VALUES = {"OK", "MISSING", "STALE", "RETAINED_ONLY", "NO_L
 
 def header_for_profile(profile: str) -> List[str]:
     return EXTENDED_HEADER if str(profile).lower() == "extended" else STANDARD_HEADER
+
+
+def v18_3_header_for_profile(profile: str) -> List[str]:
+    return V18_3_EXTENDED_HEADER if str(profile).lower() == "extended" else V18_3_STANDARD_HEADER
 
 
 def rc17_header_for_profile(profile: str) -> List[str]:

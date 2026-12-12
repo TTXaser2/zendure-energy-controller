@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="12 — V18.3.0: AUTO_GRID_IMPORT (inkrementell)", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="12 — V18.4.3: AUTO_GRID_IMPORT (inkrementell)", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -11,7 +11,7 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  lock [label="current_mode=CHARGE und Mode-Dauer < Lock?",shape=diamond]; db [label="MODE_CHANGE_LOCK → handle_deadband\nHOLD kann Ziel halten"];
  raw [label="raw = last_output + int(grid_power × Gain)\nclamp [0, MAX_DISCHARGE_POWER_W]\nSmoothing aus last_output; Power-Step"];
  cc [label="signed_before_cross = −target_ramped\nSymmetrische CC-Korrektur Richtung 0"];
- pub [label="Command-Owner: force_zero nur bei aktivem CC und Ziel 0\nReturned signed target separat von angefordertem Wert"];
+ pub [label="Command-Owner: force_zero nur bei aktivem CC und Ziel 0\nGerätecap / Vorbereitung / Write-Fence (07/24)\nReturned signed target separat von angefordertem Wert"];
  mode [label="HOLD falls Return=0 und CC aktiv; sonst DISCHARGE\nTarget-/Limiter-/Path-Diagnostik; Wirkung separat",fillcolor="#e9f4eb"];
  start->fast->fresh;fresh->safe[label="nein"];fresh->floor[label="ja"];floor->hold[label="nein"];floor->charging[label="ja"];charging->ramp[label="ja"];charging->lock[label="nein"];lock->db[label="ja"];lock->raw[label="nein"];raw->cc->pub->mode;
 }

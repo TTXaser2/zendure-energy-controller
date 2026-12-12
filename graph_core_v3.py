@@ -16,10 +16,13 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, MutableMapping, Optional, Sequence, Tuple
+
+from measurement_v4_contract import (P0_PROTECTION_BOOL_FIELDS, P0_PROTECTION_NUMBER_FIELDS, P0_PROTECTION_TEXT_FIELDS)
 
 GRAPH_CORE_SCHEMA_VERSION = 3
 INT64_MIN = -(2**63)
@@ -276,6 +279,50 @@ def _readback_signed_target_value(row: Mapping[str, Any]) -> Optional[float]:
     return None
 
 
+# Completed-cycle observations, not command authority or minute-level states.
+# Retain them only with the existing raw sample. No parallel database or
+# extension of retention; historical rows are NULL after additive migration.
+PROTECTION_RAW_COLUMNS = {
+    **{field: "INTEGER" for field in P0_PROTECTION_BOOL_FIELDS},
+    **{field + "_x10": "INTEGER" for field in P0_PROTECTION_NUMBER_FIELDS},
+    **{field: "TEXT" for field in P0_PROTECTION_TEXT_FIELDS},
+}
+
+
+def encode_protection_sample(row: Mapping[str, Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for field in P0_PROTECTION_BOOL_FIELDS:
+        code = recorded_bool_code(row.get(field))
+        result[field] = int(code) if code else None
+    for field in P0_PROTECTION_NUMBER_FIELDS:
+        value = row.get(field)
+        numeric = None if isinstance(value, bool) else safe_float(value)
+        # Match the V4 one-decimal contract on live and CSV ingestion.
+        scaled = None if numeric is None else round(numeric, 1) * 10
+        result[field + "_x10"] = (round(scaled) if scaled is not None and math.isfinite(scaled)
+                                   and INT64_MIN <= round(scaled) <= INT64_MAX else None)
+    for field in P0_PROTECTION_TEXT_FIELDS:
+        value = row.get(field)
+        # These fields are bounded machine codes, never free-text or identity.
+        result[field] = value if isinstance(value, str) and re.fullmatch(r"[A-Z0-9_]{1,96}", value) else None
+    return result
+
+
+def decode_protection_sample(row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Decode only the selected persisted raw sample, never infer from a neighbor."""
+    data = dict(row) if row is not None else {}
+    result: Dict[str, Any] = {}
+    for field in P0_PROTECTION_BOOL_FIELDS:
+        value = data.get(field)
+        result[field] = bool(value) if type(value) is int and value in (0, 1) else None
+    for field in P0_PROTECTION_NUMBER_FIELDS:
+        result[field] = decode_scaled(data.get(field + "_x10"), scale=10)
+    for field in P0_PROTECTION_TEXT_FIELDS:
+        value = data.get(field)
+        result[field] = value if isinstance(value, str) and re.fullmatch(r"[A-Z0-9_]{1,96}", value) else None
+    return result
+
+
 def extract_system_sample(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     # Measurement V4 and the live in-memory graph row intentionally have a
     # slightly different naming surface. Normalize only the fields needed by
@@ -321,6 +368,7 @@ def extract_system_sample(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         if raw_value not in (None, "") and encoded is None:
             invalid_fields.append(spec.source_field)
         sample[spec.column] = encoded
+    sample.update(encode_protection_sample(row))
     sample["_invalid_numeric_fields"] = tuple(invalid_fields)
     return sample
 
@@ -375,6 +423,7 @@ def ensure_graph_core_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    _ensure_columns(conn, "measurement_raw", PROTECTION_RAW_COLUMNS)
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS measurement_1min (
@@ -1211,7 +1260,7 @@ def insert_system_sample(conn: sqlite3.Connection, sample: Mapping[str, Any]) ->
     columns = [
         "ts_ms", "cycle_index", "quality_flags", "sample_monotonic_ns", "run_id",
         "command_desired_sequence_id", "command_publish_event_id",
-    ] + [spec.column for spec in SYSTEM_SERIES]
+    ] + [spec.column for spec in SYSTEM_SERIES] + list(PROTECTION_RAW_COLUMNS)
     values = [sample.get(column) for column in columns]
     before = conn.total_changes
     conn.execute(

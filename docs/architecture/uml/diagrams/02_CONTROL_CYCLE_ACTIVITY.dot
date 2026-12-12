@@ -1,10 +1,10 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="02 — V18.3.0: run_once() Control Cycle", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="02 — V18.4.3: run_once() Control Cycle", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
- start [label="Zyklus: Readback-Gerätebindung / Flags reset\nCare-Latch bei STOP/Off löschen",shape=ellipse]; cfg [label="control_allowed?",shape=diamond]; passive [label="Passive Recovery / Telemetrie"]; mq [label="MQTT-Safety ausgelöst?",shape=diamond]; safe [label="SAFE_STATE / 0 W anfordern",fillcolor="#ffe9e5"];
- tel [label="API-Snapshot, SMA-Status, Displaymetriken\nNachtfenster-Exit ggf. neutralisieren; Fast vorbereiten"];
+ start [label="Zyklus: ausstehende MQTT-Writes abgleichen\nReadback-Gerätebindung / Flags reset\nCare-Latch bei STOP/Off löschen",shape=ellipse]; cfg [label="control_allowed?",shape=diamond]; passive [label="Passive Recovery / Telemetrie\nBedarf: Konfiguration nicht nutzbar"]; mq [label="MQTT-Safety konfiguriert und\nBroker getrennt / lokaler Sendepfad fehlt?",shape=diamond]; safe [label="SAFE_STATE / 0 W anfordern\nMQTT-Fehlerpfad: passiven API-Snapshot\nund Bedarf trotzdem erfassen",fillcolor="#ffe9e5"];
+ tel [label="API-Snapshot, unabhängige Bedarfsermittlung,\nSMA-Status, Displaymetriken\nNachtfenster-Exit ggf. neutralisieren; Fast vorbereiten"];
  man [label="Manual ≠ AUTO?",shape=diamond]; mh [label="Fast 0 / Harvest reset\nDisplay-Grid best effort; Manual-Handler"];
  night [label="Nacht aktiv?",shape=diamond]; ns [label="Fast 0 / Harvest reset\nSOC frisch?",shape=diamond]; nr [label="Reserve erreicht?",shape=diamond]; nh [label="Fixer Night-Handler\ninkl. effektiver SOC-Untergrenze"]; pause [label="Nachtbasis ggf. neutralisieren\nAUTO weiterhin möglich"];
  soc [label="SOC frisch?",shape=diamond]; grid [label="Grid-Control-Messung gültig?",shape=diamond]; care [label="Display-/Cross-Charge-Metriken\nPV-Proposal + Grid-Policy/Persistenz"];

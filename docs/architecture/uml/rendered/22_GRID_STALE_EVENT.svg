@@ -9,7 +9,7 @@
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 497)">
 <title>Stale</title>
 <polygon fill="white" stroke="transparent" points="-4,4 -4,-497 1353,-497 1353,4 -4,4"/>
-<text text-anchor="middle" x="674.5" y="-477.8" font-family="DejaVu Sans" font-size="14.00">22 — Grid&#45;Stale: Diagnoseereignis ≠ Regelmodus (V18.3.0 Kandidat)</text>
+<text text-anchor="middle" x="674.5" y="-477.8" font-family="DejaVu Sans" font-size="14.00">22 — Grid&#45;Stale: Diagnoseereignis ≠ Regelmodus (V18.4.3 Kandidat)</text>
 <!-- snap -->
 <g id="node1" class="node">
 <title>snap</title>

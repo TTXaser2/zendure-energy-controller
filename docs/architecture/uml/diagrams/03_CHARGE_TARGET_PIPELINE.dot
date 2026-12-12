@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="03 — V18.3.0: AUTO Charge Target Pipeline", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="03 — V18.4.3: AUTO Charge Target Pipeline", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -12,7 +12,7 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  bound [label="Config-MAX, Smoothing, Ramp\nB (Low-Surplus-Pfad direkt reduziert)"];
  care [label="Care-PV zulässig und\nbegrenztes absolutes Ziel > B?",shape=diamond]; ca [label="Care-PV priorisieren\nO=0, nicht B+PV+O"]; fast [label="Fast-Step off/shadow/active\nA400/R100 bzw. Force-zero (Blatt 05)"];
  cross [label="Cross-Charge-Korrektur aktiv?",shape=diamond]; reset [label="O=0; B erneut korrigieren\nCare-Dispatch aus Command-Return ableiten"];
- publish [label="Signed Target → einziger Command-Owner\nNeutralisierung bei aktivem CC und Ziel 0\nDevice-Cap / Readback / Flash- und Late-Guard"];
+ publish [label="Signed Target → einziger Command-Owner\nNeutralisierung bei aktivem CC und Ziel 0\nDevice-Cap / Readback / Flash- und Late-Guard\nVorbereitung / ungeklärter Write: Blatt 07"];
  state [label="Status, isoliertes B, Return-Pending und Care-Flags aktualisieren\nPublish/Readback/physische Wirkung getrennt",fillcolor="#e9f4eb"];
  start->guards;guards->blocked[label="nein"];guards->low[label="ja"];low->lowbranch[label="ja"];low->harvest[label="nein"];harvest->auto[label="nein"];harvest->ref[label="ja / Branch"];ref->fall[label="nein"];ref->share[label="ja"];share->abs[label="ja"];share->cap[label="nein"];auto->bound;fall->bound;abs->bound;cap->bound;lowbranch->bound[label="weiter"];bound->care;care->ca[label="ja"];care->fast[label="nein"];ca->cross;fast->cross;cross->reset[label="ja"];cross->publish[label="nein"];reset->publish;publish->state;
  note [shape=note,fillcolor="#fff4dc",label="Harvest-Latch-Recovery: bei unbekanntem Grund und genügend Export AUTO-Fallback; sonst altes B halten.\nLow-Surplus ohne Fast-/Care-/Return-Ausnahme nutzt direkten Ramp-down und return.\nReferenz niemals Sollwert, Readback oder Pack-Leistung. Dispatch ≠ Wirkungsbeleg."];state->note[style=dashed,arrowhead=none];

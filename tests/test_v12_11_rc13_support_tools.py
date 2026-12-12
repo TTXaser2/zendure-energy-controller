@@ -43,7 +43,9 @@ class TestRC13SupportTools(unittest.TestCase):
 
     def test_update_script_marks_shell_tools_executable(self):
         text = (TOOLS / "install_zendure_controller.sh").read_text(encoding="utf-8")
-        self.assertIn("find \"$TARGET\" -type f -name '*.sh' -exec chmod 750 {} \\;", text)
+        self.assertIn('zec_normalize_install_permissions "$TARGET"', text)
+        helper = (TOOLS / 'root_artifact_transaction.sh').read_text(encoding='utf-8')
+        self.assertIn("-type f -name '*.sh' -exec chmod 750 {} +", helper)
 
 if __name__ == "__main__":
     unittest.main()

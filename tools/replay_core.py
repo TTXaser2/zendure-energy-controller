@@ -550,6 +550,56 @@ def _v4_timing_analysis(all_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "slowest_step_top": [{"name": k, "count": v} for k, v in slowest.most_common(5)],
     }
 
+# Only known producer codes are reported; unknown future codes and invalid
+# input never become positive or negative observations (or report keys).
+_PROTECTION_EXECUTION_CODES = (
+    "BLOCKED", "PREPARING", "AWAITING_EFFECT", "AC_FLOW_OBSERVED", "NOT_EVALUABLE",
+)
+_PROTECTION_REPORT_CODES = {
+    "protection_care_execution_status": _PROTECTION_EXECUTION_CODES + ("NO_CRITICAL_NEED_OBSERVED",),
+    "protection_manual_execution_status": _PROTECTION_EXECUTION_CODES + ("NOT_REQUIRED", "NOT_APPLICABLE"),
+    "protection_manual_counterflow_status": ("OPPOSING_FLOW_OBSERVED", "NO_OPPOSING_FLOW_OBSERVED", "NOT_EVALUABLE", "NOT_APPLICABLE"),
+    "protection_care_threshold_need": ("NOT_APPLICABLE", "UNKNOWN", "NONE", "RESERVE", "REGULAR", "EMERGENCY"),
+    "protection_care_episode_need": ("NOT_APPLICABLE", "UNKNOWN", "NONE", "RESERVE", "REGULAR", "EMERGENCY"),
+    "protection_manual_demand": ("REQUIRED", "NOT_REQUIRED", "NEUTRAL_REQUIRED", "UNKNOWN", "NOT_APPLICABLE"),
+    "protection_incident_persistence": ("NOT_CHECKED", "AVAILABLE", "DEGRADED"),
+}
+_PROTECTION_REPORT_BOOL = (
+    "protection_demand_configuration_usable", "protection_demand_current",
+    "protection_critical_need_seen", "protection_care_attention_required",
+    "protection_manual_attention_required",
+)
+
+
+def _v4_protection_observations(rows, cancel_check=None):
+    """Count recorded, deduplicated V4 samples; not durations, incidents or causal effects."""
+    counts = {field: dict.fromkeys((*codes, "MISSING_OR_UNRECOGNIZED"), 0)
+              for field, codes in _PROTECTION_REPORT_CODES.items()}
+    counts.update({field: dict.fromkeys(("TRUE", "FALSE", "MISSING_OR_UNRECOGNIZED"), 0)
+                   for field in _PROTECTION_REPORT_BOOL})
+    observed_rows = 0
+    for index, row in enumerate(rows):
+        if cancel_check and index % 1000 == 0 and cancel_check():
+            raise RuntimeError("Analyse abgebrochen.")
+        observed = False
+        for field, codes in _PROTECTION_REPORT_CODES.items():
+            value = row.get(field)
+            code = value if isinstance(value, str) and value in codes else "MISSING_OR_UNRECOGNIZED"
+            counts[field][code] += 1
+            observed |= code != "MISSING_OR_UNRECOGNIZED"
+        for field in _PROTECTION_REPORT_BOOL:
+            value = str(row.get(field)).strip().lower()
+            code = ("TRUE" if value in ("1", "true", "yes", "ja", "on") else
+                    "FALSE" if value in ("0", "false", "no", "nein", "off") else
+                    "MISSING_OR_UNRECOGNIZED")
+            counts[field][code] += 1
+            observed |= code != "MISSING_OR_UNRECOGNIZED"
+        observed_rows += int(observed)
+    return {"scope": "RECORDED_DEDUPLICATED_SAMPLES_ONLY", "goal_status": "NOT_EVALUABLE",
+            "rows": len(rows), "rows_with_recognized_observation": observed_rows,
+            "rows_without_recognized_observation": len(rows) - observed_rows, "counts": counts}
+
+
 def _v4_metadata(rows: Sequence[Dict[str, Any]], files: Sequence[CsvMeasurementFile], duplicate_rows_removed: int) -> Dict[str, Any]:
     all_rows: List[Dict[str, Any]] = []
     for mf in files:
@@ -1461,6 +1511,7 @@ def analyze_files(
         result["schema"] = "ZEC-MEASUREMENT-V4"
         result["analysis_version"] = "12.10.0-rc6"
         result["v4_analysis"] = _v4_metadata(merged, files, duplicates)
+        result["v4_analysis"]["protection_observations"] = _v4_protection_observations(merged, cancel_check)
         # Add concise data-quality warning for V4-specific UNKNOWN diagnostics.
         v4m = result["v4_analysis"]
         unknown_bits = []
@@ -1507,6 +1558,12 @@ def summary_csv(result: Dict[str, Any]) -> str:
         ("cross_blocked_seconds", (result.get("cross_charge") or {}).get("blocked_seconds", 0)),
         ("night_mode_seconds", result.get("night_mode_seconds", 0)),
     ]
+    protection = (result.get("v4_analysis") or {}).get("protection_observations")
+    if protection:
+        for key in ("scope", "goal_status", "rows", "rows_with_recognized_observation", "rows_without_recognized_observation"):
+            rows.append(("protection_" + key, protection[key]))
+        for field, counts in protection["counts"].items():
+            rows.extend((field + "_samples_" + code, count) for code, count in counts.items())
     out = ["metric;value"]
     for key, value in rows:
         escaped = str(value).replace("\n", " ").replace(";", ",")

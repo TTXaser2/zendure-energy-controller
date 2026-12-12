@@ -5,6 +5,8 @@ source is copied with the fixed absolute fixture paths replaced; its classifiers
 identity checks, backup tool and removal command sequencing remain in use.
 """
 import json
+import fcntl
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shlex
@@ -20,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_fixture(tmp_path, *, version=None, build=None, partial=False,
-                internal=False, args=('--fresh-install-reset', '--preflight-only')):
+                internal=False, fault=None, args=('--fresh-install-reset', '--preflight-only')):
     fs = tmp_path / 'fs'
     target = fs / 'opt/zendure-controller'
     download = fs / 'home/pi/Downloads'
@@ -60,6 +62,14 @@ def run_fixture(tmp_path, *, version=None, build=None, partial=False,
     q = shlex.quote
     scripts = {
         'id': '#!/bin/sh\n[ "$1" = "-un" ] && echo pi\n',
+        'systemctl': f'''#!/bin/bash
+case "$*" in
+  *LoadState*) echo loaded ;;
+  *ActiveState*) echo {"active" if fault == "active" else "inactive"} ;;
+  *MainPID*) echo 0 ;;
+  *) exit 99 ;;
+esac
+''',
         'python3': f'''#!/bin/bash
 case "${{1:-}}" in
   */zec_support_bundle.py) exit 0 ;;
@@ -70,7 +80,12 @@ exec {q(sys.executable)} "$@"
         'sudo': f'''#!/bin/bash
 printf '%s\\n' "$*" >> {q(str(trace))}
 case "$1" in
-  systemctl) exit 0 ;;
+  systemctl)
+    if [[ "$*" == *"disable --now zendure-controller.service"* ]]; then
+      {'exit 9' if fault == 'stop' else ':'}
+      {f"(umask 077; printf late-incident > {q(str(target / '.zec_command_continuity.json'))})" if fault == 'late_marker' else ':'}
+    fi
+    exit 0 ;;
   rm) [ "$#" = 3 ] || exit 99; case "$3" in {'|'.join(q(p) for p in allowed)}) exec /bin/rm "$2" -- "$3" ;; esac ;;
 esac
 exit 99
@@ -82,10 +97,14 @@ exit 99
         p.chmod(0o755)
     before = {p.relative_to(fs).as_posix():p.read_bytes()
               for p in fs.rglob('*') if p.is_file() and download not in p.parents}
-    result = subprocess.run(['bash', str(script), *args], cwd=tmp_path,
-                            env={**os.environ, 'PATH':str(stubs)+':'+os.environ['PATH'],
-                                 'PYTHONDONTWRITEBYTECODE':'1', 'PYTHONPATH':str(ROOT)},
-                            text=True, capture_output=True, timeout=25)
+    with ExitStack() as stack:
+        if fault == 'owner_held':
+            fh = stack.enter_context((target / 'zendure_controller.instance.lock').open('a+'))
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(['bash', str(script), *args], cwd=tmp_path,
+                                env={**os.environ, 'PATH':str(stubs)+':'+os.environ['PATH'],
+                                     'PYTHONDONTWRITEBYTECODE':'1', 'PYTHONPATH':str(ROOT)},
+                                text=True, capture_output=True, timeout=25)
     after = {p.relative_to(fs).as_posix():p.read_bytes()
              for p in fs.rglob('*') if p.is_file() and download not in p.parents}
     return result, before, after, trace, target, download, cfg
@@ -126,3 +145,31 @@ def test_actual_fresh_reset_backup_and_clean_classifier(tmp_path, include):
     with tarfile.open(archive, 'r:gz') as tar:
         assert tar.extractfile('install-root/config.json').read() == cfg
         assert ('install-root/logs/measurement_fixture.csv' in tar.getnames()) is include
+
+
+@pytest.mark.parametrize('fault', ['stop', 'active', 'owner_held'])
+def test_removal_fails_closed_before_backup_without_quiescence(tmp_path, fault):
+    p, _, _, trace, target, download, _ = run_fixture(tmp_path, fault=fault, args=('--fresh-install-reset', '--yes'))
+    assert p.returncode != 0, p.stdout + p.stderr
+    assert target.exists() and (target / 'config.json').exists()
+    assert not list(download.glob('zec_user_data_backup_*.tar.gz'))
+    assert not any(line.startswith('rm ') for line in trace.read_text().splitlines())
+    assert 'FINAL_BACKUP_QUIESCENCE' not in p.stdout
+
+
+@pytest.mark.parametrize('backup', [True, False])
+def test_shutdown_marker_preserved_and_prevents_destructive_reset(tmp_path, backup):
+    args = ('--fresh-install-reset', '--yes')
+    if not backup:
+        args += ('--no-user-data-backup', '--confirm-no-user-data-backup')
+    p, _, _, trace, target, download, _ = run_fixture(tmp_path, fault='late_marker', args=args)
+    assert p.returncode != 0, p.stdout + p.stderr
+    assert 'UNINSTALL_SAFETY_HOLD' in p.stdout
+    assert (target / '.zec_command_continuity.json').read_bytes() == b'late-incident'
+    assert not any(line.startswith('rm ') for line in trace.read_text().splitlines())
+    if backup:
+        archive, = download.glob('zec_user_data_backup_*.tar.gz')
+        with tarfile.open(archive, 'r:gz') as tar:
+            assert tar.extractfile('install-root/.zec_command_continuity.json').read() == b'late-incident'
+    else:
+        assert not list(download.glob('zec_user_data_backup_*.tar.gz'))

@@ -6,12 +6,15 @@
 
 import time
 from datetime import datetime
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
 import paho.mqtt.client as mqtt
 
 from state import ControllerState
 from command_readback_evidence import evidence_value
+from command_lifecycle import (CommandPublishReceipt, UnresolvedCommandWrites, LOCAL_ACCEPTED, LOCAL_REJECTED,
+    OUTCOME_UNKNOWN, SUPPRESSED_IDENTICAL_LOCAL, SUPPRESSED_MIN_DELTA)
 from app_logger import RotatingAppLogger
 from zendure_local_api import zendure_temp_to_celsius
 from cross_charge import (
@@ -23,6 +26,23 @@ from cross_charge import (
 )
 from mqtt_topic_filter import mqtt_diagnostic_should_capture, mqtt_topic_matches_filter
 from manufacturer_soc_status import diagnostic_payload as manufacturer_diagnostic_payload
+
+
+# Bound only the controller's QoS0 command operations, not Paho's unrelated
+# subscription/protocol traffic. Keep two admissions for independent zero
+# reductions; this is backpressure, not a transport timeout or device permit.
+_COMMAND_PENDING_CAP = 8
+_COMMAND_PENDING_ZERO_RESERVE = 2
+
+
+@dataclass
+class _LocalPendingCommand:
+    client: Any
+    info: Any
+    receipt: CommandPublishReceipt
+    binding: tuple
+    fenced: bool = False
+    event_id: Optional[int] = None
 
 
 class MqttBridge:
@@ -52,6 +72,11 @@ class MqttBridge:
         self._observation_context_initialized = False
         # Immutable ingress token also covers callbacks waiting for State.lock.
         self._callback_generation_token = (0, 0, 0)
+        self._pending_commands: list[_LocalPendingCommand] = []
+        self._command_publish_inflight = False
+        self._owner_shutdown = False
+        self.command_write_preflight = None  # productive owner installs before control loop
+        self._pending_completed_monotonic = None
         self.app_logger = app_logger or RotatingAppLogger()
 
         self.client.on_message = self.on_message
@@ -209,6 +234,132 @@ class MqttBridge:
             if diagnostic_filter:
                 self.client.subscribe(diagnostic_filter)
 
+    @staticmethod
+    def _local_send_finished(info):
+        # Paho 2.1.0 QoS0 completion is local socket transmission only.
+        # is_published() raises on a lost/error RC. Never interpret that as
+        # safe discard or let a missing result retire a reservation.
+        if not isinstance(info, mqtt.MQTTMessageInfo):
+            return False
+        try:
+            return info.is_published() is True
+        except (RuntimeError, ValueError):
+            return False
+
+    def _reconcile_pending_locked(self, *, reconnected_client=None):
+        remaining = []
+        for item in self._pending_commands:
+            if self._local_send_finished(item.info):
+                # Conservative observation time, not the actual socket-send time
+                # and never a device ACK. Post-drain evidence must follow it.
+                self._pending_completed_monotonic = time.monotonic()
+                continue
+            lost = (item.client is not self.client
+                    or item.receipt.connection_generation != self._connection_generation
+                    or item.receipt.headunit_generation != self._headunit_generation
+                    or (isinstance(item.client, mqtt.Client) and item.client.socket() is None)
+                    or (isinstance(item.info, mqtt.MQTTMessageInfo)
+                        and item.info.rc != mqtt.MQTT_ERR_SUCCESS))
+            if lost and item.receipt.accepted and not item.fenced:
+                previous = self.state.command_unresolved_write
+                self.state.command_unresolved_write = UnresolvedCommandWrites.after_pending_transport_loss(
+                    previous, item.receipt, item.binding, item.event_id)
+                item.fenced = True
+                self.state.command_unresolved_persistence = "PENDING_OWNER_PERSISTENCE"
+                if previous is None:
+                    self.state.add_event("Ausstehendes MQTT-Kommando verlor seinen Transportkontext; aktive Steuerung gesperrt.")
+            # Paho reconnect clears its QoS0 queue locally. This releases only
+            # local tracking capacity, never the independent incident fence.
+            if lost and reconnected_client is item.client:
+                continue
+            remaining.append(item)
+        self._pending_commands = remaining
+
+    def _observe_local_transport_locked(self):
+        """Negative socket evidence only; a socket appearing is not a CONNACK.
+
+        Preserve the callback's broker status as a separate observation. No
+        network operation, queue cancellation or device-side conclusion.
+        """
+        if isinstance(self.client, mqtt.Client) and self.client.socket() is None:
+            self.state.mqtt_local_transport_unavailable = True
+        if self.state.mqtt_local_transport_unavailable:
+            self.state.mqtt_command_path_fresh = False
+            self.state.mqtt_command_path_valid = False
+            self.state.mqtt_command_path_validity_reason = (
+                "MQTT_LOCAL_TRANSPORT_UNAVAILABLE" if self.state.mqtt_connected else "MQTT_DISCONNECTED")
+        return self.state.mqtt_local_transport_unavailable
+
+    def observe_local_command_transport(self):
+        with self.state.lock:
+            return self._observe_local_transport_locked()
+
+    def reconcile_pending_commands(self):
+        """Non-blocking owner-side observation, no device I/O or persistence."""
+        with self.state.lock:
+            self._observe_local_transport_locked()
+            if self._pending_commands:
+                self._sync_observation_context_locked(dict(self.config_getter()))
+                self._reconcile_pending_locked()
+
+    def prepare_owner_shutdown(self):
+        """After the sole control loop exits: fence an unclear local handoff.
+
+        Do not flush, cancel, wait for or resend MQTT commands here. A later
+        socket completion cannot retroactively qualify the handoff. The owner
+        persists the resulting incident before releasing instance ownership.
+        """
+        with self.state.lock:
+            self._owner_shutdown = True
+            self._reconcile_pending_locked()
+            for item in self._pending_commands:
+                if item.receipt.accepted and not item.fenced:
+                    previous = self.state.command_unresolved_write
+                    self.state.command_unresolved_write = UnresolvedCommandWrites.after_pending_owner_shutdown(
+                        previous, item.receipt, item.binding, item.event_id)
+                    item.fenced = True
+                    self.state.command_unresolved_persistence = "PENDING_OWNER_PERSISTENCE"
+                    if previous is None:
+                        self.state.add_event("Ausstehendes MQTT-Kommando bei Owner-Ende ungeklärt; aktive Steuerung gesperrt.")
+
+    def bind_pending_batch_event(self, record):
+        """Owner-only correlation, safe even if a disconnect preceded record().
+
+        At most eight local items and the existing first/latest incident are
+        considered. No detached per-batch history or callback persistence.
+        """
+        if (type(record.event_id) is not int or record.event_id <= 0
+                or record.dispatch_sequence_id is None):
+            return
+        with self.state.lock:
+            for item in self._pending_commands:
+                if (item.event_id is None and item.receipt.dispatch_sequence_id == record.dispatch_sequence_id
+                        and any(r is item.receipt for r in record.receipts)):
+                    item.event_id = record.event_id
+            previous = self.state.command_unresolved_write
+            if previous is not None:
+                updated = previous.bind_batch_event(record)
+                if updated is not previous:
+                    self.state.command_unresolved_write = updated
+                    self.state.command_unresolved_persistence = "PENDING_OWNER_PERSISTENCE"
+
+    def pending_command_observation(self):
+        """Immutable bounded local queue observation and completion watermark.
+
+        The caller must not interpret a drained local queue as device quiescence.
+        No waiting for Paho, no network I/O, no device permit.
+        """
+        with self.state.lock:
+            self.reconcile_pending_commands()
+            return (tuple(item.receipt for item in self._pending_commands),
+                    self._pending_completed_monotonic)
+
+    @staticmethod
+    def pending_conflicts_with_active(receipts, active_field):
+        # Only ordinary positive same-direction updates may pass each other.
+        return any(r.field != active_field or type(r.value) is not int or r.value <= 0
+                   for r in receipts)
+
     def on_connect(self, client, userdata, flags, reason_code=None, properties=None):
         with self.state.lock:
             if client is not None and client is not self.client:
@@ -221,10 +372,17 @@ class MqttBridge:
                 self._transport_endpoint = self._broker_endpoint(cfg)
             self._connection_active = (self._connect_succeeded(reason_code)
                 and self._transport_endpoint == self._broker_endpoint(cfg))
+            self._reconcile_pending_locked(reconnected_client=client if (
+                isinstance(client, mqtt.Client) and self._connect_succeeded(reason_code)) else None)
             self.last_device_readback_values.clear()
             self.last_device_readback_epoch_by_topic.clear()
             if self._connection_active:
                 self.state.mark_zendure_mqtt_connect(time.time())
+                # Presence by itself is insufficient after a proven loss. A
+                # successful callback for the current client is required too.
+                self.state.mqtt_local_transport_unavailable = (
+                    isinstance(self.client, mqtt.Client) and self.client.socket() is None)
+                self._observe_local_transport_locked()
             else:
                 self.state.mark_zendure_mqtt_disconnect(time.time())
             self.state.invalidate_primary_mqtt_observations()
@@ -242,6 +400,7 @@ class MqttBridge:
             self._connection_generation += 1
             self._update_callback_generation_token_locked()
             self._connection_active = False
+            self._reconcile_pending_locked()
             self.last_device_readback_values.clear()
             self.last_device_readback_epoch_by_topic.clear()
             self.state.mark_zendure_mqtt_disconnect(time.time())
@@ -543,69 +702,218 @@ class MqttBridge:
                     s.primary_storage_consecutive_failures = 0
                     s.primary_storage_last_error_code = ""
 
-    def publish(self, topic: str, value: Any, force: bool = False, numeric: bool = True) -> bool:
-        cfg = self.config_getter()
-        min_change = int(cfg.get("MIN_COMMAND_CHANGE_W", 0))
-        old = self.last_published_values.get(topic)
+    def command_context(self):
+        """Ephemeral batch binding; never persist or log the config snapshot."""
+        with self.state.lock:
+            cfg = dict(self.config_getter())
+            self._sync_observation_context_locked(cfg)
+            self._reconcile_pending_locked()
+            return (self.client, self._connection_generation, self._headunit_generation, cfg)
 
+    def _publish_receipt(self, topic: str, value: Any, *, cfg: Dict[str, Any],
+                         force: bool, numeric: bool, field: str,
+                         expected_context=None, dispatch_sequence_id=None, attempt_preflight=None) -> CommandPublishReceipt:
+        started = time.monotonic_ns()
+        min_change = int(cfg.get("MIN_COMMAND_CHANGE_W", 0))
+        with self.state.lock:
+            client = self.client
+            real_paho = isinstance(client, mqtt.Client)
+            if real_paho:
+                self._sync_observation_context_locked(dict(self.config_getter()))
+                self._reconcile_pending_locked()
+            generation = self._connection_generation
+            headunit_generation = self._headunit_generation
+            endpoint = self._broker_endpoint(cfg)
+            old = self.last_published_values.get(topic)
+            unavailable = self._observe_local_transport_locked() if real_paho else False
+
+        def receipt(status, *, attempted=False, rc=None):
+            return CommandPublishReceipt(field, value, status, attempted, rc, started,
+                                         time.monotonic_ns(), generation, headunit_generation, dispatch_sequence_id)
+
+        def failed(status, *, attempted=False, rc=None):
+            with self.state.lock:
+                self.state.last_mqtt_command_skipped = f"PUBLISH_FAILED:{topic.split('/')[-2]} -> {value}"
+            self.log(f"[MQTT] Publish nicht bestätigt: {field} ({status}, rc={rc})")
+            return receipt(status, attempted=attempted, rc=rc)
+
+        if self._owner_shutdown:
+            return failed(LOCAL_REJECTED)
+
+        # Never route a newly configured broker/device through an old session.
+        if expected_context is not None and (
+            client is not expected_context[0] or generation != expected_context[1]
+            or headunit_generation != expected_context[2] or cfg != expected_context[3]
+        ):
+            return failed(LOCAL_REJECTED)
+        if self._transport_endpoint is not None and self._transport_endpoint != endpoint:
+            return failed(LOCAL_REJECTED)
+        # A stale local dedupe cache must not mask known transport loss.
+        # Even a new socket cannot clear this negative evidence without the
+        # current client's successful connect callback.
+        if unavailable:
+            return failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_NO_CONN))
         if not force and old is not None:
+            suppression = None
             if numeric:
                 try:
-                    numeric_value = float(value)
-                    numeric_old = float(old)
+                    numeric_value, numeric_old = float(value), float(old)
                     if numeric_value == numeric_old:
-                        with self.state.lock:
-                            self.state.last_mqtt_command_skipped = f"{topic.split('/')[-2]} -> {value}"
-                        return False
-                    if abs(numeric_value - numeric_old) < min_change and numeric_value != 0.0:
-                        with self.state.lock:
-                            self.state.last_mqtt_command_skipped = f"{topic.split('/')[-2]} -> {value}"
-                        return False
-                except Exception:
+                        suppression = SUPPRESSED_IDENTICAL_LOCAL
+                    elif abs(numeric_value - numeric_old) < min_change and numeric_value != 0.0:
+                        suppression = SUPPRESSED_MIN_DELTA
+                except (TypeError, ValueError, OverflowError):
                     pass
             elif str(value) == str(old):
-                return False
+                suppression = SUPPRESSED_IDENTICAL_LOCAL
+            if suppression:
+                with self.state.lock:
+                    self.state.last_mqtt_command_skipped = f"{topic.split('/')[-2]} -> {value}"
+                return receipt(suppression)
 
+        # No connected socket at this point means no operation was attempted.
+        # Do not infer this from a later RC: Paho's QoS0 send can enqueue a
+        # packet, encounter a socket loss and return NO_CONN/CONN_LOST after
+        # the attempt. A later socket observation cannot prove non-delivery.
+        if real_paho and (self.observe_local_command_transport() or client.socket() is None):
+            return failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_NO_CONN))
         if cfg.get("LOG_MQTT", False):
             self.log(f"[MQTT] {topic} -> {value}")
+        result = None
+        zero = field in {"input_limit", "output_limit"} and type(value) is int and value == 0
+        if real_paho:
+            with self.state.lock:
+                self._reconcile_pending_locked()
+                context_current = (client is self.client and generation == self._connection_generation
+                    and headunit_generation == self._headunit_generation and dict(self.config_getter()) == cfg)
+                pending = self.state.command_unresolved_write
+                fence_allows = (not self.state.has_unresolved_write or (zero and (
+                    pending is None or (not pending.multiple_bindings
+                    and pending.binding == (cfg.get("DEVICE_ID"), endpoint)))))
+                cap = _COMMAND_PENDING_CAP if zero else _COMMAND_PENDING_CAP - _COMMAND_PENDING_ZERO_RESERVE
+                backpressure = self._command_publish_inflight or len(self._pending_commands) >= cap
+                # Final admission fence even if the controller's earlier
+                # preparation snapshot is superseded. Zero reductions retain
+                # their independent admission and reserved capacity.
+                transition_pending = (not zero and self.pending_conflicts_with_active(
+                    tuple(item.receipt for item in self._pending_commands), field))
+                admitted = (not self._owner_shutdown and context_current and fence_allows
+                            and not backpressure and not transition_pending)
+                if admitted:
+                    self._command_publish_inflight = True
+            if not admitted:
+                if context_current and fence_allows and transition_pending:
+                    r = failed(LOCAL_REJECTED)
+                    with self.state.lock:
+                        self.state.last_mqtt_command_skipped = "LOCAL_PENDING_TRANSITION:" + field
+                    return r
+                if context_current and fence_allows and backpressure:
+                    r = failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_QUEUE_SIZE))
+                    with self.state.lock:
+                        self.state.last_mqtt_command_skipped = "LOCAL_BACKPRESSURE:" + field
+                    return r
+                return failed(LOCAL_REJECTED)
+
+        def finish(r):
+            if real_paho and r.attempted:
+                with self.state.lock:
+                    if not self._local_send_finished(result):
+                        self._pending_commands.append(_LocalPendingCommand(
+                            client, result, r, (cfg.get("DEVICE_ID"), endpoint)))
+                    self._reconcile_pending_locked()
+            return r
 
         try:
-            result = self.client.publish(topic, str(value), retain=False)
-        except Exception as exc:
-            with self.state.lock:
-                self.state.last_mqtt_command_skipped = f"PUBLISH_FAILED:{topic.split('/')[-2]} -> {value}"
-            property_name = topic.split('/')[-2]
-            safe_property = property_name if property_name in {"smartMode", "acMode", "inputLimit", "outputLimit"} else "command"
-            self.log(f"[MQTT] Publish-Ausnahme: {safe_property} (PUBLISH_ERROR)")
-            return False
-        # Paho returns MQTTMessageInfo with rc=MQTT_ERR_SUCCESS on local
-        # acceptance. Historical test doubles often return None; preserve that
-        # compatibility while refusing to advance publish history on an explicit
-        # non-zero rc.
-        rc = getattr(result, "rc", 0)
-        try:
-            rc_code = int(rc)
-            publish_ok = rc_code == int(getattr(mqtt, "MQTT_ERR_SUCCESS", 0))
-        except Exception:
-            rc_code = "UNKNOWN"
-            publish_ok = not bool(rc)
-        if not publish_ok:
-            with self.state.lock:
-                self.state.last_mqtt_command_skipped = f"PUBLISH_FAILED:{topic.split('/')[-2]} -> {value}"
-            property_name = topic.split('/')[-2]
-            safe_property = property_name if property_name in {"smartMode", "acMode", "inputLimit", "outputLimit"} else "command"
-            self.log(f"[MQTT] Publish fehlgeschlagen rc={rc_code}: {safe_property}")
-            return False
+            if self.command_write_preflight is not None:
+                # Rare owner-side fsync outside State.lock. No new active or
+                # static write without the durable pre-attempt marker. The
+                # existing independently admitted zero reduction is retained.
+                marker_ok = self.command_write_preflight(cfg)
+                if not marker_ok:
+                    self.state.add_limiter("COMMAND_CONTINUITY_UNAVAILABLE")
+                    if not zero:
+                        r = failed(LOCAL_REJECTED)
+                        with self.state.lock:
+                            self.state.last_mqtt_command_skipped = "COMMAND_CONTINUITY_UNAVAILABLE"
+                        return r
+            if attempt_preflight is not None and not attempt_preflight():
+                return failed(LOCAL_REJECTED)
+            if self.command_write_preflight is not None or attempt_preflight is not None:
+                with self.state.lock:
+                    # Disk I/O may have delayed us. Revalidate the exact
+                    # transport and fence before the actual Paho invocation.
+                    pending = self.state.command_unresolved_write
+                    current = (not self._owner_shutdown and client is self.client
+                        and generation == self._connection_generation
+                        and headunit_generation == self._headunit_generation
+                        and dict(self.config_getter()) == cfg
+                        and (not self.state.has_unresolved_write or (zero and
+                             (pending is None or (not pending.multiple_bindings and
+                              pending.binding == (cfg.get("DEVICE_ID"), endpoint))))))
+                if not current:
+                    return failed(LOCAL_REJECTED)
+                if real_paho and (self.observe_local_command_transport() or client.socket() is None):
+                    return failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_NO_CONN))
+            try:
+                result = client.publish(topic, str(value), retain=False)
+                rc = getattr(result, "rc", None)
+            except Exception:
+                # Exception does not prove that the local write had no side effect.
+                return finish(failed(OUTCOME_UNKNOWN, attempted=True))
+            # Never accept missing, malformed, boolean or string RCs.
+            if not isinstance(rc, int) or isinstance(rc, bool):
+                return finish(failed(OUTCOME_UNKNOWN, attempted=True))
+            rc = int(rc)
+            if rc != int(mqtt.MQTT_ERR_SUCCESS):
+                return finish(failed(OUTCOME_UNKNOWN, attempted=True, rc=rc))
 
-        previous = self.last_published_values.get(topic)
-        self.last_published_values[topic] = value
-        self.last_published_epoch_by_topic[topic] = time.time()
-        with self.state.lock:
-            self.state.last_mqtt_command = f"{topic.split('/')[-2]} -> {value}"
-            self.state.mqtt_commands_sent += 1
-            if topic == self.topics(cfg)["ac_mode"] and previous is not None and str(previous) != str(value):
-                self.state.command_ac_mode_change_count += 1
-        return True
+            with self.state.lock:
+                current_cfg = self.config_getter()
+                context_changed = (client is not self.client
+                    or generation != self._connection_generation
+                    or headunit_generation != self._headunit_generation
+                    or dict(current_cfg) != cfg
+                    or self._broker_endpoint(current_cfg) != endpoint)
+                if not context_changed:
+                    previous = self.last_published_values.get(topic)
+                    self.last_published_values[topic] = value
+                    self.last_published_epoch_by_topic[topic] = time.time()
+                    self.state.last_mqtt_command = f"{topic.split('/')[-2]} -> {value}"
+                    self.state.mqtt_commands_sent += 1
+                    if field == "ac_mode" and previous is not None and str(previous) != str(value):
+                        self.state.command_ac_mode_change_count += 1
+            if context_changed:
+                return finish(failed(OUTCOME_UNKNOWN, attempted=True, rc=rc))
+            return finish(receipt(LOCAL_ACCEPTED, attempted=True, rc=rc))
+        finally:
+            if real_paho:
+                with self.state.lock:
+                    self._command_publish_inflight = False
+
+    def publish_command_receipt(self, field: str, value: Any, *, force: bool = False,
+                                expected_context=None, dispatch_sequence_id=None, attempt_preflight=None) -> CommandPublishReceipt:
+        """Production command setter with explicit immutable local outcome."""
+        cfg = dict(self.config_getter())
+        if field == "smart_mode":
+            if value is not True:
+                raise ValueError("ZEC runtime darf smartMode nicht deaktivieren")
+            value = "ON"
+        elif field in ("input_limit", "output_limit"):
+            value = int(value)
+        elif field != "ac_mode":
+            raise ValueError("Unknown command property")
+        return self._publish_receipt(self.topics(cfg)[field], value, cfg=cfg, force=force,
+                                     numeric=field in ("input_limit", "output_limit"), field=field,
+                                     expected_context=expected_context, dispatch_sequence_id=dispatch_sequence_id,
+                                     attempt_preflight=attempt_preflight)
+
+    def publish(self, topic: str, value: Any, force: bool = False, numeric: bool = True) -> bool:
+        """Legacy bool contract: only explicit local acceptance is True."""
+        cfg = dict(self.config_getter())
+        field = next((name for name in ("smart_mode", "ac_mode", "input_limit", "output_limit")
+                      if self.topics(cfg)[name] == topic), "command")
+        return self._publish_receipt(topic, value, cfg=cfg, force=force, numeric=numeric,
+                                     field=field).accepted
 
     def set_smart_mode(self, enabled: bool = True, force: bool = False) -> bool:
         # Hardware-safety invariant: the dynamic ZEC runtime may only enable
@@ -615,13 +923,13 @@ class MqttBridge:
         # action must use a separate, explicit path rather than this runtime setter.
         if not bool(enabled):
             raise ValueError("ZEC runtime darf smartMode nicht deaktivieren")
-        return self.publish(self.topics()["smart_mode"], "ON", force=force, numeric=False)
+        return self.publish_command_receipt("smart_mode", True, force=force).accepted
 
     def set_ac_mode(self, mode: str, force: bool = False) -> bool:
-        return self.publish(self.topics()["ac_mode"], mode, force=force, numeric=False)
+        return self.publish_command_receipt("ac_mode", mode, force=force).accepted
 
     def set_input_limit(self, watts: int, force: bool = False) -> bool:
-        return self.publish(self.topics()["input_limit"], int(watts), force=force, numeric=True)
+        return self.publish_command_receipt("input_limit", watts, force=force).accepted
 
     def set_output_limit(self, watts: int, force: bool = False) -> bool:
-        return self.publish(self.topics()["output_limit"], int(watts), force=force, numeric=True)
+        return self.publish_command_receipt("output_limit", watts, force=force).accepted

@@ -139,7 +139,7 @@
 <polygon fill="#fff7df" stroke="black" points="1376.5,-517 996.5,-517 996.5,-461 1382.5,-461 1382.5,-511 1376.5,-517"/>
 <polyline fill="none" stroke="black" points="1376.5,-517 1376.5,-511 "/>
 <polyline fill="none" stroke="black" points="1382.5,-511 1376.5,-511 "/>
-<text text-anchor="middle" x="1189.5" y="-502.92" font-family="DejaVu Sans" font-size="10.10">Aktueller V18.3.0&#45;Sourcevertrag:</text>
+<text text-anchor="middle" x="1189.5" y="-502.92" font-family="DejaVu Sans" font-size="10.10">Aktueller V18.4.3&#45;Sourcevertrag:</text>
 <text text-anchor="middle" x="1189.5" y="-491.92" font-family="DejaVu Sans" font-size="10.10">Vier HARVEST_HIGH_SMA_SOC_PROFILE_*&#45;TIME&#45;Settings;</text>
 <text text-anchor="middle" x="1189.5" y="-480.92" font-family="DejaVu Sans" font-size="10.10">_harvest_time_profile() liest konfigurierbare Grenzen.</text>
 <text text-anchor="middle" x="1189.5" y="-469.92" font-family="DejaVu Sans" font-size="10.10">Ungültige Uhrzeit: jeweiliger Default; falsche Reihenfolge: alle Defaults.</text>

@@ -1,3 +1,5 @@
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -57,23 +59,58 @@ class TestV1622InstallerManifestHygiene(unittest.TestCase):
             built = dc.build_source_manifest(root=staged, manifest_name=manifest_name)
             self.assertTrue(built["ok"], built)
 
+            # Old installed bytes can have identical size and ZIP-normalized
+            # mtimes. Execute the actual installer rsync statement, not a
+            # duplicate option list that could silently drift from production.
             update = base / "update"
             update.mkdir()
-            (update / "config.json").write_text('{"user": true}\n', encoding="utf-8")
-            (update / "logs").mkdir()
-            (update / "logs" / "runtime.log").write_text("keep\n", encoding="utf-8")
-            subprocess.run([
-                "rsync", "-a", "--delete",
-                "--exclude", "config.json", "--exclude", "config.json.last-good*", "--exclude", "logs/",
-                "--exclude", "config-states/", "--exclude", "*.sqlite3", "--exclude", "zec_config_snapshots.json",
-                "--exclude", "zec_runtime_events.jsonl*", "--exclude", ".zec_first_install_bootstrap.json",
-                "--exclude", "zendure_controller.lock", "--exclude", "zendure_controller.instance.lock",
-                "--exclude", "__pycache__/", "--exclude", ".pytest_cache/",
-                str(staged) + "/", str(update) + "/",
-            ], check=True)
-            self.assertTrue((update / "config.json").is_file())
-            self.assertTrue((update / "logs" / "runtime.log").is_file())
-            update_verify = dc.verify_source_manifest(root=update, manifest_name=manifest_name)
+            (update / "static").mkdir()
+            (update / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (update / "static" / "app.js").write_text("console.log('no');\n", encoding="utf-8")
+            (update / "obsolete.py").write_text("obsolete\n")
+            for rel in ("module.py", "static/app.js"):
+                for root in (staged, update):
+                    os.utime(root / rel, (315532800, 315532800))
+                self.assertEqual((staged/rel).stat().st_size, (update/rel).stat().st_size)
+                self.assertEqual((staged/rel).stat().st_mtime_ns, (update/rel).stat().st_mtime_ns)
+                self.assertNotEqual((staged/rel).read_bytes(), (update/rel).read_bytes())
+            preserved = {
+                "config.json": b'{"user": true}\n',
+                "config.json.last-good": b'keep config backup',
+                "logs/runtime.log": b'keep log',
+                "config-states/user.zec-config.json": b'keep state',
+                "measurement.sqlite3": b'keep database',
+                "zec_config_snapshots.json": b'keep snapshots',
+                "zec_runtime_events.jsonl": b'keep events',
+                ".zec_command_continuity.json": b'keep command continuity',
+                ".ZEC_COMMAND_CONTINUITY.JSON.bak": b'keep command backup',
+                ".zec_protection_history.json": b'keep protection history',
+                ".ZEC_PROTECTION_HISTORY.JSON.bak": b'keep protection backup',
+                "zendure_controller.instance.lock": b'keep owner lock',
+            }
+            for rel, payload in preserved.items():
+                path = update / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+            command = re.search(r'^  rsync -a [^\n]+--delete \\\n(?:[^\n]*\\\n)*[^\n]*"\$STAGED_ROOT/" "\$TARGET/"$',
+                                INSTALLER.read_text(), re.M)
+            self.assertIsNotNone(command, "actual update copy command not found")
+            command = command.group().strip()
+            self.assertIn("--checksum", command)
+            bad = base / "negative-control"
+            shutil.copytree(update, bad)
+            def run_copy(target, statement):
+                subprocess.run(["bash", "-e", "-c", statement], check=True,
+                               env=dict(os.environ, STAGED_ROOT=str(staged), TARGET=str(target)))
+            run_copy(bad, command.replace("--checksum", "", 1))
+            negative = dc.verify_source_manifest(root=bad, manifest_name=manifest_name, installed_tree=True)
+            self.assertFalse(negative["ok"], negative)
+            self.assertEqual({e["path"] for e in negative["errors"]}, {"module.py", "static/app.js"})
+            run_copy(update, command)
+            for rel, payload in preserved.items():
+                self.assertEqual((update/rel).read_bytes(), payload, rel)
+            self.assertFalse((update/"obsolete.py").exists())
+            update_verify = dc.verify_source_manifest(root=update, manifest_name=manifest_name, installed_tree=True)
             self.assertTrue(update_verify["ok"], update_verify)
 
             fresh = base / "fresh"

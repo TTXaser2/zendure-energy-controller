@@ -39,10 +39,13 @@ from replay_core import (  # noqa: E402
     summary_csv,
 )
 try:  # noqa: E402
-    from measurement_v4_contract import EXTENDED_HEADER, STANDARD_HEADER, header_hash as v4_header_hash
+    from measurement_v4_contract import (EXTENDED_HEADER, STANDARD_HEADER, V18_3_STANDARD_HEADER,
+        V18_3_EXTENDED_HEADER, header_hash as v4_header_hash)
 except Exception:  # pragma: no cover - V3-only fallback
     EXTENDED_HEADER = []
     STANDARD_HEADER = []
+    V18_3_STANDARD_HEADER = []
+    V18_3_EXTENDED_HEADER = []
     def v4_header_hash(fields):  # type: ignore
         return ""
 from csv_logger import resolve_log_path  # noqa: E402
@@ -60,6 +63,7 @@ from replay_report import (  # noqa: E402
     mode_quality_table,
     oscillation_table,
     overview_table,
+    protection_summary_html,
     overall_verdict_html,
     recommendations_table,
     summary_cards,
@@ -234,7 +238,7 @@ def _scan_csv_profile(paths: Sequence[Path], max_scan_rows: int = 100_000) -> Di
                     schema_families.add("v4")
                     schema_kind = "v4"
                     actual_hash = v4_header_hash(fieldnames)
-                    if fieldnames not in (STANDARD_HEADER, EXTENDED_HEADER):
+                    if fieldnames not in (STANDARD_HEADER, EXTENDED_HEADER, V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER):
                         schema_errors.append(f"{path.name}: V4-Header entspricht nicht dem Standard-/Extended-Vertrag")
                     manifest = _load_json_file(path.parent / "zec_measurement_manifest.json")
                     snapshots = _load_json_file(path.parent / "zec_config_snapshots.json")
@@ -248,7 +252,7 @@ def _scan_csv_profile(paths: Sequence[Path], max_scan_rows: int = 100_000) -> Di
                         else:
                             if entry.get("header_hash") and entry.get("header_hash") != actual_hash:
                                 schema_errors.append(f"{path.name}: Manifest header_hash passt nicht zur CSV")
-                            expected_profile = "extended" if fieldnames == EXTENDED_HEADER else "standard"
+                            expected_profile = "extended" if fieldnames in (EXTENDED_HEADER, V18_3_EXTENDED_HEADER) else "standard"
                             if entry.get("profile") and entry.get("profile") != expected_profile:
                                 schema_errors.append(f"{path.name}: Manifest profile={entry.get('profile')} passt nicht zum Header {expected_profile}")
                     if snapshots is None:
@@ -651,6 +655,7 @@ V4_VALUE_HELP = {
     "CROSS_CHARGE_BLOCKED": "Zielwert wurde auf 0 W neutralisiert, um Cross-Charge zu vermeiden.",
     "ZENDURE_MQTT_STALE": "Zendure-MQTT-Daten waren veraltet oder teilweise veraltet.",
     "MQTT_DISCONNECTED": "MQTT-Kommandoweg war nicht verfügbar.",
+    "MQTT_LOCAL_TRANSPORT_UNAVAILABLE": "Lokaler MQTT-Sendepfad war nicht verfügbar; keine Aussage über Gerätewirkung.",
     "NO_CHANGE": "Kein MQTT-Kommando nötig, weil der wirksame Zielwert unverändert war.",
     "MIN_COMMAND_CHANGE": "Änderung war kleiner als die Mindeständerung und wurde unterdrückt.",
     "MODE_HOLD": "Aktueller Modus fordert bewusst kein neues Kommando.",
@@ -767,6 +772,7 @@ def _v4_summary_html(result: Dict[str, Any]) -> str:
     </div>
     {_harvest_summary_html(v4)}
     {_timing_summary_html(v4)}
+    {protection_summary_html(result)}
     <div class="chartgrid">
       <div class="chart-card"><h3>Operating Mode</h3><p class="small-help">Betriebszustand je Messpunkt. Zeigt, ob der Zeitraum überwiegend AUTO, HOLD, Nachtentladung oder Safe-State war.</p><table><tr><th>Wert</th><th>Anzahl</th><th>Info</th></tr>{rows(v4.get('operating_mode_top'))}</table></div>
       <div class="chart-card"><h3>Target Final Reason</h3><p class="small-help">Begründung für den finalen Zendure-Zielwert. Diese Tabelle erklärt, warum geladen, entladen, gehalten oder begrenzt wurde.</p><table><tr><th>Wert</th><th>Anzahl</th><th>Info</th></tr>{rows(v4.get('target_final_reason_top'))}</table></div>

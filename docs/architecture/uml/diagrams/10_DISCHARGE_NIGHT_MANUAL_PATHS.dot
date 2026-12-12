@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="10 — V18.3.0: Manual, Nacht und AUTO-Entladung", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="10 — V18.4.3: Manual, Nacht und AUTO-Entladung", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -7,7 +7,7 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  manual [label="Manual ≠ AUTO?",shape=diamond]; stop [label="STOP_HOLD oder ungültiger Manual-Modus?",shape=diamond]; sh [label="stop_hold: neutralisieren, STOP_HOLD\nkein Grid oder SOC erforderlich"];
  mf [label="FIXED_CHARGE/DISCHARGE: frischer SOC?",shape=diamond]; safe [label="SAFE_STATE: Neutralisierung anfordern",fillcolor="#ffe9e5"];
  mt [label="Ziel erreicht?\nCharge: min(MAX, Manual-Target)\nDischarge: max(MIN, Manual-Target)",shape=diamond]; done [label="Folgemodus AUTO/STOP_HOLD speichern, falls möglich\nauch bei Config-Fehler neutralisieren; Auto erst nächster Zyklus"];
- fixed [label="Fixes signed Target → Command-Owner\nMANUAL_FIXED_CHARGE/DISCHARGE\nCap-Diagnose, keine Grid-Pflicht"];
+ fixed [label="Fixes signed Target → Command-Owner\nMANUAL_FIXED_CHARGE/DISCHARGE\nCap-Diagnose, keine Grid-Pflicht\nM-A: Gegenfluss separat beobachten;\nkeine zusätzliche wirtschaftliche Sperre"];
  night [label="Nachtfenster aktiv?",shape=diamond]; ns [label="SOC frisch?",shape=diamond]; nr [label="Effektive Nachtreserve erreicht?\nmax(MIN, Nachtreserve, Care-R), falls gesetzt",shape=diamond];
  nfixed [label="handle_night_mode: SOC > effektiver AUTO-Floor?",shape=diamond]; npub [label="Fixes −NIGHT_DISCHARGE_POWER_W\nCommand-Owner; NIGHT_DISCHARGE"];
  nh [label="MIN / Care-R: Neutralisierung + HOLD"];
@@ -16,6 +16,6 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  import [label="Wenn handle_discharge erreicht: SOC > max(MIN,Care-R)?",shape=diamond]; ramp [label="Altes Inputziel abbauen / MODE_CHANGE_LOCK prüfen\nDetails Blatt 12"];
  dhold [label="Neutralisierung + HOLD\nkein normaler SOC-Limit-SAFE_STATE"];
  start->manual;manual->stop[label="ja"];stop->sh[label="ja"];stop->mf[label="nein"];mf->safe[label="nein"];mf->mt[label="ja"];mt->done[label="ja"];mt->fixed[label="nein"];manual->night[label="nein"];night->aut[label="nein"];night->ns[label="ja"];ns->safe[label="nein"];ns->nr[label="ja"];nr->pause[label="ja"];nr->nfixed[label="nein"];nfixed->nh[label="nein"];nfixed->npub[label="ja"];pause->aut;aut->import[label="Import-Handler"];import->ramp[label="ja"];import->dhold[label="nein"];
- note [shape=note,fillcolor="#fff4dc",label="Care-R gilt nur für validiertes, aktives Saison-Opt-in im AUTO/NIGHT-Pfad.\nNachtreserve allein verbietet nicht jede AUTO-Entladung.\nNacht-Care-R Stale-Recovery: HOLD nur nach neutralem Readback und frischer |Ist| ≤30 W (Blatt 02/22)."];
+ note [shape=note,fillcolor="#fff4dc",label="Care-R gilt nur für validiertes, aktives Saison-Opt-in im AUTO/NIGHT-Pfad.\nNachtreserve allein verbietet nicht jede AUTO-Entladung.\nNacht-Care-R Stale-Recovery: HOLD nur nach neutralem Readback und frischer |Ist| ≤30 W (Blatt 02/22).\nUnerfüllter Festauftrag / kritischer Bedarf wird diagnostiziert, nicht als Erfolg gewertet."];
  aut->note[style=dashed,arrowhead=none];
 }

@@ -118,7 +118,7 @@ class TestV1602InstallerCacheHygiene(unittest.TestCase):
 
         installer = (ROOT / "tools" / "install_zendure_controller.sh").read_text(encoding="utf-8")
         cleanup_pos = installer.index("cleanup-obsolete-caches")
-        rsync_pos = installer.index("rsync -a --delete")
+        rsync_pos = installer.index("rsync -a --checksum --delete")
         self.assertLess(cleanup_pos, rsync_pos)
         self.assertIn('--target "$TARGET" --staged-root "$STAGED_ROOT" --apply --json', installer)
 

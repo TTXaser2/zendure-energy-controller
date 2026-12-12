@@ -129,7 +129,7 @@ on_error 42 1
     assert 'ROLLBACK_VERIFICATION='+('ROLLBACK_VERIFIED' if rc==0 else 'ROLLBACK_FAILED_OR_UNVERIFIED') in p.stdout
 
 
-@pytest.mark.parametrize('fault',['stop','tree','root','reload','start','none','prebackup'])
+@pytest.mark.parametrize('fault',['stop','tree','root','reload','start','none','prebackup','history','archive_history'])
 def test_update_rollback_never_restarts_after_failed_restore(fault):
     # All commands are stubs; the real function controls sequencing and status.
     script=function('rollback_update')+'''
@@ -138,7 +138,10 @@ UPDATE_TREE_MUTATED=1; BACKUP_CREATED=1; ROOT_ARTIFACTS_BACKED_UP=1; ROOT_ARTIFA
 if [ "$FAULT" = prebackup ]; then UPDATE_TREE_MUTATED=0; BACKUP_CREATED=0; fi
 step(){ echo "$1"; [ "$FAULT" != "$1" ]; }
 stop_update_services(){ step stop; }
-zec_restore_installation_tree(){ step tree; }
+zec_command_history_absent(){ [ "$FAULT" != history ]; }
+rollback_safety_hold(){ echo hold; return 79; }
+zec_release_stopped_owner_lock(){ :; }
+zec_restore_installation_tree(){ step tree || return 1; if [ "$FAULT" = archive_history ]; then return 79; fi; }
 zec_restore_root_artifacts(){ step root; }
 sudo(){ [ "$*" = 'systemctl daemon-reload' ] || return 99; step reload; }
 restore_previous_services(){ step start; }
@@ -147,6 +150,8 @@ set +e; rollback_update
     p=run_bash(script,fault)
     expected=['stop','tree','root','reload','start']
     if fault=='prebackup': expected=['stop','start']
+    elif fault=='history': expected=['stop','hold']
+    elif fault=='archive_history': expected=['stop','tree','hold']
     elif fault!='none': expected=expected[:expected.index(fault)+1]
     assert p.stdout.splitlines()==expected
     assert (p.returncode==0)==(fault in ('none','prebackup'))
@@ -195,7 +200,7 @@ def test_current_full_backup_and_support_sequence_contract():
     err=function('on_error')
     assert err.index('start_support_capture "pre_rollback"') < err.index('if rollback_update') < err.index('finalize_support_capture')
     restore=function('rollback_update')
-    assert restore.index('zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1') < restore.index('zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1') < restore.index('restore_previous_services')
+    assert restore.index('zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || restore_rc=$?') < restore.index('zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1') < restore.index('restore_previous_services')
 
 
 def test_missing_privileged_restore_call_rejected_by_current_contract():
@@ -208,3 +213,77 @@ def test_missing_privileged_restore_call_rejected_by_current_contract():
     assert mutated!=block
     with pytest.raises(AssertionError):
         assert_restore(mutated)
+
+
+@pytest.mark.parametrize('location', ['live', 'backup'])
+@pytest.mark.parametrize('name', ['.zec_command_continuity.json', '.ZEC_COMMAND_CONTINUITY.JSON.session.tmp'])
+def test_rollback_tree_never_displaces_either_history(tmp_path, location, name):
+    target, backup, digest, size = archive_fixture(tmp_path, None)
+    marker = (target if location == 'live' else tmp_path / 'source' / 'zendure-controller') / name
+    marker.write_bytes(b'private negative evidence'); marker.chmod(0o600)
+    if location == 'backup':
+        with tarfile.open(backup, 'w:gz') as tf:
+            tf.add(marker.parent, arcname='zendure-controller')
+        digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+        size = backup.stat().st_size
+    before = backup.read_bytes()
+    p = helper('zec_restore_installation_tree "$@"', target, backup, digest, size)
+    assert p.returncode == 79, p.stdout + p.stderr
+    assert 'ROLLBACK_SAFETY_HOLD' in p.stderr
+    assert (target / 'new-data').read_text() == 'preserve failure data'
+    assert marker.read_bytes() == b'private negative evidence'
+    assert backup.read_bytes() == before
+    assert not list(tmp_path.glob('.zec-rollback.*/failed-tree'))
+
+
+def test_actual_permission_normalization_preserves_private_marker_modes(tmp_path):
+    a = tmp_path / '.zec_command_continuity.json'; a.write_bytes(b'private'); a.chmod(0o600)
+    b = tmp_path / '.ZEC_COMMAND_CONTINUITY.JSON.session.tmp.sh'; b.write_bytes(b'malformed'); b.chmod(0o400)
+    c = tmp_path / '.zec_command_continuity.json.tmp'; c.mkdir(mode=0o700)
+    child = c / 'child.sh'; child.write_bytes(b'private'); child.chmod(0o400)
+    normal = tmp_path / 'normal.py'; normal.write_text('fixture'); normal.chmod(0o777)
+    shell = tmp_path / 'normal.sh'; shell.write_text('fixture'); shell.chmod(0o600)
+    p = helper('zec_normalize_install_permissions "$1"', tmp_path)
+    assert p.returncode == 0, p.stderr
+    for path, mode in ((a,0o600),(b,0o400),(c,0o700),(child,0o400),(normal,0o640),(shell,0o750)):
+        assert path.stat().st_mode & 0o777 == mode
+    assert a.read_bytes() == b'private' and b.read_bytes() == b'malformed'
+
+
+def test_stopped_owner_lock_preserves_contents_and_releases_kernel_lock(tmp_path):
+    import fcntl
+    lock = tmp_path / 'zendure_controller.instance.lock'; lock.write_text('old owner diagnostic')
+    with lock.open('a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        p = helper('zec_acquire_stopped_owner_lock "$1"', tmp_path)
+        assert p.returncode != 0
+    p = helper('zec_acquire_stopped_owner_lock "$1" || exit 9; '
+               'zec_release_stopped_owner_lock; flock -n "$1/zendure_controller.instance.lock" true', tmp_path)
+    assert p.returncode == 0, p.stderr
+    assert lock.read_text() == 'old owner diagnostic'
+
+
+@pytest.mark.parametrize('state,pid,expected',[('inactive','0',0),('active','0',1),('inactive','123',1),('unknown','0',1)])
+def test_stopped_unit_requires_exact_inactive_and_pid_zero(state,pid,expected):
+    p = helper('fixture_state="$1"; fixture_pid="$2"; systemctl(){ case "$*" in *ActiveState*) echo "$fixture_state";; *MainPID*) echo "$fixture_pid";; *) return 9;; esac; }; '
+               'zec_verify_stopped_unit zendure-controller.service', state, pid)
+    assert p.returncode == expected
+
+
+def test_rollback_fresh_hold_does_not_remove_tree_or_restore_root(tmp_path):
+    target = tmp_path / 'target'; target.mkdir()
+    marker = target / '.zec_command_continuity.json.session'; marker.write_bytes(b'private'); marker.chmod(0o600)
+    script = function('rollback_safety_hold')+'\n'+function('rollback_fresh')+'''
+TARGET="$1"; ROOT_ARTIFACTS_BACKED_UP=1; ROOT_ARTIFACT_BACKUP=unused; ROOT_ARTIFACTS=()
+sudo(){ printf '%s\n' "$*"; }
+systemctl(){ return 0; }
+zec_verify_stopped_unit(){ return 0; }
+zec_restore_root_artifacts(){ echo ROOT_RESTORE; }
+rollback_fresh
+'''
+    p = helper(script, target)
+    assert p.returncode == 79, p.stdout + p.stderr
+    assert 'ROLLBACK_SAFETY_HOLD' in p.stderr
+    assert 'systemctl disable zendure-controller.service' in p.stdout
+    assert 'ROOT_RESTORE' not in p.stdout and 'rm -rf' not in p.stdout
+    assert marker.read_bytes() == b'private'

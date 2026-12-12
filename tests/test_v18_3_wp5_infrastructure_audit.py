@@ -56,6 +56,10 @@ def test_actual_rollback_service_helpers_use_only_zec_units(tmp_path,mode):
     script='''set -eu
 sudo() { printf '%s\\n' "$*" >> "$TRACE"; }
 systemctl() { [ "$1" = is-active ] && [ "$2" = --quiet ]; }
+zec_verify_stopped_unit() { :; }
+zec_acquire_stopped_owner_lock() { :; }
+zec_release_stopped_owner_lock() { :; }
+zec_command_history_absent() { :; }
 zec_restore_installation_tree() { printf 'restore_tree %s\\n' "$*" >> "$TRACE"; }
 zec_restore_root_artifacts() { printf 'restore_root %s\\n' "$*" >> "$TRACE"; }
 ROOT_ARTIFACTS=(/fixture/zec.service)
@@ -67,7 +71,7 @@ UPDATE_TREE_MUTATED=1
 BACKUP_SHA256=fixture-sha
 BACKUP_SIZE=12
 ROOT_ARTIFACTS_BACKED_UP=1
-'''+ '\n'.join(helper(n) for n in ('restore_previous_services','stop_update_services','rollback_update','rollback_fresh'))+'\n'+mode+'\n'
+'''+ '\n'.join(helper(n) for n in ('restore_previous_services','stop_update_services','rollback_safety_hold','rollback_update','rollback_fresh'))+'\n'+mode+'\n'
     env=dict(os.environ,TRACE=str(log),BACKUP=str(backup),TARGET=str(tmp_path/'target'),ROOT_ARTIFACT_BACKUP=str(tmp_path/'root-backup'))
     p=subprocess.run(['bash'],input=script,text=True,capture_output=True,env=env,timeout=10)
     assert p.returncode==0,p.stderr

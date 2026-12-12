@@ -37,6 +37,8 @@ from graph_core_v3 import (
     QUALITY_ZENDURE_POWER_VALID,
     QUALITY_ZENDURE_SOC_VALID,
     SeriesSpec,
+    PROTECTION_RAW_COLUMNS,
+    decode_protection_sample,
     decode_scaled,
     recorded_bool_code,
 )
@@ -225,7 +227,7 @@ def _query_numeric(
     end_ms: int,
     series_ids: Sequence[str],
     plan: QueryPlan,
-    *, raw_run_id: Optional[int] = None,
+    *, raw_run_id: Optional[int] = None, include_protection: bool = False,
 ) -> Dict[str, Any]:
     specs = [SYSTEM_SERIES_BY_ID[sid] for sid in series_ids]
     data: Dict[str, List[Optional[float]]] = {spec.series_id: [] for spec in specs}
@@ -233,9 +235,15 @@ def _query_numeric(
     sample_timestamps: List[int] = []
     sample_counts: List[int] = []
     quality: List[int] = []
+    protection: Dict[str, List[Any]] = {key: [] for key in decode_protection_sample(None)} if include_protection else {}
+    if include_protection and plan.source != "raw":
+        raise ValueError("Protection observations require raw samples")
 
     if plan.source == "raw":
         columns = ["ts_ms", "quality_flags"] + [spec.column for spec in specs]
+        if include_protection:
+            existing = {str(item[1]) for item in conn.execute("PRAGMA table_info(measurement_raw)")}
+            columns += [column for column in PROTECTION_RAW_COLUMNS if column in existing]
         run_clause = " AND run_id=?" if raw_run_id is not None else ""
         params = (int(start_ms), int(end_ms)) + ((int(raw_run_id),) if raw_run_id is not None else ())
         rows = conn.execute(
@@ -250,6 +258,9 @@ def _query_numeric(
             quality.append(int(row["quality_flags"] or 0))
             for spec in specs:
                 data[spec.series_id].append(decode_scaled(row[spec.column], scale=spec.scale))
+            if include_protection:
+                for key, value in decode_protection_sample(row).items():
+                    protection[key].append(value)
     else:
         query_start = (int(start_ms) // 60_000) * 60_000
         needed: List[str] = ["bucket_start_ms", "last_ts_ms", "sample_count", "quality_or"]
@@ -278,6 +289,7 @@ def _query_numeric(
         "sample_counts": sample_counts,
         "quality_flags": quality,
         "series": data,
+        **({"protection_observation": {"scope": "RECORDED_RAW_SAMPLE_ONLY", "format": FORMAT_COLUMNAR_V1, "values": protection}} if include_protection else {}),
     }
 
 
@@ -1827,6 +1839,10 @@ class GraphQueryService:
         try:
             specs = [SYSTEM_SERIES_BY_ID[sid] for sid in ids]
             cols = ["ts_ms", "quality_flags", "run_id", "command_desired_sequence_id", "command_publish_event_id"] + [spec.column for spec in specs]
+            # Old V3 databases may be opened read-only before their first live
+            # writer migration. Do not mutate them or assume missing = false.
+            existing = {str(item[1]) for item in conn.execute("PRAGMA table_info(measurement_raw)")}
+            cols += [column for column in PROTECTION_RAW_COLUMNS if column in existing]
             row = conn.execute(
                 f"SELECT {','.join(cols)} FROM measurement_raw "
                 "WHERE ts_ms BETWEEN ? AND ? ORDER BY ABS(ts_ms-?),ts_ms LIMIT 1",
@@ -1959,6 +1975,11 @@ class GraphQueryService:
                 "groups": groups,
                 "correlation": correlation,
                 "linked_command_event": linked_event,
+                "protection_observation": {
+                    "sample_ms": actual_ms,
+                    "values": decode_protection_sample(row),
+                    "scope": "RECORDED_RAW_SAMPLE_ONLY",
+                },
                 "intervals": interval_payload,
                 "active_states": active_states,
                 "command_events": events,
@@ -2156,7 +2177,7 @@ class GraphQueryService:
                 "target_final_w", "command_desired_target_w", "command_readback_target_w",
                 "zendure_soc_percent", "primary_power_w", "primary_soc_percent",
             )
-            numeric = _query_numeric(conn, start_ms, end_ms, follow_ids, QueryPlan("raw", 0, "command_follow_requires_highres"), raw_run_id=run_id)
+            numeric = _query_numeric(conn, start_ms, end_ms, follow_ids, QueryPlan("raw", 0, "command_follow_requires_highres"), raw_run_id=run_id, include_protection=True)
             timestamps = list(numeric.get("timestamps_ms") or [])
             series = dict(numeric.get("series") or {})
 
@@ -2390,6 +2411,7 @@ class GraphQueryService:
                     "timestamps_ms": timestamps,
                     "quality_flags": list(numeric.get("quality_flags") or []),
                     "series": series,
+                    "protection_observation": numeric["protection_observation"],
                 },
                 "stages": {
                     "publish": {"status": "OBSERVED", "event_id": int(event["event_id"]), "event_ms": event_ts},

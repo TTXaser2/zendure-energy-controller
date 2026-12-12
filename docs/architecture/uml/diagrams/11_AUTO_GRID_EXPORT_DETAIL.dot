@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="11 — V18.3.0: AUTO_GRID_EXPORT (inkrementell)", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="11 — V18.4.3: AUTO_GRID_EXPORT (inkrementell)", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -12,7 +12,7 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  care [label="Care-PV: absolutes zulässiges Ziel > B?",shape=diamond]; pv [label="Care-Ziel, Fast O=0"];
  fast [label="Fast off/shadow: B; active: B+O\nGuards / Headroom / A400-R100"];
  cc [label="CC danach: bei aktivem Konflikt O=0, B neu prüfen\nkein Hidden Overlay"];
- cmd [label="Signed target → gemeinsamer Command-Owner\nReadback / tatsächliche Wirkung getrennt",fillcolor="#e9f4eb"];
+ cmd [label="Signed target → gemeinsamer Command-Owner\nGerätecap / Vorbereitung / Write-Fence (07/24)\nReadback / tatsächliche Wirkung getrennt",fillcolor="#e9f4eb"];
  start->guard;guard->stop[label="nein"];guard->harv[label="ja"];harv->h[label="ja"];harv->base[label="nein"];base->low;low->down[label="ja"];low->raw[label="nein"];down->care[label="weiter"];raw->care;care->pv[label="ja"];care->fast[label="nein"];pv->cc;fast->cc;cc->cmd;
  note [shape=note,fillcolor="#fff4dc",label="Delta-Regler, nicht absolute physische Ladeleistung.\nB_prev darf nicht aus dem alten B+O oder Care-Ziel gebildet werden.\nDefaults sind keine Garantie: Gain 0,30; Smoothing 0,25; Step 150 W (Runtime-Konfiguration)."];
  cmd->note[style=dashed,arrowhead=none];

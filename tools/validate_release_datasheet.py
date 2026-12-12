@@ -11,7 +11,6 @@ import argparse
 import hashlib
 import json
 import re
-import sys
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -45,9 +44,25 @@ def _docx_text(path: Path) -> str:
 
 
 def validate(root: Path) -> dict:
-    from version import APP_BUILD_ID, APP_VERSION, APP_VERSION_LABEL
+    # The audited root, not sys.modules or a timestamp-valid .pyc, defines the
+    # expected identity. This is a document check, not a runtime import check.
+    try:
+        from .verify_release_identity_readiness import python_identity
+    except ImportError:  # CLI execution from tools/
+        from verify_release_identity_readiness import python_identity
 
     root = root.resolve()
+    try:
+        identity = python_identity(root)
+        APP_VERSION = identity["APP_VERSION"]
+        APP_VERSION_LABEL = identity["APP_VERSION_LABEL"]
+        APP_BUILD_ID = identity["APP_BUILD_ID"]
+        if (not re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION)
+                or APP_VERSION_LABEL != "V" + APP_VERSION
+                or not re.fullmatch(r"v" + re.escape(APP_VERSION) + r"-\d{8}", APP_BUILD_ID)):
+            raise ValueError("inconsistent release identity")
+    except (OSError, SyntaxError, UnicodeError, KeyError, ValueError) as exc:
+        return {"status": "FAIL", "errors": ["SOURCE_IDENTITY_INVALID:" + type(exc).__name__]}
     docs = root / "docs"
     pdf = docs / "ZEC_Technisches_Datenblatt.pdf"
     docx = docs / "ZEC_Technisches_Datenblatt.docx"
@@ -133,8 +148,6 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     root = Path(args.root)
-    if str(root.resolve()) not in sys.path:
-        sys.path.insert(0, str(root.resolve()))
     result = validate(root)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))

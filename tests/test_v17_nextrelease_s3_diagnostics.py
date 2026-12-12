@@ -2,6 +2,7 @@
 from unittest.mock import patch
 
 from measurement_v4 import build_v4_row
+from measurement_v4_contract import V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER
 from measurement_v4_contract import (
     RC17_STANDARD_HEADER, STANDARD_HEADER, EXTENDED_HEADER,
     V17_S3_DIAGNOSTIC_FIELDS,
@@ -55,7 +56,7 @@ def test_missing_independent_physical_reference_not_applied():
 
 
 def test_v4_additive_s3_evidence_and_exact_legacy_rc_headers():
-    assert len(STANDARD_HEADER)==278 and len(EXTENDED_HEADER)==281
+    assert len(V18_3_STANDARD_HEADER)==278 and len(V18_3_EXTENDED_HEADER)==281
     assert len(RC17_STANDARD_HEADER)==238
     assert V17_S3_DIAGNOSTIC_FIELDS.isdisjoint(RC17_STANDARD_HEADER)
     assert V17_S3_DIAGNOSTIC_FIELDS.issubset(STANDARD_HEADER)

@@ -5,6 +5,8 @@ from measurement_v4_contract import (
     EXTENDED_HEADER,
     MISSING_REQUIRED_SOURCE_BITS,
     STANDARD_HEADER,
+    V18_3_STANDARD_HEADER,
+    P0_PROTECTION_FIELDS,
     ZENDURE_MQTT_GROUP_BITS,
     header_hash,
 )
@@ -12,10 +14,13 @@ from measurement_v4_contract import (
 
 class MeasurementV4ContractTests(unittest.TestCase):
     def test_standard_header_is_exact_and_unique(self):
-        self.assertEqual(278, len(STANDARD_HEADER))
+        self.assertEqual(304, len(STANDARD_HEADER))
+        self.assertEqual(278, len(V18_3_STANDARD_HEADER))
+        self.assertEqual(V18_3_STANDARD_HEADER + P0_PROTECTION_FIELDS, STANDARD_HEADER)
         self.assertEqual(len(STANDARD_HEADER), len(set(STANDARD_HEADER)))
         self.assertEqual("schema_version", STANDARD_HEADER[0])
-        self.assertEqual("command_resync_reason", STANDARD_HEADER[-1])
+        self.assertEqual("command_resync_reason", V18_3_STANDARD_HEADER[-1])
+        self.assertEqual("protection_incident_persistence", STANDARD_HEADER[-1])
         for field in STANDARD_HEADER:
             self.assertFalse(field.endswith("_json"), field)
         for field in (

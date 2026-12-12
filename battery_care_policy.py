@@ -109,6 +109,28 @@ class CareEpisode:
     completed_sample_count: int = 0
 
 
+class CareNeedLevel(str, Enum):
+    """Observed reserve need, not a command, episode latch or permission."""
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    UNKNOWN = "UNKNOWN"
+    NONE = "NONE"
+    RESERVE = "RESERVE"
+    REGULAR = "REGULAR"
+    EMERGENCY = "EMERGENCY"
+
+
+@dataclass(frozen=True)
+class CareNeed:
+    level: CareNeedLevel
+    reason: str
+    observed_soc: Optional[int] = None
+    target_reserve_soc: Optional[int] = None
+    # Policy applicability alone is NOT permission to dispatch. STOP and
+    # both fixed modes can observe a reserve risk without starting Care.
+    auto_applicable: bool = False
+    existing_episode_level: int = 0
+
+
 @dataclass(frozen=True)
 class CareDecision:
     stage: CareStage
@@ -118,11 +140,52 @@ class CareDecision:
     allow_emergency_cross_charge_exception: bool
     reason: str
     episode: CareEpisode
+    # Additive observation; legacy constructed decisions are UNKNOWN (None).
+    # Never consume this field as authorization or persist it as an episode.
+    need: Optional[CareNeed] = None
 
 
 def _fresh_number(value: Optional[float], fresh: bool) -> bool:
     return bool(fresh and value is not None and isinstance(value, (int, float))
                 and not isinstance(value, bool) and isfinite(float(value)))
+
+
+def assess_care_need(config: CareConfig, obs: CareObservation,
+                     prev: CareEpisode, *, max_charge_w: int,
+                     maximum_soc: int = 100) -> CareNeed:
+    """Evaluate SOC/reserve demand independently of dispatch readiness.
+
+    This is deliberately observational: no timer/episode advancement, no
+    authorization, no grid/AC assumption and no Cross-Charge exception.
+    A stale SOC cannot establish a current need or resolve an incident.
+    General MIN/MAX/BMS risks outside Care are a separate contract.
+    """
+    if not config.enabled:
+        return CareNeed(CareNeedLevel.NOT_APPLICABLE, "feature_disabled")
+    if config.validate(maximum_soc=maximum_soc, maximum_charge_w=max_charge_w):
+        return CareNeed(CareNeedLevel.UNKNOWN, "invalid_care_configuration")
+    if not in_care_season(obs.today, config.season_start, config.season_end) and prev.active_level != 3:
+        return CareNeed(CareNeedLevel.NOT_APPLICABLE, "calendar_outside")
+    reserve = (prev.target_reserve_soc if prev.active_level in (2, 3)
+               and prev.target_reserve_soc is not None else config.reserve_soc)
+    # The persisted episode's original R remains visible, even if a later
+    # configuration has lowered R. It cannot itself authorize a write.
+    auto = obs.manual_mode == "AUTO"
+    if (not _fresh_number(obs.soc, obs.soc_fresh) or not obs.soc_sample_id
+            or not 0 <= obs.soc <= 100):
+        return CareNeed(CareNeedLevel.UNKNOWN, "missing_valid_fresh_soc",
+                        target_reserve_soc=reserve, auto_applicable=auto,
+                        existing_episode_level=prev.active_level)
+    soc = obs.soc
+    if soc >= reserve:
+        level, reason = CareNeedLevel.NONE, "reserve_observed_reached"
+    elif soc <= config.emergency_soc or prev.active_level == 3:
+        level, reason = CareNeedLevel.EMERGENCY, "emergency_low_or_latched"
+    elif soc <= config.grid_trigger_soc or prev.active_level == 2:
+        level, reason = CareNeedLevel.REGULAR, "regular_low_or_latched"
+    else:
+        level, reason = CareNeedLevel.RESERVE, "below_reserve"
+    return CareNeed(level, reason, soc, reserve, auto, prev.active_level)
 
 
 def care_pv_absolute_target(obs: CareObservation, max_charge_w: int) -> int:
@@ -177,10 +240,13 @@ def decide_care(config: CareConfig, obs: CareObservation, prev: CareEpisode,
     Caller must apply device/command/hardware safety and power ramping. Manual
     STOP and fixed modes never receive an active Care charge target.
     """
+    need = assess_care_need(config, obs, prev, max_charge_w=max_charge_w,
+                            maximum_soc=maximum_soc)
+
     def done(stage: CareStage, reason: str, episode: CareEpisode = prev,
              floor: Optional[int] = None, watts: int = 0, pv: int = 0,
              exception: bool = False) -> CareDecision:
-        return CareDecision(stage, floor, watts, pv, exception, reason, episode)
+        return CareDecision(stage, floor, watts, pv, exception, reason, episode, need)
 
     if not config.enabled:
         return done(CareStage.OFF, "feature_disabled", CareEpisode())

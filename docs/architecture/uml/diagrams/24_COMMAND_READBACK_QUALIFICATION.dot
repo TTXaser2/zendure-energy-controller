@@ -1,5 +1,5 @@
 digraph G {
- graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.28,ranksep=0.5,labelloc=t,label="24 — Gerätegebundene Readback-Qualifizierung (V18.3.0 Kandidat)",fontname="DejaVu Sans",fontsize=17];
+ graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.28,ranksep=0.5,labelloc=t,label="24 — Gerätegebundene Readback-Qualifizierung (V18.4.3 Kandidat)",fontname="DejaVu Sans",fontsize=17];
  node [shape=box,style="rounded,filled",fillcolor="#e8f0f7",color="#38546e",fontname="DejaVu Sans",fontsize=11,margin="0.15,0.10"];
  edge [color="#49657b",fontname="DejaVu Sans",fontsize=9];
  receipt [label="MQTT / HTTP: Gerät, Generation, Original-Receipt\nIdentität, Reihenfolge, endliche Zeitbasis, Wertprüfung"];
@@ -10,11 +10,11 @@ digraph G {
  flash [shape=diamond,label="smartMode CURRENT\nund Wert = 1?"];
  complete [shape=diamond,label="Alle 4 Core-Felder CURRENT?\nsmartMode / acMode / inputLimit / outputLimit"];
  blocked [label="Aktive Leistungsbefehle gesperrt\nWAIT_SMART_MODE_READBACK (Retry)"];
- active [label="Flashschutz bestätigt\nbestehender Full-State-/READY-/Retry-Vertrag"];
+ active [label="Flashschutz bestätigt\nGestufte Vorbereitung / READY (Blatt 07)"];
  noeval [label="Readback-Match = NOT_EVALUABLE\nfalse ist hier kein bestätigter Mismatch"];
  desired [shape=diamond,label="Desired-Sequenz > 0\nund Intent != IDLE?"];
  cmp [label="Atomarer Vergleich aller 4 Core-Felder\nNONE / Feld / MULTIPLE"];
- safe [shape=note,fillcolor="#fff4dc",label="Safety-Neutralisierung bleibt separat.\nReadback-Match ist weder Publish-ACK\nnoch unabhängiger physischer Wirkungsnachweis."];
+ safe [shape=note,fillcolor="#fff4dc",label="Safety-Neutralisierung bleibt separat.\nReadback-Match ist weder Publish-ACK\nnoch unabhängiger physischer Wirkungsnachweis.\nHTTP nur Lesen. Optionaler Richtungs-Cap: positive Grenze,\nglaubwürdige Null oder Konflikt blockieren; unbekannt ≠ null."];
  receipt -> records; records -> raw; records -> qual; owner -> qual;
  qual -> flash; qual -> complete;
  flash -> blocked [label="nein"]; flash -> active [label="ja"];

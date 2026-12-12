@@ -261,6 +261,11 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
               <div class="gf-inspector-section gf-inspector-core"><h3>Messwerte</h3><div id="gfInspectorMeasurements" class="gf-kv-list"></div></div>
               <div class="gf-inspector-section gf-inspector-core"><h3>Zielwertpipeline</h3><div id="gfInspectorPipeline" class="gf-pipeline" aria-label="Zielwertpipeline als Verarbeitungskette"></div></div>
               <div class="gf-inspector-section gf-inspector-core"><h3>Zustände</h3><div id="gfInspectorStates" class="gf-kv-list"></div></div>
+              <section class="gf-inspector-section" aria-labelledby="gfProtectionHeading">
+                <h3 id="gfProtectionHeading">Historische Schutzbeobachtung</h3>
+                <div id="gfInspectorProtection" class="gf-kv-list"></div>
+                <details id="gfInspectorProtectionDetails" class="gf-inspector-details" hidden><summary>Alle Schutzfelder</summary><div id="gfInspectorProtectionFields" class="gf-kv-list"></div></details>
+              </section>
               <details class="gf-inspector-section gf-inspector-details"><summary>Historische Config</summary><div id="gfInspectorConfig" class="gf-kv-list"></div></details>
               <details class="gf-inspector-section gf-inspector-details"><summary>Entities / Topologie</summary><div id="gfInspectorEntities" class="gf-kv-list"></div></details>
               <div id="gfInspectorCommandLink"></div>
@@ -280,6 +285,10 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
               <div id="gfCommandLegend" class="gf-inline-legend gf-command-legend" aria-label="Command-Legende"></div>
               <div class="gf-chart-wrap gf-chart-context"><canvas id="gfCommandChart"></canvas></div>
               <div id="gfCommandCursorCard" class="gf-command-values" aria-live="polite"></div>
+              <section class="gf-inspector-section" aria-labelledby="gfCommandProtectionHeading">
+                <h3 id="gfCommandProtectionHeading">Historische Schutzbeobachtung am Cursor</h3>
+                <div id="gfCommandProtection" class="gf-kv-list"></div>
+              </section>
               <div id="gfCommandEvidence" class="gf-callout"></div>
             </div>
           </section>

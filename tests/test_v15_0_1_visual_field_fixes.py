@@ -57,8 +57,13 @@ def test_command_follow_uses_fixed_values_panel_outside_mini_chart():
     assert 'id="gfCommandCursorCard" class="gf-command-values"' in page
     chart_fragment = page.split('class="gf-chart-wrap gf-chart-context"', 1)[1].split("</div>", 1)[0]
     assert "gfCommandCursorCard" not in chart_fragment
-    command = js.split("function renderCommand", 1)[1].split("function triggerText", 1)[0]
-    assert "renderCommandValues(ts)" in command
+    command = js.split("function renderCommand(payload)", 1)[1].split("function triggerText", 1)[0]
+    # The current payload replaces the callback; a once-bound pointer listener
+    # must consult the new callback instead of keeping the first payload.
+    assert "canvas.$gfRenderCommandValues=renderCommandValues" in command
+    assert "canvas.$gfRenderCommandValues?.(ts)" in command
+    assert "canvas.$gfRenderCommandValues?.()" in command
+    assert "if(!canvas.dataset.gfCommandHoverBound)" in command
     assert "placeChartCard(card,current,ts" not in command
 
 

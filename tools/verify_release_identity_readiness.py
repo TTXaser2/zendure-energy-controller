@@ -35,7 +35,10 @@ def python_identity(root: Path) -> dict[str, str]:
                 and node.targets[0].id in _IDENTITY
                 and isinstance(node.value, ast.Constant)
                 and isinstance(node.value.value, str)):
-            values[node.targets[0].id] = node.value.value
+            key = node.targets[0].id
+            if key in values:
+                raise ValueError("duplicate version identity assignment: " + key)
+            values[key] = node.value.value
     return values
 
 

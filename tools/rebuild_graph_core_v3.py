@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from graph_config_timeline import backfill_entries, load_snapshot_map  # noqa: E402
 from graph_core_v3 import (  # noqa: E402
     SYSTEM_SERIES,
+    PROTECTION_RAW_COLUMNS,
     CommandEventBuilder,
     EntityPersistenceBuilder,
     RunBuilder,
@@ -229,7 +230,7 @@ def rebuild(
     raw_columns = [
         "ts_ms", "cycle_index", "quality_flags", "sample_monotonic_ns", "run_id",
         "command_desired_sequence_id", "command_publish_event_id",
-    ] + [spec.column for spec in SYSTEM_SERIES]
+    ] + [spec.column for spec in SYSTEM_SERIES] + list(PROTECTION_RAW_COLUMNS)
     raw_sql = f"INSERT OR IGNORE INTO measurement_raw({','.join(raw_columns)}) VALUES({','.join('?' for _ in raw_columns)})"
 
     minute: Optional[Dict[str, Any]] = None

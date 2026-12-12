@@ -23,6 +23,10 @@ from control_state_semantics import (
 )
 from measurement_v4_contract import (
     EXTENDED_FIELDS,
+    P0_PROTECTION_BOOL_FIELDS,
+    P0_PROTECTION_NUMBER_FIELDS,
+    P0_PROTECTION_TEXT_FIELDS,
+    v18_3_header_for_profile,
     MISSING_REQUIRED_SOURCE_BITS,
     ROTATION_REASON_VALUES,
     STANDARD_HEADER,
@@ -629,6 +633,14 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
         "command_resync_count": _round1(row.get("command_resync_count")),
         "command_resync_reason": str(row.get("command_resync_reason", "") or ""),
     }
+    # Missing new observations (including historical rows) stay unknown.
+    for key in P0_PROTECTION_BOOL_FIELDS:
+        v4[key] = _bool01(row.get(key))
+    for key in P0_PROTECTION_NUMBER_FIELDS:
+        number = _safe_float(row.get(key))
+        v4[key] = round(number, 1) if number is not None and math.isfinite(number) else ""
+    for key in P0_PROTECTION_TEXT_FIELDS:
+        v4[key] = str(row.get(key) or "")
     # Normalize None to empty strings.
     for key in list(v4.keys()):
         if v4[key] is None:
@@ -1452,7 +1464,7 @@ class MeasurementV4Logger:
         return len(buffer.getvalue().encode("utf-8"))
 
     def _schema_upgrade_path_if_needed(self, path: str, profile: str) -> str:
-        """Keep older V4 files immutable and continue in a fresh RC18 file."""
+        """Keep older V4 files immutable and continue in the additive P0 file."""
         if not os.path.exists(path) or os.path.getsize(path) == 0:
             return path
         try:
@@ -1462,7 +1474,9 @@ class MeasurementV4Logger:
             return path
         fields = [part.strip() for part in first.split(";")]
         previous_contract = ""
-        if fields == rc17_header_for_profile(profile):
+        if fields == v18_3_header_for_profile(profile):
+            previous_contract = "ZEC-MEASUREMENT-V4-V18.3"
+        elif fields == rc17_header_for_profile(profile):
             previous_contract = "ZEC-MEASUREMENT-V4-RC17"
         elif fields == rc16_header_for_profile(profile):
             previous_contract = "ZEC-MEASUREMENT-V4-RC16"
@@ -1486,9 +1500,9 @@ class MeasurementV4Logger:
         directory = os.path.dirname(path)
         filename = os.path.basename(path)
         stem, ext = os.path.splitext(filename)
-        new_path = os.path.join(directory, f"{stem}_schema_rc18_{self._session_suffix}{ext}")
+        new_path = os.path.join(directory, f"{stem}_schema_p0_{self._session_suffix}{ext}")
         if os.path.exists(new_path):
-            new_path = os.path.join(directory, f"{stem}_schema_rc18_{self._session_suffix}_{uuid.uuid4().hex[:6]}{ext}")
+            new_path = os.path.join(directory, f"{stem}_schema_p0_{self._session_suffix}_{uuid.uuid4().hex[:6]}{ext}")
         for base, mapped in list(self._session_path_map.items()):
             if mapped == path:
                 self._session_path_map[base] = new_path
@@ -1500,7 +1514,7 @@ class MeasurementV4Logger:
             "new_path": new_path,
             "rotation_reason": "HEADER_CHANGED",
             "previous_contract": previous_contract,
-            "new_contract": "ZEC-MEASUREMENT-V4-RC18",
+            "new_contract": "ZEC-MEASUREMENT-V4-P0",
         })
         return new_path
 

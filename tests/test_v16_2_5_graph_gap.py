@@ -110,8 +110,12 @@ def test_gap_interaction_never_substitutes_nearest_sample_inside_confirmed_gap()
     assert "gfEvidenceSegments:evidence" in js
     assert "function commonEvidenceGapAt" in js
     assert "cursorGapHtml(ts" in js
-    assert "const gap=commonEvidenceGapAt(selectedSeries(),state.cursorMs)" in js
-    assert "renderInspectorGap(state.cursorMs,gap)" in js
+    # The request-local cursor and its sequence now fence stale responses.
+    cursor = js.split("async function selectCursor(ts)", 1)[1].split("const protectionLabels", 1)[0]
+    assert "requestedMs=Number(ts);state.cursorMs=requestedMs" in cursor
+    assert "const gap=commonEvidenceGapAt(selectedSeries(),requestedMs);if(gap){renderInspectorGap(requestedMs,gap);return;}" in cursor
+    assert cursor.index("renderInspectorGap(requestedMs,gap)") < cursor.index("await api(")
+    assert "if(isCurrent())renderInspector(payload)" in cursor
 
 
 def test_inspector_null_timestamp_does_not_turn_into_unix_epoch():

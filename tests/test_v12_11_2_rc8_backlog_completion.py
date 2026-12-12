@@ -14,6 +14,8 @@ class V12112Rc8BacklogCompletionTests(unittest.TestCase):
     def _controller_for_effect_monitor(self, *, target_input=0, target_output=0, actual=0, age=1.0, status="ZENDURE_MQTT_OK", live=True):
         controller = ZendureController.__new__(ZendureController)
         controller.state = ControllerState()
+        controller.mqtt = _operation_priority_stub.RecordingMqtt()
+        controller.zendure_api_worker = None
         controller._last_zendure_mqtt_status = status
         controller._mqtt_uncertain_since_epoch = None
         controller._mqtt_uncertain_cycles = 0

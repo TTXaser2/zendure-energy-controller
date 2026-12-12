@@ -82,3 +82,39 @@ def test_fresh_rollback_dangling_target_not_verified(tmp_path):
     with patch.object(support,'_rollback_service_states',return_value={u:{'state':'unknown','observed':True} for u in UNITS}),patch.object(support,'_rollback_runtime_snapshot',side_effect=AssertionError),patch.object(support,'run_capture'):
         assert support.capture_post_rollback(args)=='ROLLBACK_FAILED_OR_UNVERIFIED'
     assert json.loads((work/'post_rollback'/'verification.json').read_text())['target_exists'] is True
+
+
+@pytest.mark.parametrize('scenario,wanted,attempts',[
+    ('late_start','ROLLBACK_VERIFIED',6),
+    ('no_response','ROLLBACK_FAILED_OR_UNVERIFIED',90),
+    ('restore_failed','ROLLBACK_FAILED_OR_UNVERIFIED',0),
+    ('safety_hold','ROLLBACK_FAILED_OR_UNVERIFIED',0),
+    ('wrong_disk_identity','ROLLBACK_FAILED_OR_UNVERIFIED',0),
+])
+def test_rollback_observation_budget_and_fail_closed(tmp_path,scenario,wanted,attempts):
+    work=tmp_path/'fixture.work';work.mkdir(mode=0o700)
+    target=tmp_path/'restored';target.mkdir()
+    build=EXPECTED['build_id'] if scenario!='wrong_disk_identity' else 'wrong'
+    (target/'version.py').write_text(f'APP_VERSION="{EXPECTED["version"]}"\nAPP_BUILD_ID="{build}"\n')
+    args=SimpleNamespace(work_dir=str(work),target=str(target),source_version=EXPECTED['version'],source_build_id=EXPECTED['build_id'],
+                         install_mode='SUPPORTED_UPDATE',rollback_exit_code={'restore_failed':1,'safety_hold':79}.get(scenario,0),
+                         since_epoch=123,controller_was_active=1,replay_was_active=0,preview_was_active=0)
+    clock=[0.0]; calls=[]
+    def fetch(base):
+        calls.append(base)
+        if scenario=='late_start' and len(calls)==6:
+            return SNAP
+        return {'health':{'capture_error':'URLError'},'ready':{'capture_error':'URLError'}}
+    def advance(seconds):
+        assert 0<seconds<=1
+        clock[0]+=seconds
+    with patch.object(support.time,'monotonic',side_effect=lambda:clock[0]),patch.object(support.time,'sleep',side_effect=advance), \
+         patch.object(support,'_rollback_runtime_snapshot',side_effect=fetch),patch.object(support,'_rollback_service_states',return_value=SERVICES), \
+         patch.object(support,'run_capture'):
+        assert support.capture_post_rollback(args)==wanted
+    report=json.loads((work/'post_rollback'/'verification.json').read_text())
+    assert len(calls)==report['runtime_observation_attempts']==attempts
+    assert report['runtime_observation_elapsed_seconds']==clock[0]
+    assert report['runtime_observation_budget_seconds']==90
+    assert report['automatic_repairs_performed'] is False
+    assert report['runtime_readiness_verified'] is (scenario=='late_start')

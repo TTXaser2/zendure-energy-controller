@@ -102,12 +102,21 @@ class Rc20ReleaseIntegrationTests(unittest.TestCase):
             'SUPPORTED_UPDATE', 'CLEAN_FRESH_INSTALL', 'AMBIGUOUS_OR_PARTIAL_INSTALL',
             'migrate_config_to_current.py', 'tools/v14_cutover.py verify',
             'start_support_capture "pre_rollback"', 'finalize_support_capture',
-            'rollback_update', 'zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || return 1',
+            'rollback_update', 'zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || restore_rc=$?',
             'evaluate_installation_readiness.py',
             'weder ready=true noch einen stabilen sicheren Übergangszustand',
             'zendure-controller-restart', 'visudo -cf', 'config-states/',
         ):
             self.assertIn(marker, script)
+        # A restore return of 79 must hold, not restart the previous runtime.
+        rollback = script.split("rollback_update() {", 1)[1].split("rollback_fresh() {", 1)[0]
+        markers = ('zec_command_history_absent "$TARGET"',
+                   'zec_restore_installation_tree "$TARGET" "$BACKUP" "$BACKUP_SHA256" "$BACKUP_SIZE" || restore_rc=$?',
+                   'if [ "$restore_rc" -eq 79 ]; then\n      rollback_safety_hold; return 79',
+                   '[ "$restore_rc" -eq 0 ] || return 1',
+                   'zec_restore_root_artifacts', 'restore_previous_services || return 1')
+        indices = [rollback.index(marker) for marker in markers]
+        self.assertEqual(indices, sorted(indices))
         self.assertNotIn('SOURCE_MODE="V15_0_2"', script)
         self.assertNotIn("SERVICE_RESTART_COMMAND", script)
     def test_updater_has_no_mandatory_node_runtime_dependency(self):
@@ -144,9 +153,64 @@ class Rc20ReleaseIntegrationTests(unittest.TestCase):
         self.assertIn('os.environ.get("ZEC_INSTALLER_PREFLIGHT") == "1"', web_ui)
 
     def test_release_manifest_must_not_ship_runtime_logs(self):
-        manifest = (ROOT / "V15_0_3_SOURCE_MANIFEST.sha256").read_text(encoding="utf-8")
-        self.assertNotIn("./logs/", manifest)
-        self.assertNotIn(".sqlite3", manifest)
+        import zipfile
+        from tools import deployment_contract as deployment, package_composition as composition
+
+        # Current release contract on a fresh synthetic tree; no legacy
+        # manifest, real runtime log or database is a QA input.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "source"
+            root.mkdir()
+            (root / "version.py").write_text(f'APP_VERSION = "{version.APP_VERSION}"\n')
+            (root / "tools").mkdir()
+            (root / "tools/install_zendure_controller.sh").write_text("#!/bin/sh\nexit 0\n")
+            manifest_name = "V" + version.APP_VERSION.replace(".", "_") + "_SOURCE_MANIFEST.sha256"
+            self.assertTrue(deployment.build_source_manifest(root=root, manifest_name=manifest_name)["ok"])
+            installer = {"version.py", "tools/install_zendure_controller.sh", manifest_name}
+            classification = {name: {"disposition": "INSTALLER", "reason": "Current synthetic package"} for name in installer}
+            (root / "logs").mkdir()
+            log = "logs/runtime.log"
+            db = "runtime.sqlite3"
+            (root / log).write_text("synthetic runtime log\n")
+            (root / db).write_bytes(b"synthetic runtime database")
+
+            def plan():
+                return composition.create_plan(root, version=version.APP_VERSION, build=version.APP_BUILD_ID,
+                                               classification=classification, required=installer)
+
+            with self.assertRaisesRegex(composition.CompositionError, "CLASSIFICATION_MISMATCH"):
+                plan()
+            for name in (log, db):
+                classification[name] = {"disposition": "EVIDENCE", "reason": "Runtime data excluded from installer"}
+            classification[db]["disposition"] = "INSTALLER"
+            with self.assertRaisesRegex(composition.CompositionError, "PRIVATE_OR_VOLATILE_INSTALLER"):
+                plan()
+            classification[db]["disposition"] = "EVIDENCE"
+            reviewed = plan()
+            output = base / "out"
+            output.mkdir()
+            result = composition.build_archive(root, output, reviewed, "installer")
+            extracted = base / "extracted"
+            with zipfile.ZipFile(output / result["name"]) as archive:
+                prefix = composition.archive_root(reviewed, "installer") + "/"
+                self.assertEqual(installer, {name.removeprefix(prefix) for name in archive.namelist()})
+                archive.extractall(extracted)
+            package = extracted / prefix.rstrip("/")
+            manifest = (package / manifest_name).read_text(encoding="utf-8")
+            self.assertNotIn("./logs/", manifest)
+            self.assertNotIn(".sqlite3", manifest)
+            self.assertTrue(deployment.verify_complete_source_manifest(root=package, manifest_name=manifest_name)["ok"])
+            (package / "logs").mkdir()
+            (package / log).write_bytes((root / log).read_bytes())
+            checked = deployment.verify_complete_source_manifest(root=package, manifest_name=manifest_name)
+            self.assertFalse(checked["ok"])
+            self.assertIn({"path": log, "reason": "UNLISTED_PACKAGE_FILE"}, checked["errors"])
+            (package / log).unlink()
+            (package / db).write_bytes((root / db).read_bytes())
+            checked = deployment.verify_complete_source_manifest(root=package, manifest_name=manifest_name)
+            self.assertFalse(checked["ok"])
+            self.assertIn({"path": db, "reason": "RUNTIME_DATABASE"}, checked["errors"])
 
     def test_restart_helper_is_fixed_and_has_no_user_payload(self):
         helper = (ROOT / "systemd/zendure-controller-restart").read_text(encoding="utf-8")

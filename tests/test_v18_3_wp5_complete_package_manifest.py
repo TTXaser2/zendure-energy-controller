@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import hashlib
+import json
 from pathlib import Path
 import pytest
 from tools import deployment_contract as dc, release_package
@@ -102,11 +103,26 @@ def test_real_installer_manifest_helper_staged_and_installed(tmp_path):
     (target/'config.json').write_text('preserved');(target/'logs').mkdir();(target/'logs'/'x.sqlite3').write_text('preserved')
     source=(project/'tools/install_zendure_controller.sh').read_text()
     helper=re.search(r'^verify_manifest_at\(\) \{\n.*?^\}',source,re.M|re.S).group()
-    env=dict(os.environ,STAGED_ROOT=str(staged),TARGET=str(target),SOURCE_MANIFEST=NAME)
+    env=dict(os.environ,STAGED_ROOT=str(staged),TARGET=str(target),SOURCE_MANIFEST=NAME,MANIFEST_FAILURE_REPORT=str(tmp_path/"manifest_failure.json"))
     def invoke(argument):
         return subprocess.run(['bash','-c',helper+'\nverify_manifest_at "$'+argument+'"'],env=env,capture_output=True)
     assert invoke('STAGED_ROOT').returncode==0
     assert invoke('TARGET').returncode==0
     (staged/'unexpected.txt').write_text('extra');assert invoke('STAGED_ROOT').returncode!=0
-    (target/'version.py').write_text('tampered');assert invoke('TARGET').returncode!=0
+    (target/'version.py').write_text('tampered')
+    # Corrupted target verifier must never execute. Staged verifier reports
+    # exact immutable mismatches into the persistent installer log (stderr).
+    (target/'tools/deployment_contract.py').write_text('raise RuntimeError("TARGET_VERIFIER_EXECUTED")')
+    result=invoke('TARGET')
+    assert result.returncode==1
+    assert b'MANIFEST_VERIFICATION_FAILED rc=1' in result.stderr
+    assert b'TARGET_VERIFIER_EXECUTED' not in result.stderr
+    report=json.loads(result.stderr.decode().split('\n',1)[1])
+    assert {e['path'] for e in report['errors']}=={'version.py','tools/deployment_contract.py'}
+    assert all(e['reason']=='SHA256_MISMATCH' for e in report['errors'])
+    assert json.loads((tmp_path/'manifest_failure.json').read_text())==report
+    # A target manifest cannot redefine the candidate identity.
+    (target/NAME).write_text('tampered')
+    result=invoke('TARGET')
+    assert result.returncode==1 and b'MANIFEST_IDENTITY_MISMATCH' in result.stderr
     assert (target/'config.json').read_text()=='preserved'

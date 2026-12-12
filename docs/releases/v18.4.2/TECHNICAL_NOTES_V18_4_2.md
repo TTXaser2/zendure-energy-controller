@@ -1,0 +1,3 @@
+# V18.4.2 – Technische Notizen (finale Paketstufe)
+
+`v18.4.2-20261210`. [As-built](../../architecture/ZEC_V18_4_2_As_Built.md). V18.4.0: rsync-Größe/Mtime-Kollision; V18.4.1: verbliebener V18.3.0-Bytecode (Timestamp-PYC) trotz vollständiger neuer Manifestbytes. Beide Fehler labor- und feldbestätigt. Vollständige Cachebereinigung erst nach Backup; vorher read-only Prüfung, nach Kopie leere Cachebarriere, statischer Source-Identitätsverifier, tatsächliche Importidentität und Checked-Hash-Kompilierung sämtlicher manifestierter Python-Dateien. Updatebasis V18.3.0 / v18.3.0-20261201. Keine Aufweichung von Readiness oder Safety.

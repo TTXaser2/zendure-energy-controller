@@ -7,7 +7,7 @@ secrets. It is created locally, mode 0600, and is never the default artifact for
 third-party support sharing.
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, tarfile, time, sys, sqlite3, tempfile
+import argparse, hashlib, io, json, os, stat, tarfile, time, sys, sqlite3, tempfile
 from contextlib import closing
 from pathlib import Path
 from typing import Iterable
@@ -18,6 +18,41 @@ except Exception:
     read_identity = None
 
 DEFAULT_TARGET = Path('/opt/zendure-controller')
+# Exact private runtime names; keep in sync with command_continuity.py.
+COMMAND_MARKERS = ('.zec_command_continuity.json', '.zec_command_continuity.json.session')
+COMMAND_MARKER_MAX_BYTES = 4096
+PROTECTION_MARKER = ".zec_protection_history.json"
+PROTECTION_MARKER_MAX_BYTES = 512 * 1024
+PRIVATE_MARKERS = COMMAND_MARKERS + ('.zec_command_continuity.json.recovery_budget', PROTECTION_MARKER, PROTECTION_MARKER + ".session")
+
+def marker_limit(name):
+    return PROTECTION_MARKER_MAX_BYTES if name == PROTECTION_MARKER else COMMAND_MARKER_MAX_BYTES
+
+
+def marker_stat(st, name=None):
+    if (not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600
+            or st.st_size > marker_limit(name)):
+        raise ValueError('Unsafe command continuity marker in restore backup')
+
+
+def snapshot_command_marker(path: Path, tar: tarfile.TarFile, arcname: str) -> dict:
+    # The marker is atomically replaced by the owner. Hash and archive the same
+    # bounded descriptor snapshot, never follow a link or silently omit evidence.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        st = os.fstat(src.fileno())
+        marker_stat(st, path.name)
+        raw = src.read(marker_limit(path.name) + 1)
+        end = os.fstat(src.fileno())
+        if len(raw) != st.st_size or (end.st_size, end.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            raise ValueError('Command continuity marker changed during backup')
+    meta = tarfile.TarInfo(arcname)
+    meta.mode, meta.uid, meta.gid, meta.mtime, meta.size = 0o600, st.st_uid, st.st_gid, st.st_mtime, len(raw)
+    tar.addfile(meta, io.BytesIO(raw))
+    return {'source': str(path), 'archive_path': arcname, 'mode': oct(meta.mode),
+            'uid': st.st_uid, 'gid': st.st_gid, 'mtime_ns': st.st_mtime_ns,
+            'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
+            'backup_method': 'command_marker_descriptor_snapshot'}
+
 
 
 def sha256_file(path: Path) -> str:
@@ -83,6 +118,14 @@ def snapshot_operational_db(path: Path, dest: Path) -> None:
 
 def candidates(target: Path, include_measurement: bool) -> list[Path]:
     result: list[Path] = []
+    for name in PRIVATE_MARKERS:
+        p = target / name
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            continue
+        marker_stat(st, name)
+        result.append(p)
     for name in ('config.json', '.zec_first_install_bootstrap.json', 'zec_config_snapshots.json'):
         p=target/name
         if p.is_file(): result.append(p)
@@ -160,22 +203,26 @@ def main() -> int:
     files=[f for f in files if f.resolve() not in sidecars]
     entries=[]
     with tempfile.TemporaryDirectory(prefix='zec-userdata-sqlite-') as snapshot_dir:
-        with tarfile.open(archive,'w:gz') as tar:
+        with os.fdopen(os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as archive_file, \
+                tarfile.open(fileobj=archive_file, mode='w:gz') as tar:
             for path in files:
                 try:
                     rel=path.relative_to(target)
                     arcname=Path('install-root')/rel
                 except ValueError:
                     arcname=Path('external')/str(path).lstrip('/')
+                if path.parent == target and path.name in PRIVATE_MARKERS:
+                    entries.append(snapshot_command_marker(path, tar, str(arcname)))
+                    continue
                 st=path.stat()
                 item={'source':str(path),'archive_path':str(arcname),
                       'mode':oct(st.st_mode & 0o7777),'uid':st.st_uid,
                       'gid':st.st_gid,'mtime_ns':st.st_mtime_ns}
                 if path.resolve() in snapshot_paths:
-                    # The uninstaller deliberately backs up *before* stopping
-                    # its running services. A raw WAL-mode DB copy could omit
-                    # committed events (B01) or prospective graph history
-                    # (A5). Use sqlite3.backup() for a coherent DB image.
+                    # The standalone backup can also run while services are live.
+                    # Even after shutdown a raw WAL-mode DB copy could omit
+                    # committed events (B01) or graph history (A5).
+                    # Use sqlite3.backup() for a coherent DB image.
                     snapshot=Path(snapshot_dir)/f'snapshot_{len(entries)}.sqlite3'
                     snapshot_operational_db(path,snapshot)
                     meta=tar.gettarinfo(str(path),arcname=str(arcname))
@@ -191,7 +238,8 @@ def main() -> int:
     os.chmod(archive,0o600)
     identity = read_identity(target/'version.py') if read_identity is not None else {'version':'','build_id':'','label':''}
     manifest={'format':'ZEC_USER_DATA_BACKUP_V1','target':str(target),'installed_identity':identity,'include_measurement_data':args.include_measurement_data,'files':entries,'archive':str(archive),'archive_sha256':sha256_file(archive),'archive_size':archive.stat().st_size}
-    manifest_path.write_text(json.dumps(manifest,indent=2,sort_keys=True)+'\n',encoding='utf-8')
+    with os.fdopen(os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as manifest_file:
+        manifest_file.write(json.dumps(manifest,indent=2,sort_keys=True)+'\n')
     os.chmod(manifest_path,0o600)
     print(json.dumps(manifest,indent=2,sort_keys=True))
     return 0
