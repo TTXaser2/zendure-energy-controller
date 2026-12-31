@@ -48,6 +48,7 @@ from graph_evidence import (  # noqa: E402
     copy_retention_ledger,
     reapply_retention_ledger,
     replace_availability_from_1min,
+    record_minute_aggregate_gaps,
 )
 
 DEFAULT_PATTERNS = ("zendure_measurements*.csv", "zendure_measurements*.csv.gz")
@@ -154,6 +155,7 @@ def _update_minute(data: Dict[str, Any], sample: Mapping[str, Any]) -> None:
 def _insert_minute(conn: sqlite3.Connection, data: Optional[Dict[str, Any]]) -> None:
     if not data:
         return
+    record_minute_aggregate_gaps(conn, data, SYSTEM_SERIES)
     columns = list(data.keys())
     conn.execute(
         f"INSERT INTO measurement_1min({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",
@@ -319,6 +321,7 @@ def rebuild(
                         ts_ms, row, run_id,
                         controlled_entity_id=entity_context.get("controlled_entity_id"),
                         primary_entity_id=entity_context.get("primary_entity_id"),
+                        sample=sample,
                     )
                     commands.observe(
                         ts_ms, run_id, row, source_file_id,

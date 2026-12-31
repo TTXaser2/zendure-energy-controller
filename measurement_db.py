@@ -18,21 +18,13 @@ DEFAULT_DB_FILENAME = "zec_measurements.sqlite3"
 
 
 def _safe_float(value: Any) -> Optional[float]:
-    if value in (None, ""):
-        return None
-    try:
-        return float(value)
-    except Exception:
-        return None
+    from graph_core_v3 import safe_float
+    return safe_float(value)
 
 
 def _safe_int(value: Any) -> Optional[int]:
-    if value in (None, ""):
-        return None
-    try:
-        return int(float(value))
-    except Exception:
-        return None
+    from graph_core_v3 import safe_int
+    return safe_int(value)
 
 
 def _boolish(value: Any) -> bool:
@@ -103,12 +95,13 @@ def _legacy_persisted_soc_validity(row: sqlite3.Row) -> Optional[bool]:
 
 
 def _parse_epoch_ms(row: Dict[str, Any]) -> Optional[int]:
-    epoch = _safe_float(_first(row, "epoch_s", "epoch"))
-    if epoch is not None:
-        return int(round(epoch * 1000))
-    epoch_ms = _safe_int(_first(row, "epoch_ms", "measurement_epoch_ms"))
-    if epoch_ms is not None:
-        return epoch_ms
+    from graph_core_v3 import timestamp_from_seconds, valid_graph_timestamp
+    epoch = _first(row, "epoch_s", "epoch")
+    if epoch not in (None, ""):
+        return timestamp_from_seconds(epoch)
+    epoch_ms = _first(row, "epoch_ms", "measurement_epoch_ms")
+    if epoch_ms not in (None, ""):
+        return valid_graph_timestamp(epoch_ms)
     text = str(_first(row, "datetime_local", "local_time", "timestamp_local") or "").strip()
     if text:
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d.%m.%Y %H:%M:%S"):
@@ -132,7 +125,7 @@ def extract_measurement_point(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     grid = _safe_float(_first(row, "grid_power_w", "norm_grid_power_w", "grid_power"))
     raw_grid = _safe_float(_first(row, "raw_grid_power_w", "raw_grid_power"))
-    target = _safe_float(_first(row, "target_final_w", "zendure_target_power_w", "command_effective_w", "zendure_target_signed_power"))
+    target = _safe_float(_first(row, "target_final_w", "zendure_target_power_w", "zendure_target_signed_power"))
     actual = _safe_float(_first(row, "zendure_actual_power_w", "actual_zendure_power_w", "norm_zendure_actual_power_w", "zendure_system_signed_power"))
     soc = _safe_float(_first(row, "zendure_soc_percent", "norm_zendure_soc_percent", "raw_zendure_soc_percent", "soc"))
     primary_soc = _safe_float(_first(row, "second_battery_soc_percent", "sma_battery_soc", "primary_soc_percent"))
@@ -171,7 +164,7 @@ def extract_measurement_point(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "data_status": data_status,
         "source": str(_first(row, "raw_grid_source", "grid_meter_source") or ""),
         "soc_valid": None if soc_valid is None else int(soc_valid),
-        "grid_valid": 1 if _boolish(_first(row, "grid_power_valid", "grid_valid")) else 0,
+        "grid_valid": 1 if grid is not None and _boolish(_first(row, "grid_power_valid", "grid_valid")) else 0,
         "safe_state_active": 1 if (_boolish(row.get("safe_state_active")) or mode == "SAFE_STATE") else 0,
         "cross_charge_limited": 1 if _boolish(_first(row, "cross_charge_guard_limited", "control_cross_charge_limited")) else 0,
         "night_window_active": 1 if (_boolish(_first(row, "night_discharge_window_active", "night_window_active")) or mode == "NIGHT_DISCHARGE") else 0,
@@ -330,7 +323,8 @@ def _avg_update(old_avg: Optional[float], old_count: int, value: Optional[float]
         return old_avg
     if old_avg is None or old_count <= 0:
         return float(value)
-    return ((float(old_avg) * old_count) + float(value)) / (old_count + 1)
+    # Weighted terms avoid overflowing the intermediate sum for finite inputs.
+    return float(old_avg) * (old_count / (old_count + 1)) + float(value) / (old_count + 1)
 
 
 def _min_update(old: Optional[float], value: Optional[float]) -> Optional[float]:
@@ -531,6 +525,7 @@ class MeasurementDbWriter:
             "measurement_db_last_enqueue_epoch_s": "",
             "measurement_db_rows_written": 0,
             "measurement_db_rows_dropped": 0,
+            "measurement_db_rows_rejected_invalid_timestamp": 0,
             "measurement_db_size_bytes": 0,
         }
 
@@ -570,7 +565,10 @@ class MeasurementDbWriter:
             return self._set_status("disabled", "MEASUREMENT_DB_ENABLED=false", config=config)
         started_ns = time.perf_counter_ns()
         if _parse_epoch_ms(row) is None:
-            return self._set_status("skipped", "Row ohne auswertbare Zeitbasis", config=config)
+            with self._lock:
+                self._last_status["measurement_db_rows_dropped"] += 1
+                self._last_status["measurement_db_rows_rejected_invalid_timestamp"] += 1
+            return self._set_status("skipped", "INVALID_TIMESTAMP: Row ohne auswertbare Zeitbasis", config=config)
         payload = dict(row)
         # Capture config evidence before the worker thread; no DB I/O occurs here.
         try:
@@ -750,6 +748,7 @@ class MeasurementDbWriter:
         if not batch:
             return True
         started_ns = time.perf_counter_ns()
+        rejected = 0
         try:
             from measurement_db_maintenance import measurement_db_maintenance_lock
             with measurement_db_maintenance_lock(path, timeout_s=5.0):
@@ -762,14 +761,18 @@ class MeasurementDbWriter:
                     count = write_points(self._conn, points)
                 elif self._backend == "v3":
                     count = self._v3_session.write_batch(self._conn, path, batch)
+                    rejected = self._v3_session.last_batch_timestamp_rejected
                 else:
                     raise RuntimeError("MEASUREMENT_DB_BACKEND_NOT_READY")
             now = time.time()
             with self._lock:
                 total = int(self._last_status.get("measurement_db_rows_written") or 0) + count
+                all_rejected = rejected == len(batch)
+                self._last_status["measurement_db_rows_dropped"] += rejected
+                self._last_status["measurement_db_rows_rejected_invalid_timestamp"] += rejected
                 self._last_status.update({
-                    "measurement_db_status": "active",
-                    "measurement_db_reason": "OK",
+                    "measurement_db_status": "skipped" if all_rejected else "active",
+                    "measurement_db_reason": f"INVALID_TIMESTAMP: {rejected} Messpunkte verworfen" if rejected else "OK",
                     "measurement_db_path": path,
                     "measurement_db_queue_depth": self._queue.qsize(),
                     "measurement_db_queue_capacity": self._max_queue,
@@ -777,8 +780,8 @@ class MeasurementDbWriter:
                     "measurement_db_schema_version": self._schema_version,
                     "measurement_db_storage_encoding": "scaled_integer_v1" if self._backend == "v3" else "legacy_real_v2",
                     "measurement_db_run_id": getattr(self._v3_session, "run_id", None) if self._backend == "v3" else None,
-                    "measurement_db_last_write_epoch_s": now,
-                    "measurement_db_last_success_epoch_s": now,
+                    "measurement_db_last_write_epoch_s": self._last_status["measurement_db_last_write_epoch_s"] if all_rejected else now,
+                    "measurement_db_last_success_epoch_s": self._last_status["measurement_db_last_success_epoch_s"] if all_rejected else now,
                     "measurement_db_last_write_duration_ms": round((time.perf_counter_ns() - started_ns) / 1_000_000.0, 3),
                     "measurement_db_error": "",
                     "measurement_db_consecutive_failures": 0,
@@ -960,15 +963,15 @@ def query_graph_points(config: Dict[str, Any], start_dt: datetime, end_dt: datet
         soc_valid = _legacy_persisted_soc_validity(row)
         points.append({
             "time": dt.strftime("%H:%M:%S"), "datetime_local": dt.isoformat(sep=" ", timespec="seconds"), "epoch_ms": ts_ms,
-            "grid_power_w": row["grid_avg_w"], "grid_power_min_w": row["grid_min_w"], "grid_power_max_w": row["grid_max_w"],
-            "grid_power_raw_w": row["raw_grid_last_w"], "zendure_target_power_w": row["zendure_target_last_w"],
-            "zendure_actual_power_w": row["zendure_actual_last_w"], "pv_power_w": row["pv_avg_w"], "house_power_w": row["house_avg_w"],
+            "grid_power_w": _safe_float(row["grid_avg_w"]), "grid_power_min_w": _safe_float(row["grid_min_w"]), "grid_power_max_w": _safe_float(row["grid_max_w"]),
+            "grid_power_raw_w": _safe_float(row["raw_grid_last_w"]), "zendure_target_power_w": _safe_float(row["zendure_target_last_w"]),
+            "zendure_actual_power_w": _safe_float(row["zendure_actual_last_w"]), "pv_power_w": _safe_float(row["pv_avg_w"]), "house_power_w": _safe_float(row["house_avg_w"]),
             "zendure_actual_power_source": historical_zendure_source(_legacy_column(row, "zendure_actual_power_source_last")),
             "zendure_soc_source": historical_zendure_source(_legacy_column(row, "zendure_soc_source_last")),
             "zendure_actual_power_valid": historical_zendure_power_validity(
-                _legacy_column(row, "zendure_actual_power_valid_last"), row["zendure_actual_last_w"]),
-            "soc": row["soc_last_percent"], "primary_soc": row["primary_soc_last_percent"] if "primary_soc_last_percent" in row.keys() else None,
-            "primary_power_w": row["primary_power_last_w"] if "primary_power_last_w" in row.keys() else None,
+                _legacy_column(row, "zendure_actual_power_valid_last"), _safe_float(row["zendure_actual_last_w"])),
+            "soc": _safe_float(row["soc_last_percent"]), "primary_soc": _safe_float(row["primary_soc_last_percent"]) if "primary_soc_last_percent" in row.keys() else None,
+            "primary_power_w": _safe_float(row["primary_power_last_w"]) if "primary_power_last_w" in row.keys() else None,
             "mode": mode, "mode_label": mode,
             "control_reason": (row["control_reason_last"] if "control_reason_last" in row.keys() else "") or "", "limit_reason": "",
             "data_status": historical_soc_status(soc_valid), "soc_valid": soc_valid, "cross_charge_limited": bool(row["cross_charge_limited"]),

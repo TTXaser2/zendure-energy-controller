@@ -315,6 +315,13 @@ def _v4_runtime_warnings(parent: Path) -> List[str]:
     return warnings
 
 
+def _v4_profile(fields: Iterable[str]) -> str:
+    # The historic three extended-only fields are also known to the standalone
+    # replay tool. A JSON-encoded receipt is now part of both profiles.
+    extended_only = {"zendure_pack_temperatures_json", "zendure_headunit_temperatures_json", "zendure_mqtt_group_status_json"}
+    return "extended" if extended_only.intersection(fields) else "standard"
+
+
 def read_measurement_v4_csv(path: str, max_rows: Optional[int] = None, cancel_check: Optional[Callable[[], bool]] = None) -> CsvMeasurementFile:
     p = Path(path)
     if not p.exists():
@@ -337,7 +344,7 @@ def read_measurement_v4_csv(path: str, max_rows: Optional[int] = None, cancel_ch
         actual_header_hash = _sha_header(fieldnames)
         if entry.get("header_hash") and entry.get("header_hash") != actual_header_hash:
             raise ValueError(f"{p.name}: Manifest header_hash passt nicht zur CSV.")
-        profile = "extended" if any(name.endswith("_json") for name in fieldnames) else "standard"
+        profile = _v4_profile(fieldnames)
         if entry.get("profile") and entry.get("profile") != profile:
             raise ValueError(f"{p.name}: Manifest profile={entry.get('profile')} passt nicht zum CSV-Profil {profile}.")
         for raw in reader:
@@ -618,7 +625,7 @@ def _v4_metadata(rows: Sequence[Dict[str, Any]], files: Sequence[CsvMeasurementF
     timing = _v4_timing_analysis(all_rows)
     return {
         "schema_family": "v4",
-        "profile": "extended" if any(str(name).endswith("_json") for name in (all_rows[0].keys() if all_rows else [])) else "standard",
+        "profile": _v4_profile(all_rows[0].keys() if all_rows else []),
         "duplicate_rows_removed": int(duplicate_rows_removed),
         "operating_mode_top": top(operating),
         "target_final_reason_top": top(target_reasons),

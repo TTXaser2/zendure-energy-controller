@@ -150,6 +150,10 @@ class ZendureLocalApiSuccessfulData:
     # First-pack identity is distinct from an omitted SOC field.
     first_pack_soc_identity: Optional[str] = None
     pack_data_present: bool = False
+    command_stamp: Optional[Tuple[int,int,bool]] = None
+    command_stamp_error: str = ""
+    http_device_issue: str = ""
+    http_active_register: Optional[Tuple[str, int, int]] = None
 
 
 @dataclass(frozen=True)
@@ -285,6 +289,7 @@ class ZendureLocalApiWorker:
         )
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._after_write = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     @property
@@ -352,6 +357,11 @@ class ZendureLocalApiWorker:
         self._wake.set()
         return generation
 
+    def refresh_after_write(self) -> None:
+        """Coalesce requests for a report that starts after the last operation."""
+        self._after_write.set()
+        self._wake.set()
+
     def latest_snapshot(self) -> ZendureLocalApiSnapshot:
         with self._snapshot_lock:
             return self._snapshot
@@ -416,6 +426,10 @@ class ZendureLocalApiWorker:
                     self._wait(min(1.0, backoff_until - now_monotonic))
                     continue
 
+                # Respect disabled state, backoff and shutdown even after a write.
+                if self._after_write.is_set():
+                    self._after_write.clear()
+                    next_poll_monotonic = now_monotonic
                 if now_monotonic < next_poll_monotonic:
                     if snap.worker_state not in {WORKER_IDLE, WORKER_BACKOFF}:
                         self._publish(worker_state=WORKER_IDLE, config_generation=cfg.generation)
@@ -659,8 +673,16 @@ def parse_local_api_report(
         if key in props and props[key] is not None and value is None:
             warnings.append("invalid_command_property_" + key)
     warnings = tuple(str(item)[:160] for item in warnings[:16])
+    from zen_http_command import command_stamp, precheck_reason, device_issue, active_register
+    stamp, error = None, ""
+    try:
+        stamp = command_stamp(report, config.device_id)
+    except (ValueError, KeyError, TypeError) as exc:
+        error = precheck_reason(exc)
     return ZendureLocalApiSuccessfulData(
-        device_sn=device_sn,
+        device_sn=device_sn, command_stamp=stamp, command_stamp_error=error,
+        http_device_issue=device_issue(props) if stamp else "",
+        http_active_register=active_register(props) if stamp else None,
         electric_level=electric_level,
         pack_soc_level=pack_soc,
         selected_api_soc=api_soc,

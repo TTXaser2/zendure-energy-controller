@@ -89,7 +89,8 @@ def assess_execution(demand: SafetyDemand, *, observed_epoch: float,
                      previous_critical_need_seen: bool = False,
                      primary_signed_w: Optional[float] = None,
                      counterflow_threshold_w: int = 80,
-                     counterflow_applicable: bool = True) -> ProtectionExecution:
+                     counterflow_applicable: bool = True,
+                     manual_active_limit_mismatch: bool = False) -> ProtectionExecution:
     """Use facts from one completed cycle. Never infer success from a target."""
     needs = (demand.care_threshold_need, demand.care_episode_need)
     critical = any(n is not None and n.level == CareNeedLevel.EMERGENCY for n in needs)
@@ -135,6 +136,11 @@ def assess_execution(demand: SafetyDemand, *, observed_epoch: float,
         if demand.manual_config_bounded_signed_w == 0:
             blocker = 'CONFIGURED_POWER_LIMIT_ZERO'
         manual = evaluate(1 if charge else -1, blocker, False)
+        # A same-direction flow does not fulfil a materially different fixed
+        # power request. Only the current-cycle qualified readback diagnostic
+        # may establish this specific discrepancy; do not infer it from flow.
+        if manual.status == 'AC_FLOW_OBSERVED' and manual_active_limit_mismatch:
+            manual = ExecutionAssessment('AWAITING_EFFECT', 'MANUAL_ACTIVE_LIMIT_MISMATCH', True)
     else:
         manual = ExecutionAssessment('NOT_EVALUABLE', 'SOC_OR_INTENT_UNKNOWN', True)
     return ProtectionExecution(demand.cycle_id, observed_epoch, demand.observed_epoch,

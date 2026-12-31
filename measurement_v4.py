@@ -26,6 +26,10 @@ from measurement_v4_contract import (
     P0_PROTECTION_BOOL_FIELDS,
     P0_PROTECTION_NUMBER_FIELDS,
     P0_PROTECTION_TEXT_FIELDS,
+    P0_PRE_COMMAND_TRUTH_STANDARD_HEADER,
+    P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER,
+    P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER,
+    P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER,
     v18_3_header_for_profile,
     MISSING_REQUIRED_SOURCE_BITS,
     ROTATION_REASON_VALUES,
@@ -42,6 +46,7 @@ from measurement_v4_contract import (
     rc12_header_for_profile,
     rc11_header_for_profile,
 )
+from command_lifecycle import BatchDispatchRecord, CommandPublishReceipt, DesiredCommandBatch
 from version import APP_VERSION
 from freshness import mqtt_current_diagnostic_evidence
 
@@ -165,6 +170,169 @@ def _json_compact(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+_DISPATCH_TRUTH_VALUES = frozenset({
+    "TRUNCATED", "UNBOUND_LOCAL_COUNT", "LOCAL_FAILURE_OR_UNKNOWN",
+    "MULTIPLE_OPERATIONS", "SUPPRESSED", "NO_OPERATION", "LOCAL_POWER_ACCEPTED",
+    "NO_UNAMBIGUOUS_POWER_OPERATION",
+})
+
+
+def _dispatch_measurement_evidence(row: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Project bounded local receipts, never a device ACK or an effect claim.
+
+    Keep original typed payloads, ordering and identities; deliberately omit
+    free-form desired reason and any private routing/configuration context.
+    Invalid/truncated evidence cannot authorize a scalar issued value.
+    """
+    session = row.get("command_dispatch_session_id")
+    truth = row.get("command_dispatch_truth")
+    records = row.get("command_dispatch_records")
+    if session is None and truth is None and records is None:
+        return "", "", ""  # legacy/unknown, not no operation
+    if not isinstance(session, str) or len(session) != 32 or any(c not in "0123456789abcdef" for c in session):
+        return "", "INVALID_EVIDENCE", ""
+    if not isinstance(truth, str) or truth not in _DISPATCH_TRUTH_VALUES:
+        return session, "INVALID_EVIDENCE", ""
+    if not isinstance(records, list) or len(records) > 32:
+        return session, "INVALID_EVIDENCE", ""
+    # Only the actual producer's typed local operation fields are admitted.
+    def number(value):
+        return type(value) is int and abs(value) <= 2**64 - 1
+    def optional_number(value):
+        return value is None or number(value)
+    projected = []
+    try:
+        for record in records:
+            desired = record["desired"]
+            selected = {k: desired[k] for k in ("sequence_id", "intent", "smart_mode", "ac_mode",
+                "input_limit_w", "output_limit_w", "signed_target_w", "safety_relevant", "created_epoch")}
+            if (selected["intent"] not in ("CHARGE", "DISCHARGE", "NEUTRALIZE", "IDLE")
+                    or selected["ac_mode"] not in ("Input mode", "Output mode")
+                    or not all(number(selected[k]) for k in ("sequence_id", "smart_mode", "input_limit_w", "output_limit_w", "signed_target_w"))
+                    or type(selected["safety_relevant"]) is not bool
+                    or type(selected["created_epoch"]) not in (int, float)
+                    or not math.isfinite(selected["created_epoch"])):
+                raise ValueError("desired")
+            dispatch_id = record["dispatch_sequence_id"]
+            event_id = record["event_id"]
+            kind = record["publish_kind"]
+            if (not number(dispatch_id) or not optional_number(event_id)
+                    or kind not in ("normal", "resync", "neutralization", "http_counter_stop", "late_effect_guard", "late_effect_guard_resync")):
+                raise ValueError("identity")
+            receipts = record["receipts"]
+            if not isinstance(receipts, (list, tuple)) or not 1 <= len(receipts) <= 4:
+                raise ValueError("receipts")
+            projected_receipts = []
+            for receipt in receipts:
+                data = {k: receipt[k] for k in ("field", "value", "status", "attempted", "rc",
+                    "started_monotonic_ns", "finished_monotonic_ns", "connection_generation", "headunit_generation", "dispatch_sequence_id")}
+                field, value = data["field"], data["value"]
+                valid_payload = ((field in ("input_limit", "output_limit") and number(value) and value >= 0)
+                    or (field == "smart_mode" and value == "ON")
+                    or (field == "ac_mode" and value in ("Input mode", "Output mode")))
+                if (not valid_payload or data["status"] not in ("LOCAL_ACCEPTED", "LOCAL_REJECTED", "OUTCOME_UNKNOWN", "SUPPRESSED_IDENTICAL_LOCAL", "SUPPRESSED_MIN_DELTA")
+                        or type(data["attempted"]) is not bool or not optional_number(data["rc"])
+                        or not all(number(data[k]) for k in ("started_monotonic_ns", "finished_monotonic_ns", "connection_generation", "headunit_generation", "dispatch_sequence_id"))
+                        or data["dispatch_sequence_id"] != dispatch_id):
+                    raise ValueError("receipt")
+                projected_receipts.append(data)
+            # Reuse the canonical typed receipt contract; do not persist a
+            # conflicting scalar as if it were the payload projection.
+            batch = BatchDispatchRecord(DesiredCommandBatch(**selected, reason=""), kind, event_id,
+                tuple(CommandPublishReceipt(**item) for item in projected_receipts), dispatch_id)
+            if not optional_number(record["signed_issued_w"]) or record["signed_issued_w"] != batch.signed_issued_w:
+                raise ValueError("issued")
+            projected.append(dict(desired=selected, publish_kind=kind, event_id=event_id,
+                dispatch_sequence_id=dispatch_id, signed_issued_w=batch.signed_issued_w, receipts=projected_receipts))
+        ids = [rec["dispatch_sequence_id"] for rec in projected]
+        if ids != sorted(set(ids)):
+            raise ValueError("dispatch ordering")
+        if truth == "LOCAL_POWER_ACCEPTED":
+            attempted = [rec for rec in projected if any(r["attempted"] for r in rec["receipts"])]
+            if (len(attempted) != 1 or any(r["status"] in ("LOCAL_REJECTED", "OUTCOME_UNKNOWN") for rec in projected for r in rec["receipts"])
+                    or not number(row.get("command_sent_w")) or attempted[0]["signed_issued_w"] != row.get("command_sent_w")):
+                raise ValueError("issued projection")
+        if truth == "NO_OPERATION" and projected:
+            raise ValueError("unexpected records")
+        encoded = json.dumps(projected, ensure_ascii=True, separators=(",", ":"), allow_nan=False) if projected else ""
+        if len(encoded) > 65536:
+            return session, "TRUNCATED", ""
+        return session, truth, encoded
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return session, "INVALID_EVIDENCE", ""
+
+
+def _issued_observation_evidence(row: Dict[str, Any], session: str) -> str:
+    """Serialize event transitions, not a held current-effect assertion.
+
+    The enclosing dispatch session identifies process-local sequence IDs. Only
+    fixed scalar fields enter the log; unknown/overflow cannot mean success.
+    """
+    records = row.get("command_issued_observations")
+    if records is None:
+        return ""
+    invalid = json.dumps({"status": "INVALID_EVIDENCE", "records": []}, separators=(",", ":"))
+    if not session or not isinstance(records, list) or len(records) > 32:
+        return invalid
+    overflow = row.get("command_issued_observation_overflow")
+    if type(overflow) is not bool:
+        return invalid
+    def integer(v):
+        return type(v) is int and abs(v) <= 2**64 - 1
+    def finite(v):
+        return type(v) in (int, float) and abs(v) <= 2**64 - 1 and math.isfinite(v)
+    required = ("event_id", "dispatch_sequence_id", "connection_generation", "headunit_generation",
+        "http_generation", "dispatch_finished_monotonic_ns", "attempted_target_w", "issued_target_w",
+        "readback_scope", "readback", "physical_tracking", "reason", "device_ack", "historical_observation")
+    report_fields = ("observed_signed_w", "observed_magnitude_w", "readback_smart_mode", "readback_ac_mode",
+        "readback_input_limit_w", "readback_output_limit_w", "report_started_monotonic", "report_finished_monotonic",
+        "observation_barrier_monotonic", "http_success_sequence", "observed_epoch")
+    observed = {"OBSERVED_MATCH", "OBSERVED_DIFFERENT"}
+    projected = []
+    try:
+        for record in records:
+            data = {k: record[k] for k in required}
+            if not all(integer(data[k]) and data[k] >= 0 for k in ("dispatch_sequence_id", "connection_generation",
+                    "headunit_generation", "dispatch_finished_monotonic_ns")) or data["dispatch_sequence_id"] == 0:
+                raise ValueError("identity")
+            if (not all(data[k] is None or (integer(data[k]) and data[k] >= 0) for k in ("event_id", "http_generation"))
+                    or not integer(data["attempted_target_w"])
+                    or not (data["issued_target_w"] is None or integer(data["issued_target_w"]))
+                    or data["device_ack"] is not False or data["historical_observation"] is not True):
+                raise ValueError("identity or claim")
+            if (data["readback"] not in observed | {"PENDING", "NOT_EVALUABLE"}
+                    or data["physical_tracking"] not in observed | {"NOT_EVALUABLE"}
+                    or data["readback_scope"] not in {"NONE", "FULL_ISSUED_STATE", "NEUTRALIZATION_LIMITS_ONLY"}
+                    or data["reason"] not in {"POST_DISPATCH_HTTP_OBSERVATION", "AWAITING_POST_DISPATCH_REPORT",
+                        "HTTP_NOT_AVAILABLE", "LOCAL_DISPATCH_NOT_COMPLETE", "EVENT_CONTEXT_CHANGED", "SUPERSEDED_BY_ATTEMPT"}):
+                raise ValueError("enumeration")
+            if data["issued_target_w"] is None:
+                if data["readback_scope"] != "NONE" or data["readback"] != "NOT_EVALUABLE":
+                    raise ValueError("unknown operation")
+            elif data["event_id"] is None or data["readback_scope"] == "NONE" or (
+                    data["readback_scope"] == "NEUTRALIZATION_LIMITS_ONLY" and data["issued_target_w"] != 0):
+                raise ValueError("operation binding")
+            if data["readback"] in observed:
+                data.update({k: record[k] for k in report_fields})
+                if (data["http_generation"] is None or data["reason"] != "POST_DISPATCH_HTTP_OBSERVATION"
+                        or not all(finite(data[k]) for k in ("report_started_monotonic", "report_finished_monotonic",
+                            "observation_barrier_monotonic", "observed_epoch"))
+                        or not data["dispatch_finished_monotonic_ns"] / 1e9 <= data["observation_barrier_monotonic"] < data["report_started_monotonic"] <= data["report_finished_monotonic"]
+                        or not all(integer(data[k]) and data[k] >= 0 for k in ("readback_input_limit_w", "readback_output_limit_w", "http_success_sequence"))
+                        or type(data["readback_smart_mode"]) is not int or data["readback_smart_mode"] not in (0, 1)
+                        or data["readback_ac_mode"] not in {"Input mode", "Output mode"}
+                        or not all(data[k] is None or integer(data[k]) for k in ("observed_signed_w", "observed_magnitude_w"))
+                        or (data["physical_tracking"] in observed and data["observed_signed_w"] is None)):
+                    raise ValueError("observation")
+            elif data["physical_tracking"] != "NOT_EVALUABLE":
+                raise ValueError("unqualified tracking")
+            projected.append(data)
+        return json.dumps({"status": "TRUNCATED" if overflow else "COMPLETE", "records": projected},
+                          ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return invalid
 
 
 def _canonical_source(value: Any, *, second_battery: bool = False) -> str:
@@ -297,12 +465,13 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
     mqtt_connected = _bool01(row.get("zendure_mqtt_connected"))
     requested_w = target_final if target_final is not None else ""
     command_action, suppressed_reason = _command_action(row, command_sent, command_required, mqtt_connected, target_final, previous_effective_command_w)
-    command_sent_w = target_final if command_sent and target_final is not None else ""
-    effective_w: Any = ""
-    if command_sent and target_final is not None:
-        effective_w = target_final
-    elif previous_effective_command_w is not None:
-        effective_w = previous_effective_command_w
+    # A desired watt target and a generic MQTT counter cannot prove the
+    # payload, let alone its physical effect. Only the exact cycle receipt
+    # projection supplies a locally accepted signed power operation.
+    dispatch_session, dispatch_truth, dispatch_records = _dispatch_measurement_evidence(row)
+    command_sent_w = (row.get("command_sent_w")
+        if dispatch_truth == "LOCAL_POWER_ACCEPTED" else "")
+    effective_w: Any = ""  # unknown until qualified event-bound effect is projected
     command_delta: Any = ""
     if target_final is not None and previous_effective_command_w is not None:
         command_delta = round(target_final - previous_effective_command_w, 1)
@@ -641,6 +810,10 @@ def build_v4_row(config: Dict[str, Any], row: Dict[str, Any], previous_effective
         v4[key] = round(number, 1) if number is not None and math.isfinite(number) else ""
     for key in P0_PROTECTION_TEXT_FIELDS:
         v4[key] = str(row.get(key) or "")
+    v4.update(command_dispatch_session_id=dispatch_session,
+              command_dispatch_truth=dispatch_truth,
+              command_dispatch_records_json=dispatch_records,
+              command_issued_observations_json=_issued_observation_evidence(row, dispatch_session))
     # Normalize None to empty strings.
     for key in list(v4.keys()):
         if v4[key] is None:
@@ -1208,8 +1381,7 @@ class MeasurementV4Logger:
         self._rows_since_flush += 1
         flushed = self._flush_if_due(config)
         self._row_counts[path] = self._row_counts.get(path, 0) + 1
-        if _safe_float(v4_row.get("command_effective_w")) is not None:
-            self._last_effective_command_w = _safe_float(v4_row.get("command_effective_w"))
+        self._last_effective_command_w = _safe_float(v4_row.get("command_effective_w"))
 
         try:
             self._update_manifest_if_due(config, path, row_epoch, force=(self._row_counts.get(path, 0) == 1 or flushed))
@@ -1474,7 +1646,15 @@ class MeasurementV4Logger:
             return path
         fields = [part.strip() for part in first.split(";")]
         previous_contract = ""
-        if fields == v18_3_header_for_profile(profile):
+        previous_p0 = (P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER if profile == "extended"
+                       else P0_PRE_COMMAND_TRUTH_STANDARD_HEADER)
+        previous_receipts = (P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER if profile == "extended"
+                             else P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER)
+        if fields == previous_receipts:
+            previous_contract = "ZEC-MEASUREMENT-V4-P0-LOCAL-RECEIPTS"
+        elif fields == previous_p0:
+            previous_contract = "ZEC-MEASUREMENT-V4-P0"
+        elif fields == v18_3_header_for_profile(profile):
             previous_contract = "ZEC-MEASUREMENT-V4-V18.3"
         elif fields == rc17_header_for_profile(profile):
             previous_contract = "ZEC-MEASUREMENT-V4-RC17"
@@ -1514,7 +1694,7 @@ class MeasurementV4Logger:
             "new_path": new_path,
             "rotation_reason": "HEADER_CHANGED",
             "previous_contract": previous_contract,
-            "new_contract": "ZEC-MEASUREMENT-V4-P0",
+            "new_contract": "ZEC-MEASUREMENT-V4-P0-COMMAND-TRUTH",
         })
         return new_path
 

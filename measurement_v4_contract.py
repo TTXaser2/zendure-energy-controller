@@ -469,7 +469,7 @@ V17_S3_DIAGNOSTIC_FIELDS = {
 }
 
 # Preserve the exact published V18.3.0 contract and extend only the current
-# development header. Standard stays scalar-only; no process-local identity.
+# development header. The earlier protection-only contract stays scalar-only.
 V18_3_STANDARD_HEADER: List[str] = list(STANDARD_HEADER)
 P0_PROTECTION_BOOL_FIELDS = (
     "protection_demand_configuration_usable", "protection_demand_current",
@@ -492,7 +492,34 @@ P0_PROTECTION_TEXT_FIELDS = (
     "protection_manual_counterflow_reason", "protection_incident_persistence",
 )
 P0_PROTECTION_FIELDS = list(P0_PROTECTION_BOOL_FIELDS + P0_PROTECTION_NUMBER_FIELDS + P0_PROTECTION_TEXT_FIELDS)
-STANDARD_HEADER = V18_3_STANDARD_HEADER + P0_PROTECTION_FIELDS
+P0_PRE_COMMAND_TRUTH_STANDARD_HEADER = V18_3_STANDARD_HEADER + P0_PROTECTION_FIELDS
+# Local dispatch evidence is needed in both logging profiles. The opaque
+# session identifier qualifies process-local event and generation counters.
+COMMAND_TRUTH_FIELDS = ["command_dispatch_session_id", "command_dispatch_truth",
+                        "command_dispatch_records_json"]
+P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER = P0_PRE_COMMAND_TRUTH_STANDARD_HEADER + COMMAND_TRUTH_FIELDS
+COMMAND_ISSUED_OBSERVATION_FIELDS = ["command_issued_observations_json"]
+
+# Derived export-only column; original V4 header and raw scalars stay intact.
+COMMAND_EXPORT_EVIDENCE_FIELD = "command_export_evidence_status"
+COMMAND_EXPORT_SOURCE_FIELDS = frozenset(COMMAND_TRUTH_FIELDS + COMMAND_ISSUED_OBSERVATION_FIELDS + [
+    "command_sent_w", "command_effective_w", "command_desired_signed_target_w", "command_publish_event_id",
+])
+
+
+def command_export_evidence_status(row, source_fields):
+    """Classify presence only. RECORDED_UNVALIDATED never asserts effect."""
+    fields = set(source_fields)
+    required = set(COMMAND_TRUTH_FIELDS)
+    if not fields.intersection(required | set(COMMAND_ISSUED_OBSERVATION_FIELDS)):
+        return "LEGACY_UNBOUND" if fields.intersection(COMMAND_EXPORT_SOURCE_FIELDS) else "NOT_INSTRUMENTED"
+    if not required.issubset(fields):
+        return "INCOMPLETE_INSTRUMENTED_SCHEMA"
+    if not row.get("command_dispatch_session_id") or not row.get("command_dispatch_truth"):
+        return "MISSING_EVIDENCE"
+    return "RECORDED_UNVALIDATED"
+
+STANDARD_HEADER = P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER + COMMAND_ISSUED_OBSERVATION_FIELDS
 
 # Historical RC header contracts must stay byte/column compatible.  New
 # V16.1 diagnostic capability fields and V17 Fast Capture evidence belong only
@@ -533,6 +560,8 @@ EXTENDED_FIELDS: List[str] = [
 ]
 
 EXTENDED_HEADER: List[str] = STANDARD_HEADER + EXTENDED_FIELDS
+P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER = P0_PRE_COMMAND_TRUTH_STANDARD_HEADER + EXTENDED_FIELDS
+P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER = P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER + EXTENDED_FIELDS
 V18_3_EXTENDED_HEADER: List[str] = V18_3_STANDARD_HEADER + EXTENDED_FIELDS
 RC17_EXTENDED_HEADER: List[str] = RC17_STANDARD_HEADER + EXTENDED_FIELDS
 RC16_EXTENDED_HEADER: List[str] = RC16_STANDARD_HEADER + EXTENDED_FIELDS

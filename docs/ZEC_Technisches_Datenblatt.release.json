@@ -1,11 +1,11 @@
 {
-  "release_version": "18.4.4",
-  "release_label": "V18.4.4",
-  "build_id": "v18.4.4-20261211",
+  "release_version": "19.0.2",
+  "release_label": "V19.0.2",
+  "build_id": "v19.0.2-20261230",
   "document_status": "CONTENT_VISUAL_REVIEW_PASS_FINAL_STAGING",
-  "docx_sha256": "9a53b0d31dcc3d4a1cb32bf6a885df82b41ea6fc093ce9b2022ef756fb533f97",
-  "pdf_sha256": "bd76d69ddf97b0b5b02e8c33e4caae298f17dd77d4ab61309ae43e41a1eac6fd",
-  "source_candidate": "CP405 held dual PASS; three final-stage pages visually reviewed; external technical acceptance separate",
+  "docx_sha256": "c0f75ca5ee8c14efd7b346857e8054548ea16b1caac613536681297146969c58",
+  "pdf_sha256": "22a326219792aab2f0ffef68a00b1bf62b1504384a96a1c74762f8428ae91942",
+  "source_candidate": "V19.0.2 control and settings",
   "field_acceptance": "NOT_EVALUABLE_BEFORE_INSTALLATION",
   "release_hold": false
 }

@@ -9,14 +9,14 @@
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(21.6 471.6)">
 <title>G</title>
 <polygon fill="white" stroke="transparent" points="-21.6,21.6 -21.6,-471.6 1111.6,-471.6 1111.6,21.6 -21.6,21.6"/>
-<text text-anchor="middle" x="545" y="-430" font-family="DejaVu Sans" font-size="20.00">16 — V18.4.4: Zeitachsen und Bestätigungen</text>
+<text text-anchor="middle" x="545" y="-430" font-family="DejaVu Sans" font-size="20.00">16 — V19.0.2: Zeitachsen und Bestätigungen</text>
 <!-- cycle -->
 <g id="node1" class="node">
 <title>cycle</title>
 <path fill="#e9f4eb" stroke="black" d="M718,-420C718,-420 364,-420 364,-420 358,-420 352,-414 352,-408 352,-408 352,-384 352,-384 352,-378 358,-372 364,-372 364,-372 718,-372 718,-372 724,-372 730,-378 730,-384 730,-384 730,-408 730,-408 730,-414 724,-420 718,-420"/>
 <text text-anchor="middle" x="541" y="-405.6" font-family="DejaVu Sans" font-size="10.50">Regelzyklus: Config / Worker&#45;Generation → run_once → finish_cycle</text>
 <text text-anchor="middle" x="541" y="-393.6" font-family="DejaVu Sans" font-size="10.50">perf_counter misst Aufwand; sleep INTERVAL_SECONDS nach Arbeit</text>
-<text text-anchor="middle" x="541" y="-381.6" font-family="DejaVu Sans" font-size="10.50">Mode&#45;Dauer: Wall&#45;Clock&#45;Epoch (keine Harvest&#45;/Fast&#45;Zeitbasis)</text>
+<text text-anchor="middle" x="541" y="-381.6" font-family="DejaVu Sans" font-size="10.50">Mode&#45;Dauer: monotonic; historische Wall&#45;Clock&#45;Epoche separat</text>
 </g>
 <!-- h -->
 <g id="node2" class="node">

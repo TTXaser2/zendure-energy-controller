@@ -154,6 +154,30 @@ def _insert_segment(
     )
 
 
+def minute_coverage_predicate(spec: Any) -> str:
+    """SQL predicate for a usable aggregate, not merely observed raw values."""
+    base = spec.column
+    return f"{base}_count>0" + (f" AND {base}_sum IS NOT NULL" if spec.aggregation == "power" else f" AND {base}_last IS NOT NULL")
+
+
+def record_minute_aggregate_gaps(conn: sqlite3.Connection, data: Mapping[str, Any],
+                                 specs: Sequence[Any], *, entity_id: Optional[int] = None) -> None:
+    # The marker is bounded to one segment per affected series/entity/bucket.
+    # GAP outranks AVAILABLE in the existing evidence resolver, including
+    # previously persisted availability before a later sample overflowed.
+    bucket = int(data["bucket_start_ms"])
+    for spec in specs:
+        if spec.aggregation != "power" or not data.get(f"{spec.column}_count") or data.get(f"{spec.column}_sum") is not None:
+            continue
+        conn.execute(
+            "INSERT INTO graph_availability_segments(series_id,entity_id,resolution,from_ms,to_ms,status,source,quality) "
+            "SELECT ?,?,'1min',?,?,'GAP','AGGREGATE_ARITHMETIC','INT64_SUM_OVERFLOW' "
+            "WHERE NOT EXISTS (SELECT 1 FROM graph_availability_segments WHERE series_id=? AND entity_id IS ? "
+            "AND resolution='1min' AND from_ms=? AND source='AGGREGATE_ARITHMETIC')",
+            (spec.series_id, entity_id, bucket, bucket + 59_999, spec.series_id, entity_id, bucket),
+        )
+
+
 def replace_availability_from_1min(conn: sqlite3.Connection) -> None:
     """Rebuild compact durable availability from permanent 1-minute tables."""
     from graph_core_v3 import ENTITY_SERIES, SYSTEM_SERIES
@@ -168,11 +192,15 @@ def replace_availability_from_1min(conn: sqlite3.Connection) -> None:
         ranges = _merge_ranges(((b, b + 59_999) for b in buckets), join_gap_ms=1)
         for a, b in ranges:
             record_instrumentation(conn, series_id=spec.series_id, effective_from_ms=a, source="DERIVED_1MIN")
-            _insert_segment(conn, series_id=spec.series_id, entity_id=None, resolution=RESOLUTION_1MIN,
-                            from_ms=a, to_ms=b, status=EVIDENCE_AVAILABLE, source="DERIVED_1MIN")
             _insert_segment(conn, series_id=spec.series_id, entity_id=None, resolution=RESOLUTION_HIGHRES,
                             from_ms=a, to_ms=b, status=EVIDENCE_AVAILABLE, source="DERIVED_1MIN",
                             quality="MINUTE_GRANULAR_HIGHRES_EVIDENCE")
+        usable = [int(r[0]) for r in conn.execute(
+            f"SELECT bucket_start_ms FROM measurement_1min WHERE {minute_coverage_predicate(spec)} ORDER BY bucket_start_ms"
+        )]
+        for a, b in _merge_ranges(((x, x + 59_999) for x in usable), join_gap_ms=1):
+            _insert_segment(conn, series_id=spec.series_id, entity_id=None, resolution=RESOLUTION_1MIN,
+                            from_ms=a, to_ms=b, status=EVIDENCE_AVAILABLE, source="DERIVED_1MIN")
 
     for entity_row in conn.execute("SELECT entity_id FROM graph_entities WHERE storage_binding='ENTITY_TABLE'").fetchall():
         entity_id = int(entity_row[0])
@@ -187,11 +215,16 @@ def replace_availability_from_1min(conn: sqlite3.Connection) -> None:
             for a, b in _merge_ranges(((x, x + 59_999) for x in buckets), join_gap_ms=1):
                 record_instrumentation(conn, series_id=spec.series_id, entity_id=entity_id,
                                        effective_from_ms=a, source="DERIVED_ENTITY_1MIN")
-                _insert_segment(conn, series_id=spec.series_id, entity_id=entity_id, resolution=RESOLUTION_1MIN,
-                                from_ms=a, to_ms=b, status=EVIDENCE_AVAILABLE, source="DERIVED_ENTITY_1MIN")
                 _insert_segment(conn, series_id=spec.series_id, entity_id=entity_id, resolution=RESOLUTION_HIGHRES,
                                 from_ms=a, to_ms=b, status=EVIDENCE_AVAILABLE, source="DERIVED_ENTITY_1MIN",
                                 quality="MINUTE_GRANULAR_HIGHRES_EVIDENCE")
+            usable = [int(r[0]) for r in conn.execute(
+                f"SELECT bucket_start_ms FROM measurement_entity_1min WHERE entity_id=? AND {minute_coverage_predicate(spec)} ORDER BY bucket_start_ms",
+                (entity_id,),
+            )]
+            for a, b in _merge_ranges(((x, x + 59_999) for x in usable), join_gap_ms=1):
+                _insert_segment(conn, series_id=spec.series_id, entity_id=entity_id, resolution=RESOLUTION_1MIN,
+                                from_ms=a, to_ms=b, status=EVIDENCE_AVAILABLE, source="DERIVED_ENTITY_1MIN")
 
 
 def _coverage_missing_system(conn: sqlite3.Connection, from_ms: int, to_ms: int) -> List[Dict[str, Any]]:
@@ -205,9 +238,8 @@ def _coverage_missing_system(conn: sqlite3.Connection, from_ms: int, to_ms: int)
         )]
         if not raw_buckets:
             continue
-        count_col = f"{spec.column}_count"
         longterm = {int(r[0]) for r in conn.execute(
-            f"SELECT bucket_start_ms FROM measurement_1min WHERE bucket_start_ms>=? AND bucket_start_ms<=? AND {count_col}>0",
+            f"SELECT bucket_start_ms FROM measurement_1min WHERE bucket_start_ms>=? AND bucket_start_ms<=? AND {minute_coverage_predicate(spec)}",
             ((int(from_ms)//60000)*60000, (int(to_ms)//60000)*60000),
         )}
         for bucket in raw_buckets:
@@ -227,9 +259,8 @@ def _coverage_missing_entity(conn: sqlite3.Connection, entity_id: int, from_ms: 
         )]
         if not raw_buckets:
             continue
-        count_col = f"{spec.column}_count"
         longterm = {int(r[0]) for r in conn.execute(
-            f"SELECT bucket_start_ms FROM measurement_entity_1min WHERE entity_id=? AND bucket_start_ms>=? AND bucket_start_ms<=? AND {count_col}>0",
+            f"SELECT bucket_start_ms FROM measurement_entity_1min WHERE entity_id=? AND bucket_start_ms>=? AND bucket_start_ms<=? AND {minute_coverage_predicate(spec)}",
             (int(entity_id), (int(from_ms)//60000)*60000, (int(to_ms)//60000)*60000),
         )}
         for bucket in raw_buckets:
@@ -399,6 +430,24 @@ def reapply_retention_ledger(conn: sqlite3.Connection) -> Dict[str, int]:
         "SELECT ledger_id,from_ms,to_ms,data_class,entity_id,stable_entity_id,operation_id FROM graph_retention_ledger "
         "WHERE action='PURGE' ORDER BY ledger_id"
     ).fetchall()
+    for row in rows:
+        start, end, data_class = int(row[1]), int(row[2]), str(row[3])
+        if data_class == DATA_CLASS_SYSTEM_HIGHRES:
+            entity_id = None
+        elif data_class == DATA_CLASS_ENTITY_HIGHRES:
+            stable = row[5]
+            found = conn.execute("SELECT entity_id FROM graph_entities WHERE stable_id=?", (stable,)).fetchone() if stable else None
+            entity_id = int(found[0]) if found else (int(row[4]) if not stable and row[4] is not None else None)
+            if entity_id is None:
+                continue
+        else:
+            continue
+        gap = conn.execute(
+            "SELECT 1 FROM graph_availability_segments WHERE source='AGGREGATE_ARITHMETIC' AND entity_id IS ? "
+            "AND from_ms<=? AND to_ms>=? LIMIT 1", (entity_id, end, start),
+        ).fetchone()
+        if gap is not None:
+            raise RetentionError("RETENTION_REPLAY_AGGREGATE_OVERFLOW")
     for row in rows:
         start, end, data_class = int(row[1]), int(row[2]), str(row[3])
         operation_id = row[6]

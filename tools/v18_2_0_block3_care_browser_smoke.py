@@ -66,9 +66,11 @@ with sync_playwright() as pw:
             if(window.proofDelay)await new Promise(resolve=>setTimeout(resolve,window.proofDelay));
             if(window.physicalCase){
               const c=window.physicalCase,t=1_700_000_000_000;
-              const samples=c.samples||[-220,2,0],times=c.times||[t-1000,t+1000,t+2000];
+              const samples=c.samples||[-220,2,0],times=c.times||[t-1000,t+1000,t+2000],issued=c.target??0;
+              const receipts=issued===0?[{field:'input_limit',value:0,status:'LOCAL_ACCEPTED',attempted:true},{field:'output_limit',value:0,status:'LOCAL_ACCEPTED',attempted:true}]:[{field:'input_limit',value:issued,status:'LOCAL_ACCEPTED',attempted:true}];
               return response({event:{event_id:Number(p.get('event_id')),event_type:'PUBLISHED',ts_ms:t,
-                  desired_target_w:c.target===undefined?0:c.target},
+                  desired_target_w:c.desired??issued,publish_event_id:7},
+                command_truth:c.legacyIssued?undefined:{status:'BOUND_LOCAL_ACCEPTED',dispatch_session_id:'fixture',dispatch_sequence_id:5,timestamp_kind:'PUBLISH_EPOCH',issued_target_w:issued,receipt:{event_id:7,dispatch_sequence_id:5,signed_issued_w:issued,receipts}},
                 stages:{publish:{status:'OBSERVED'},readback:{status:c.readback||'MATCH_OBSERVED',matched_ms:c.readbackMs??t+500},
                   recorded_readback:c.noSnapshot?undefined:{status:c.recordedStatus||(c.readback==='NO_MATCH_OBSERVED'?'RECORDED_INCOMPLETE_OR_MISMATCH':'RECORDED_COMPLETE_MATCH'),matched_ms:c.readbackMs??t+500,recorded_complete:c.readback!=='NO_MATCH_OBSERVED',recorded_match:c.readback!=='NO_MATCH_OBSERVED',evidence_kind:'PERSISTED_SNAPSHOT_FLAGS_ONLY',receipt_after_publish_confirmed:false,physical_effect_confirmed:false},
                   direction_reaction:{status:'NOT_EVALUABLE'},controller_assessment:{status:'UNKNOWN'},
@@ -132,6 +134,8 @@ with sync_playwright() as pw:
     # coverage and same-ms/next-publish censorship must all be enforced.
     cases=[
       ('neutral',{},'Valide 0-W-Istleistung nach Publish beobachtet'),
+      ('preparation-zero',{'desired':1300},'Valide 0-W-Istleistung nach Publish beobachtet'),
+      ('legacy-issued-unknown',{'legacyIssued':True},'tatsächliche lokale Ausgabe oder exakter Publish-Zeitbezug nicht belegt'),
       ('preexisting',{'samples':[0,1,0]},'bereits vor Publish beobachtet'),
       ('gap',{'quality':'PARTIAL_OR_GAPPED'},'Messabdeckung nicht vollständig'),
       ('invalid-after',{'flags':[2,0,2]},'keine zwei zusammenhängenden'),

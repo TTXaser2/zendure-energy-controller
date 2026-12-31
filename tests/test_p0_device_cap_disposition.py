@@ -120,7 +120,7 @@ def test_cap_change_immediately_before_active_dispatch(monkeypatch):
         # First calculation and initial authorization see positive cap. Inject
         # a current zero only at the single actual active dispatch recheck.
         import inspect
-        if inspect.currentframe().f_back.f_code.co_name=='send' and not injected:
+        if inspect.currentframe().f_back.f_code is c._send_command_field.__func__.__code__ and not injected:
             injected=True
             send(b,'charge_max_limit_number_state',0)
         return original(target,config)

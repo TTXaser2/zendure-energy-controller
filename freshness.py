@@ -242,3 +242,23 @@ def mqtt_current_diagnostic_evidence(snapshot):
     if not isinstance(counts, dict) or not all(type(counts.get(g)) is int and counts[g] in (1, 2) for g in ("soc", "headunit_power")):
         return None
     return True if raw.get("phase") in ("RECEIVING", "STABLE") else None
+
+
+def broker_required(cfg, snapshot):
+    from primary_storage_source import primary_storage_integration_enabled, primary_storage_source_profile
+    return (snapshot.get("command_transport") != "HTTP" or bool(cfg.get("MQTT_DISCONNECTED_SAFE_STATE"))
+            or (primary_storage_integration_enabled(cfg) and primary_storage_source_profile(cfg) != "modbus_template"))
+
+
+def standalone_http_telemetry(s):
+    """Only replaces optional MQTT groups in presentation and incident admission."""
+    return (s.get("command_transport") == "HTTP"
+            and s.get("zendure_local_api_identity_status") == "MATCHED"
+            and s.get("zendure_local_api_snapshot_stale") is False
+            and s.get("zendure_soc_source") == s.get("zendure_ac_source") == "Lokale API"
+            and s.get("zendure_command_state_source") in ("HTTP", "Lokale API")
+            and all(s.get(k) is True for k in ("zendure_local_api_latest_attempt_ok",
+                    "zendure_local_api_snapshot_valid", "zendure_command_state_complete",
+                    "soc_valid", "actual_zendure_power_valid"))
+            and not any(s.get(k) for k in ("http_stop_pending", "http_report_issue", "http_device_issue"))
+            and not (s.get("zendure_command_readback_evidence") or {}).get("conflicts"))

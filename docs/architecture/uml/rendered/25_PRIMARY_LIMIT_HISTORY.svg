@@ -9,7 +9,7 @@
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(18 792)">
 <title>G</title>
 <polygon fill="white" stroke="transparent" points="-18,18 -18,-792 1139,-792 1139,18 -18,18"/>
-<text text-anchor="middle" x="560.5" y="-756.4" font-family="DejaVu Sans" font-size="17.00">25 — Historische Primärspeichergrenzen (V18.4.4 Kandidat)</text>
+<text text-anchor="middle" x="560.5" y="-756.4" font-family="DejaVu Sans" font-size="17.00">25 — Historische Primärspeichergrenzen (V19.0.2 Kandidat)</text>
 <!-- a -->
 <g id="node1" class="node">
 <title>a</title>
@@ -89,14 +89,14 @@
 <!-- accept -->
 <g id="node7" class="node">
 <title>accept</title>
-<path fill="#e8f0f7" stroke="#38546e" d="M474.06,-402.79C474.06,-402.79 241.94,-379.21 241.94,-379.21 235.97,-378.61 235.97,-377.39 241.94,-376.79 241.94,-376.79 474.06,-353.21 474.06,-353.21 480.03,-352.61 491.97,-352.61 497.94,-353.21 497.94,-353.21 730.06,-376.79 730.06,-376.79 736.03,-377.39 736.03,-378.61 730.06,-379.21 730.06,-379.21 497.94,-402.79 497.94,-402.79 491.97,-403.39 480.03,-403.39 474.06,-402.79"/>
-<text text-anchor="middle" x="486" y="-375.2" font-family="DejaVu Sans" font-size="11.00">Neues Live&#45;Sample akzeptiert / eingefügt?</text>
+<path fill="#e8f0f7" stroke="#38546e" d="M474.04,-403.02C474.04,-403.02 180.96,-378.98 180.96,-378.98 174.98,-378.49 174.98,-377.51 180.96,-377.02 180.96,-377.02 474.04,-352.98 474.04,-352.98 480.02,-352.49 491.98,-352.49 497.96,-352.98 497.96,-352.98 791.04,-377.02 791.04,-377.02 797.02,-377.51 797.02,-378.49 791.04,-378.98 791.04,-378.98 497.96,-403.02 497.96,-403.02 491.98,-403.51 480.02,-403.51 474.04,-403.02"/>
+<text text-anchor="middle" x="486" y="-375.2" font-family="DejaVu Sans" font-size="11.00">Zeitstempel/Codec gültig und Live&#45;Sample eingefügt?</text>
 </g>
 <!-- min&#45;&gt;accept -->
 <g id="edge6" class="edge">
 <title>min&#45;&gt;accept</title>
-<path fill="none" stroke="#49657b" d="M251.37,-436.95C299.94,-424.95 358.03,-410.61 404.26,-399.19"/>
-<polygon fill="#49657b" stroke="#49657b" points="405.37,-402.52 414.24,-396.72 403.69,-395.72 405.37,-402.52"/>
+<path fill="none" stroke="#49657b" d="M251.37,-436.95C298.52,-425.31 354.63,-411.45 400.16,-400.2"/>
+<polygon fill="#49657b" stroke="#49657b" points="401.13,-403.57 410,-397.77 399.45,-396.77 401.13,-403.57"/>
 </g>
 <!-- max&#45;&gt;accept -->
 <g id="edge7" class="edge">
@@ -107,8 +107,8 @@
 <!-- empty&#45;&gt;accept -->
 <g id="edge8" class="edge">
 <title>empty&#45;&gt;accept</title>
-<path fill="none" stroke="#49657b" d="M692.6,-443.91C652.96,-431.46 598.92,-414.48 556.05,-401.01"/>
-<polygon fill="#49657b" stroke="#49657b" points="556.84,-397.59 546.25,-397.93 554.74,-404.27 556.84,-397.59"/>
+<path fill="none" stroke="#49657b" d="M692.6,-443.91C653.93,-431.76 601.56,-415.31 559.22,-402"/>
+<polygon fill="#49657b" stroke="#49657b" points="560.11,-398.62 549.52,-398.96 558.01,-405.29 560.11,-398.62"/>
 </g>
 <!-- skip -->
 <g id="node8" class="node">
@@ -133,8 +133,8 @@
 <!-- accept&#45;&gt;mono -->
 <g id="edge10" class="edge">
 <title>accept&#45;&gt;mono</title>
-<path fill="none" stroke="#49657b" d="M544.36,-357.83C590.39,-342.7 654.52,-321.63 701.96,-306.04"/>
-<polygon fill="#49657b" stroke="#49657b" points="703.11,-309.35 711.52,-302.9 700.93,-302.7 703.11,-309.35"/>
+<path fill="none" stroke="#49657b" d="M547.1,-356.92C592.92,-341.87 655.48,-321.31 701.99,-306.03"/>
+<polygon fill="#49657b" stroke="#49657b" points="703.25,-309.3 711.66,-302.86 701.06,-302.65 703.25,-309.3"/>
 <text text-anchor="middle" x="638" y="-328.8" font-family="DejaVu Sans" font-size="9.00">ja</text>
 </g>
 <!-- close -->

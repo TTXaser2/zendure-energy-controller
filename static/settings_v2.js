@@ -277,6 +277,8 @@
     render();
     scrollCategoryToTop();
   }
+  const categoryLabel = name => name === 'Zendure-Geräte' ? 'Geräte und Kommunikation' : name;
+  let careExpanded = false;
   function renderNav() {
     const nav = $('#settingsNav');
     const mobile = $('#mobileCategoryList');
@@ -287,7 +289,7 @@
       mobile.insertAdjacentHTML('beforeend', `<div class="mobile-category-group"><strong>${esc(group)}</strong></div>`);
       cats.forEach(c => {
         const count = categoryVisibleCount(c);
-        const content = `<span class="category-link-icon">${icon(c.name)}</span><span>${esc(c.name)}</span><span class="count">${count}</span>`;
+        const content = `<span class="category-link-icon">${icon(c.name)}</span><span>${esc(categoryLabel(c.name))}</span><span class="count">${count}</span>`;
         const button = document.createElement('button');
         button.type = 'button';
         button.className = `category-link${app.category === c.name ? ' active' : ''}`;
@@ -496,6 +498,50 @@
     if (use === true && fallback === false) return 'http';
     return '';
   }
+  function commandPanel() {
+    const d = app.model.command;
+    if (!d) return '';
+    const power = w => w == null ? 'unbekannt' : w === 0 ? '0 W' : (w < 0 ? 'Entladen ' : 'Laden ') + Math.abs(w) + ' W';
+    const rows = [
+      ['Schreibkanal', d.transport || 'unbekannt'],
+      ['MQTT-Broker', d.broker ? 'verbunden' : 'getrennt'],
+      ['Betriebsart', d.mode || 'unbekannt'],
+      ['SmartMode', d.smart ?? 'unbestätigt'],
+      ['Aktuelles Ziel', power(d.desired_w)],
+      ['Gemessene Leistung', d.actual_w == null ? 'unbekannt' : power(d.actual_w)],
+      ['Letzter Sendeversuch', d.attempted == null ? 'kein Vorgang' : d.attempted ? 'versucht' : 'lokal nicht gesendet'],
+      ['Lokal angenommene Leistung im letzten Vorgang', d.accepted_w == null ? 'keine bestätigt' : power(d.accepted_w)],
+      ['Geräteeinstellung zum aktuellen Ziel', d.readback == null ? 'unbekannt' : d.readback ? 'stimmt überein' : 'weicht ab'],
+      ['Physische Wirkung', d.effect ? 'bestätigt' : 'offen']
+    ];
+    const target = d.transport === 'HTTP' ? 'MQTT' : 'HTTP';
+    const blocked = d.channel_pending || (target === 'MQTT' && d.evcc && d.evcc !== 'OFF');
+    return `<section class="section-block" id="commandPanel"><h2 id="commandPanel-title" tabindex="-1">Befehlsweg</h2>
+      <p>Aktiver Schreibkanal <b>${esc(d.transport || 'unbekannt')}</b> · kein automatischer Wechsel</p>
+      <p class="setting-help">HTTP unterstützt die direkte Rücklesung, SmartMode-Aktivierung und EVCC. MQTT benötigt aktuelle Gerätemeldungen und bereits aktiven SmartMode.</p>
+      ${blocked ? '' : `<button type="button" class="admin-action-button" id="chooseChannel" data-target="${target}">Wechsel auf ${target} prüfen</button>`}
+      <p id="channelNotice" role="status">${esc(d.channel_result || (blocked ? 'EVCC benötigt HTTP. Die Kopplung bleibt erhalten.' : 'Vor dem Wechsel STOP/HOLD speichern und die neutrale Rückmeldung abwarten.'))}</p>
+      <div class="setting-help">Stand beim Laden der Settings. Aktualisieren lässt deine Entwürfe bestehen.</div>
+      ${d.issue ? `<div class="notice warning" role="status">${esc(d.issue)}</div>` : ''}
+      <dl class="command-facts">${rows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
+      ${app.mode === 'expert' ? `<p class="setting-help">${[d.gate,d.lifecycle,d.last_status,d.detail && `Letzter HTTP-Status ${d.detail}`].filter(Boolean).map(esc).join(' · ')}</p>` : ''}
+      <button type="button" class="admin-action-button" id="commandRefresh">Befehlsstatus aktualisieren</button>
+      <span role="status" id="commandRefreshResult"></span>
+      <h3>EVCC und Zendure</h3>
+      <p>Lokales EVCC 0.321.0 auf diesem Pi · 127.0.0.1:7070 · <b>${esc(d.evcc || 'OFF')}</b></p>
+      <p class="setting-help">Bei EVCC-Vorrang oder unklaren Daten pausiert die ZEC-Leistung. Bei Notladebedarf warnt ZEC und prüft nach Rückgabe den Bedarf erneut. STOP/HOLD und Schutzmaßnahmen bleiben wirksam. Für Änderungen STOP/HOLD speichern und Neutralität abwarten.</p>
+      ${d.evcc_detail ? `<p class="notice warning" role="status">${esc(d.evcc_detail)}</p>` : ''}
+      <p role="status">${esc(d.pairing || '')}</p>
+      <button type="button" class="admin-action-button" id="evccPair">Gerät prüfen und verbinden</button>
+      ${d.evcc && d.evcc !== 'OFF' ? '<button type="button" class="admin-action-button" id="evccOff">Trennen</button>' : ''}
+      <h3>SmartMode und Wiederanlauf</h3>
+      <p class="setting-help">Bei bestätigter 0 darf ZEC über HTTP nach drei sicheren neutralen Berichten einmal nur SmartMode 1 setzen. Erst eine stabile 1 erlaubt Leistung. Nach einem unklaren Ausgang zuerst die tatsächliche Gerätewirkung klären.</p>
+      <p class="setting-help">Es gibt keine dauerhafte Sperre nach drei Versuchen. Für eine automatische Wiederholung müssen sich die Gerätebedingungen nachweislich geändert haben und die Wartezeit muss abgelaufen sein.</p>
+      <h3>Lokale Befehlssperren</h3>
+      <p class="setting-help">Bei einem festgefahrenen Vorgang STOP/HOLD speichern. Prüfe am Gerät, dass kein alter Auftrag mehr wirkt. Die Bestätigung archiviert die lokale Historie und sendet selbst keinen Befehl. STOP/HOLD bleibt aktiv. ZEC wartet auf drei neue neutrale Messungen über mindestens sechs Sekunden.</p>
+      <p role="status">${esc(d.reset_status || '')}</p>
+      <button type="button" class="admin-action-button" id="commandReset">Zurücksetzen prüfen</button></section>`;
+  }
   function telemetryStrategyHtml() {
     const pair = telemetryPair();
     if (!pair) return '';
@@ -511,7 +557,7 @@
     return `<article class="setting-row${dirty?' dirty':''}${issues.some(i=>i.blocking)?' has-error':''}" data-telemetry-strategy${app.mode==='standard'?` data-setting="${TELEMETRY_USE}"`:''}>
       <div class="setting-copy"><div class="setting-title-line"><label class="setting-label" for="telemetryStrategy">Zendure-Telemetriequelle</label>${helpButton('setting', TELEMETRY_USE, use.label)}</div><div class="setting-help">Wählt die Strategie für SoC, Leistung und Rückmeldungen. Die tatsächliche Datenquelle und ihre Gültigkeit zeigt die Statusseite. Die HTTP-Diagnoseseite ist unabhängig.</div></div>
       <div class="setting-editor"><div class="setting-control"><select id="telemetryStrategy"${disabled?' disabled':''}>${selected?'':'<option value="" selected disabled>Bitte auswählen …</option>'}${Object.entries(TELEMETRY_LABELS).map(([key,text])=>`<option value="${key}"${selected===key?' selected':''}>${esc(text)}</option>`).join('')}</select></div>
-      <div class="setting-help">Wirksame Konfiguration: <b>${esc(label(effective))}</b>${dirty || configured!==effective?` · Gespeichert: ${esc(label(configured))}`:''}<br>Kommandopfad: MQTT (HTTP-Kommandos noch nicht verfügbar).</div>${ipMissing?'<div class="setting-help">Lokale Geräte-IP für HTTP konfigurieren; ohne IP ist keine HTTP-Telemetrie möglich.</div>':''}${issueHtml(issues)}<div class="field-meta"><span class="meta-pill live">Änderungen prüfen und speichern wie bisher</span></div></div></article>`;
+      <div class="setting-help">Wirksame Konfiguration: <b>${esc(label(effective))}</b>${dirty || configured!==effective?` · Gespeichert: ${esc(label(configured))}`:''}<br>Aktiver Schreibkanal · <b>${esc(app.model.command?.transport || "unbekannt")}</b>. Die Messquelle wird getrennt gewählt.</div>${ipMissing?'<div class="setting-help">Lokale Geräte-IP für HTTP konfigurieren; ohne IP ist keine HTTP-Telemetrie möglich.</div>':''}${issueHtml(issues)}<div class="field-meta"><span class="meta-pill live">Änderungen prüfen und speichern wie bisher</span></div></div></article>`;
   }
   function setTelemetryStrategy(mode) {
     const pair = telemetryPair();
@@ -547,6 +593,7 @@
       s.default_ui?.meta || '',
       (app.model?.status?.startup_mode === 'FIRST_INSTALL_SETUP' && s.required_first_install) ? 'Erstinbetriebnahme: erforderlich' : '',
       s.configured_differs_effective ? `Wirksam: ${String(s.effective)}` : '',
+      s.configured_state === 'invalid' ? `Ungültiger gespeicherter Wert: ${fmt(s.configured)}` : '',
       s.inherited_default ? 'geerbter Ausgangswert' : '',
     ].filter(Boolean);
     const resetAction = s.editable && !s.secret_set && s.default_ui?.action ? `<button type="button" class="reset-button" data-reset="${esc(s.key)}">${esc(s.default_ui.action)}</button>` : '';
@@ -617,12 +664,27 @@
     if (app.model.status.startup_mode === 'FIRST_INSTALL_SETUP') body += `<div class="status-banner"><b>Erstinbetriebnahme:</b> ZEC bleibt fail-closed und sendet keine Gerätekommandos, bis alle Pflichtwerte ausdrücklich festgelegt, geprüft und gespeichert wurden.</div>`;
     else if (app.model.status.config_health !== 'valid') body += `<div class="status-banner"><b>Konfigurationsstatus:</b> ${esc(app.model.status.config_health)}. Configured bleibt reparierbar; effective nutzt den letzten gültigen Snapshot.</div>`;
     if (app.model.status.pending_restart) body += `<div class="status-banner"><b>Dienstneustart ausstehend.</b> ${app.model.status.pending_restart_keys.map(esc).join(', ')}</div>`;
+    const invalidUnknown = (app.model.global_issues || []).filter(i=>i.code==='CONFIG_UNKNOWN_VALUE_INVALID');
+    if (invalidUnknown.length) body += `<div class="status-banner config-invalid-raw">${invalidUnknown.map(i=>`<div><b>${esc((i.keys || []).join(', '))}</b>: ${esc(i.message)}</div>`).join('')}</div>`;
+    if (c.name === 'Zendure-Geräte') {
+      body += commandPanel();
+      if (app.model.command) navigation.push({anchor:'commandPanel',name:'Befehlsweg und EVCC'});
+    }
+    if (c.name === 'Kommandowirkung & Resync') body += '<button type="button" class="admin-action-button" id="showCommandPanel">Befehlsweg, EVCC und Wiederanlauf öffnen</button>';
     body += categoryGuidanceHtml(c.name);
     let renderedSettings = 0;
     c.sections.forEach((section, index) => {
       const hasTelemetry = section.settings.some(s => s.key === TELEMETRY_USE) && telemetryPair();
       const rowParts = section.settings.filter(s => !hasTelemetry || app.mode === 'expert' || ![TELEMETRY_USE,TELEMETRY_FALLBACK].includes(s.key)).map(settingHtml).filter(Boolean);
       if (hasTelemetry) rowParts.unshift(telemetryStrategyHtml());
+      if (app.mode === 'standard' && section.settings[0]?.key === 'BATTERY_CARE_ENABLED'
+          && !currentByKey('BATTERY_CARE_ENABLED') && rowParts.length > 1) {
+        const details = rowParts.splice(1);
+        rowParts.push(`<details id="careDetails" style="grid-column:1/-1" ${careExpanded ? 'open' : ''}>
+          <summary>Battery Care ist aus · Saison, Reserve und Ladegrenzen bearbeiten</summary>
+          <p>Gespeicherte Werte bleiben erhalten. Erst die bestätigte Aktivierung schaltet den Schutz ein.</p>
+          <div class="settings-grid">${details.join('')}</div></details>`);
+      }
       renderedSettings += rowParts.length;
       if (!rowParts.length) return;
       // Registry position is stable across visibility filters; category identity
@@ -643,13 +705,85 @@
     }
     body += '</div>';
     const nav = navigation.length > 1 ? `<nav class="settings-section-nav" aria-label="Rubriken dieser Kategorie"><select id="settingsSectionJump" aria-label="Rubrik auswählen">${navigation.map(section => `<option value="${esc(section.anchor)}">${esc(section.name)}</option>`).join('')}</select><button id="settingsSectionGo" type="button" aria-label="Zur ausgewählten Rubrik springen">Anzeigen</button></nav>` : '';
-    const header = `<header class="category-head settings-category-sticky"><div class="category-icon">${icon(c.name)}</div><div class="category-head-copy"><div class="category-title-line"><h1>${esc(c.name)}</h1>${helpButton('category', c.name, c.name)}</div></div>${nav}</header>`;
+    const header = `<header class="category-head settings-category-sticky"><div class="category-icon">${icon(c.name)}</div><div class="category-head-copy"><div class="category-title-line"><h1>${esc(categoryLabel(c.name))}</h1>${helpButton('category', c.name, c.name)}</div></div>${nav}</header>`;
     content.innerHTML = header + body;
     bindSectionNavigation(content, previousChoice, previousFocus);
     bindInputs();
     bindHelpButtons();
+    const details = $('#careDetails');
+    if (details) details.ontoggle = () => { if (details.isConnected) careExpanded = details.open; };
+    const showCommands = $('#showCommandPanel');
+    if (showCommands) showCommands.onclick = () => { selectCategory('Zendure-Geräte'); $('#commandPanel-title')?.focus(); };
+    const choose = $('#chooseChannel');
+    if (choose) choose.onclick = async () => {
+      const notice = $('#channelNotice');
+      if (dirtyCount()) { notice.textContent = 'Änderungen zuerst speichern oder verwerfen.'; return; }
+      const post = (step, body) => api('/admin/command-channel/'+step,{method:'POST',body:JSON.stringify(body)});
+      try {
+        const preview = await post('preview',{target:choose.dataset.target});
+        openAdminModal({title:'Schreibkanal wechseln?',mode:'channel',primaryLabel:'Für Neustart vormerken',
+          bodyHtml:`<p>${esc(preview.device)} · ${esc(preview.source)} → ${esc(preview.target)}</p>
+          <p>Nur bei exklusiver Steuerung bestätigen. Nach dem Speichern bleiben Schreibbefehle bis zum Dienstneustart gesperrt. STOP/HOLD beibehalten. Die Übernahme anschließend am aktiven Kanal prüfen.</p>`,
+          action:{kind:'custom',errorLabel:'Kanalwechsel',successMessage:'Angefordert. Befehlsstatus nach einem Regelzyklus aktualisieren.',
+            run:async()=>{await post('commit',{action_token:preview.action_token,confirmation:'CHANGE_CHANNEL'});
+              notice.textContent='Angefordert. Befehlsstatus nach einem Regelzyklus aktualisieren.';}}});
+      } catch(e) { notice.textContent=e.message; }
+    };
     const showExpert = $('#showExpertMode');
     if (showExpert) showExpert.onclick = () => { app.mode='expert'; storageSet('zecSettingsMode', app.mode); render(); };
+    for (const id of ['evccPair','evccOff']) {
+      const btn = $('#'+id);
+      if (btn) btn.onclick = async () => {
+        if (dirtyCount()) return toast('Änderungen zuerst speichern oder verwerfen.');
+        const enable = id === 'evccPair';
+        try {
+          const p = await api('/admin/evcc/preview',{method:'POST',body:JSON.stringify({enable})});
+          openAdminModal({title:enable?'Zendure mit EVCC koordinieren?':'EVCC-Sperre abschalten?',
+            mode:'evcc', primaryLabel:enable?'Verbinden':'Trennen bestätigen',
+            bodyHtml:enable?'<p>Zuordnung geprüft. EVCC-Modus '+esc(p.mode)+'. STOP/HOLD bleibt aktiv.</p>':
+              '<p>Nur trennen, wenn EVCC diesen Speicher nicht mehr steuert. ZEC kann sonst gegen die Entladesperre arbeiten. STOP/HOLD bleibt aktiv.</p>',
+            action:{kind:'custom',errorLabel:'EVCC',successMessage:'Angefordert. Befehlsstatus nach einem Regelzyklus aktualisieren.',
+              run:async()=>{await api('/admin/evcc/commit',{method:'POST',body:JSON.stringify({action_token:p.action_token,confirmation:'EVCC_BINDING'})});}}});
+        } catch(e) { toast(e.message); }
+      };
+    }
+    const reset = $('#commandReset');
+    if (reset) reset.onclick = async () => {
+      if (dirtyCount()) return toast('Änderungen zuerst speichern oder verwerfen.');
+      try {
+        const p = await api('/admin/command-reset/preview', {method:'POST',body:'{}'});
+        openAdminModal({
+          title:'Lokale Befehlssperren zurücksetzen?',
+          mode:'command-reset', primaryLabel:'Reset anfordern',
+          bodyHtml:`<p>Aktives Gerät <b>${esc(p.device)}</b> · ${esc(p.transport)}</p>
+          <p>Alle lokalen Altfälle dieses Controllers einschließlich unklarer Zuordnungen und Versuchszähler werden archiviert. Das betrifft beide Richtungen. Frühere Befehle können noch nachwirken. Prüfe, dass keine andere Steuerung aktiv ist und keine alten Aufträge mehr ausstehen.</p>
+          <p>STOP/HOLD bleibt aktiv. Der Reset selbst sendet keine Gerätebefehle und ändert keine Einstellungen. Der normale Schutz bleibt aktiv. Prüfe anschließend den Befehlsstatus.</p>`,
+          action:{kind:'custom',errorLabel:'Reset',successMessage:'Reset angefordert. Status nach neuen Berichten aktualisieren.',
+            run:async () => {
+              await api('/admin/command-reset/commit',{method:'POST',body:JSON.stringify({action_token:p.action_token,confirmation:'RESET_LOCAL_COMMANDS'})});
+              $('#commandRefresh')?.click();
+            }}
+        });
+      } catch (error) { toast(error.message); }
+    };
+    const refresh = $('#commandRefresh');
+    if (refresh) refresh.onclick = async () => {
+      refresh.disabled = true;
+      try {
+        const previous = app.model;
+        const next = await api('/settings/model');
+        if (previous !== app.model || !refresh.isConnected) return;
+        if (!next.command) throw new Error();
+        app.model.command = next.command;
+        app.model.csrf_token = next.csrf_token;
+        render();
+        $('#commandRefresh')?.focus({preventScroll:true});
+        $('#commandRefreshResult').textContent = ' Aktualisiert um ' + new Date().toLocaleTimeString('de-DE');
+      } catch (_) {
+        refresh.disabled = false;
+        if (refresh.isConnected) $('#commandRefreshResult').textContent = ' Aktualisierung fehlgeschlagen. Die Anzeige kann veraltet sein.';
+      }
+    };
     const adminRestart = $('#adminRestartAction');
     $$('[data-primary-source-jump]').forEach(button => button.onclick = () => {
       const key = button.dataset.primarySourceJump;
@@ -770,6 +904,7 @@
     }).join('')}`;
     $$('[data-result]').forEach(el => el.onclick = () => {
       const setting = settingByKey(el.dataset.result);
+      if (setting.key.startsWith('BATTERY_CARE_')) careExpanded = true;
       app.category = setting._category;
       closeSearch();
       render();
@@ -1150,6 +1285,7 @@
   function fmt(v) {
     if (v && typeof v === 'object' && 'secret_set' in v) return v.secret_set ? '•••••• (gesetzt)' : 'nicht gesetzt';
     if (v === null || v === undefined || v === '') return 'leer';
+    if (typeof v === 'object') return JSON.stringify(v);
     return String(v);
   }
   function lockPreviewScroll() {
@@ -1617,6 +1753,7 @@
       try {
         const next = await api('/settings/model');
         if (!validSettingsModel(next)) throw new Error('Unvollständige oder ungültige Serverantwort');
+        if (!app.model && location.hash === '#kommunikation') app.category = 'Zendure-Geräte';
         app.model = next; // Atomic replacement only after structural validation.
         app.category = app.category && next.categories.some(c=>c.name===app.category) ? app.category : next.categories[0].name;
         $('#sidebarVersion').textContent = `Controller: ${next.controller_version}`;

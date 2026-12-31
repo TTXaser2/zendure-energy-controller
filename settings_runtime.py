@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 from settings_apply_policy import ApplyPlan, build_apply_plan
+from settings_codecs import diagnostic_json_value
 from settings_registry import (
     SETTINGS,
     SETTINGS_BY_KEY,
@@ -163,11 +164,11 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def canonical_json_bytes(value: Mapping[str, Any]) -> bytes:
-    return (json.dumps(dict(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    return (json.dumps(dict(value), ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def pretty_json_bytes(value: Mapping[str, Any]) -> bytes:
-    return (json.dumps(dict(value), ensure_ascii=False, indent=4) + "\n").encode("utf-8")
+    return (json.dumps(dict(value), ensure_ascii=False, allow_nan=False, indent=4) + "\n").encode("utf-8")
 
 
 def typed_revision(value: Mapping[str, Any]) -> str:
@@ -299,6 +300,17 @@ def parse_full_candidate(
         )
     ] if retired_keys else []
     issues.extend(parsed.issues)
+    # Unknown keys are preserved, not silently deleted or normalized. Reject
+    # values that cannot be persisted as strict JSON, including nested NaN/Inf.
+    for key, value in unknown.items():
+        try:
+            json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            issues.append(ValidationIssue(
+                code="CONFIG_UNKNOWN_VALUE_INVALID", severity=ValidationSeverity.ERROR,
+                keys=(key,), message_id="CONFIG_UNKNOWN_VALUE_INVALID",
+                source="config", blocking=True,
+            ))
     if not issues:
         validation_context = context or ValidationContext(previous=previous)
         if validation_context.previous is None and previous is not None:
@@ -330,7 +342,19 @@ def parse_full_candidate(
             if key in SETTINGS_BY_KEY and key in known
         }
     persisted.update(unknown)
-    revision = typed_revision(configured) if not any(issue.blocking for issue in issues) else ""
+    revision = ""
+    if not any(issue.blocking for issue in issues):
+        try:
+            revision = typed_revision(configured)
+            # Check the actual persistence encoding as well; the revision and
+            # pretty-printed persistence representations must both be possible.
+            pretty_json_bytes(persisted)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            revision = ""
+            issues.append(ValidationIssue(
+                code="CONFIG_JSON_INVALID", severity=ValidationSeverity.ERROR,
+                keys=tuple(), message_id="CONFIG_JSON_INVALID", source="config", blocking=True,
+            ))
     return CandidateResult(
         configured=MappingProxyType(configured),
         persisted=MappingProxyType(persisted),
@@ -417,6 +441,10 @@ def decode_json_object(data: bytes) -> Tuple[Optional[Dict[str, Any]], Tuple[Run
                 source="file",
             ),
         )
+    except (ValueError, OverflowError, RecursionError):
+        # Decoder/platform conversion limits are configuration errors, not an
+        # exception escaping startup or the controller's live reload.
+        return None, (RuntimeIssue("CONFIG_JSON_INVALID", "error", source="file"),)
     if not isinstance(value, dict):
         return None, (RuntimeIssue("CONFIG_ROOT_NOT_OBJECT", "error", source="file"),)
     return value, tuple()
@@ -1268,7 +1296,7 @@ class SettingsRuntimeManager:
             if spec is not None and spec.is_secret:
                 result[key] = {"secret_set": bool(value)}
             else:
-                result[key] = value
+                result[key] = diagnostic_json_value(value)
         return result
 
     def status(self) -> Dict[str, Any]:

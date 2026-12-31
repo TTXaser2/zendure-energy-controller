@@ -20,11 +20,13 @@ from urllib.parse import urlencode
 
 import uvicorn
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 # Running this file directly from /opt/zendure-controller/tools should still
 # allow imports from the project root and from tools/.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# A versioned service keeps the original working directory for data.
+DATA_ROOT = Path.cwd() if os.environ.get("ZEC_PROGRAM_SLOT") == "1" else PROJECT_ROOT
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -40,12 +42,18 @@ from replay_core import (  # noqa: E402
 )
 try:  # noqa: E402
     from measurement_v4_contract import (EXTENDED_HEADER, STANDARD_HEADER, V18_3_STANDARD_HEADER,
-        V18_3_EXTENDED_HEADER, header_hash as v4_header_hash)
+        V18_3_EXTENDED_HEADER, P0_PRE_COMMAND_TRUTH_STANDARD_HEADER,
+        P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER, P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER,
+        P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER, header_hash as v4_header_hash)
 except Exception:  # pragma: no cover - V3-only fallback
     EXTENDED_HEADER = []
     STANDARD_HEADER = []
     V18_3_STANDARD_HEADER = []
     V18_3_EXTENDED_HEADER = []
+    P0_PRE_COMMAND_TRUTH_STANDARD_HEADER = []
+    P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER = []
+    P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER = []
+    P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER = []
     def v4_header_hash(fields):  # type: ignore
         return ""
 from csv_logger import resolve_log_path  # noqa: E402
@@ -86,7 +94,7 @@ _result_cache: Dict[str, Dict[str, Any]] = {}
 
 
 def load_config() -> Dict[str, Any]:
-    path = PROJECT_ROOT / "config.json"
+    path = DATA_ROOT / "config.json"
     if not path.exists():
         return {}
     try:
@@ -106,7 +114,7 @@ def log_dir_from_config(cfg: Dict[str, Any]) -> Path:
     path_str, _, _ = resolve_log_path(cfg, allow_fallback=False)
     path = Path(path_str).parent
     if not path.is_absolute():
-        path = PROJECT_ROOT / path
+        path = DATA_ROOT / path
     return path.resolve()
 
 
@@ -238,7 +246,9 @@ def _scan_csv_profile(paths: Sequence[Path], max_scan_rows: int = 100_000) -> Di
                     schema_families.add("v4")
                     schema_kind = "v4"
                     actual_hash = v4_header_hash(fieldnames)
-                    if fieldnames not in (STANDARD_HEADER, EXTENDED_HEADER, V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER):
+                    if fieldnames not in (STANDARD_HEADER, EXTENDED_HEADER, V18_3_STANDARD_HEADER, V18_3_EXTENDED_HEADER,
+                                          P0_PRE_COMMAND_TRUTH_STANDARD_HEADER, P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER,
+                                          P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER, P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER):
                         schema_errors.append(f"{path.name}: V4-Header entspricht nicht dem Standard-/Extended-Vertrag")
                     manifest = _load_json_file(path.parent / "zec_measurement_manifest.json")
                     snapshots = _load_json_file(path.parent / "zec_config_snapshots.json")
@@ -252,7 +262,8 @@ def _scan_csv_profile(paths: Sequence[Path], max_scan_rows: int = 100_000) -> Di
                         else:
                             if entry.get("header_hash") and entry.get("header_hash") != actual_hash:
                                 schema_errors.append(f"{path.name}: Manifest header_hash passt nicht zur CSV")
-                            expected_profile = "extended" if fieldnames in (EXTENDED_HEADER, V18_3_EXTENDED_HEADER) else "standard"
+                            expected_profile = "extended" if fieldnames in (EXTENDED_HEADER, V18_3_EXTENDED_HEADER,
+                                P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER, P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER) else "standard"
                             if entry.get("profile") and entry.get("profile") != expected_profile:
                                 schema_errors.append(f"{path.name}: Manifest profile={entry.get('profile')} passt nicht zum Header {expected_profile}")
                     if snapshots is None:
@@ -659,7 +670,6 @@ V4_VALUE_HELP = {
     "NO_CHANGE": "Kein MQTT-Kommando nötig, weil der wirksame Zielwert unverändert war.",
     "MIN_COMMAND_CHANGE": "Änderung war kleiner als die Mindeständerung und wurde unterdrückt.",
     "MODE_HOLD": "Aktueller Modus fordert bewusst kein neues Kommando.",
-    "SAFE_STATE": "Schutz-/Fehlerzustand; Zendure wird auf 0 W geführt.",
     "UNKNOWN": "Nicht eindeutig zugeordnet; bei Häufung Mapping oder Datenqualität prüfen.",
     "": "Leerer Wert bedeutet hier meist: kein Grund/kein Safe-State/keine Unterdrückung aktiv.",
 }
@@ -848,6 +858,10 @@ def _get_result_from_job(job_id: str) -> Tuple[Optional[Dict[str, Any]], Optiona
 def build_app() -> FastAPI:
     app = FastAPI(title="Zendure Replay Analyse", version=REPLAY_VERSION)
 
+    @app.get("/apple-touch-icon.png")
+    def apple_touch_icon():
+        return FileResponse(PROJECT_ROOT / "static" / "apple-touch-icon.png", media_type="image/png")
+
     @app.get("/selection-profile")
     def selection_profile_endpoint(files: Optional[List[str]] = Query(default=None), file: str = Query(default="")):
         cfg = load_config()
@@ -916,6 +930,7 @@ def build_app() -> FastAPI:
         """
         return f"""
         <html><head><title>Zendure Replay Analyse</title><meta name="viewport" content="width=device-width, initial-scale=1">
+        <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
         <style>
         body{{font-family:Arial,sans-serif;margin:20px;background:#f5f7fb;color:#111827}}
         a{{color:#1565c0}} .section{{background:white;padding:18px;border-radius:12px;margin-bottom:18px;box-shadow:0 2px 8px #ddd}}

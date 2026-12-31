@@ -8,10 +8,11 @@ import time
 import math
 import uuid
 import hashlib
+import sqlite3
 import json
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from config_manager import ConfigManager
 from battery_care_policy import (CareConfig, CareEpisode, CareDecision, CareStage, CareObservation,
@@ -24,9 +25,11 @@ from battery_care_pv_allocation import PvSnapshot, PvMemory, allocate_care_pv
 from csv_logger import CsvRotatingLogger
 from app_logger import RotatingAppLogger
 from mqtt_bridge import MqttBridge
+from command_recovery import CommandRecovery
 from shelly_client import ShellyClient
 from sma_energy_meter import SmaEnergyMeterClient
-from measurement import classify_charge_acceptance
+from measurement import (GridPowerRejected, classify_charge_acceptance,
+                         grid_power_or_none, parse_grid_power)
 from command_lifecycle import (
     DesiredCommandBatch,
     BatchDispatchRecord,
@@ -45,7 +48,7 @@ from command_lifecycle import (
     intent_for_signed_target,
 )
 from command_preparation import next_preparation_step
-from state import ControllerState
+from state import ControllerState, SafeStateCause
 from safety_demand import observe_demand
 from protection_execution import assess_execution
 from zendure_local_api import (
@@ -68,7 +71,6 @@ from primary_storage_source import (
 )
 
 
-HTTP_ZERO_RECOVERY_MAX_ATTEMPTS = HttpZeroRecoveryBudget.max_attempts  # per direction, not a delivery deadline
 
 FAST_CAPTURE_ATTACK_W_PER_S = 400.0
 FAST_CAPTURE_RELEASE_W_PER_S = 100.0
@@ -82,7 +84,15 @@ FAST_CAPTURE_MAX_OBSERVATION_GAP_S = 10.0
 FAST_CAPTURE_ZENDURE_POWER_MAX_AGE_S = 15.0
 
 
-class ZendureController:
+class _DispatchAttempt(NamedTuple):
+    """One generation-bound delivery attempt. Lists are private until recording."""
+    context: Optional[tuple]
+    sequence: int
+    receipts: list
+    published: list
+
+
+class ZendureController(CommandRecovery):
     def __init__(
         self,
         config_manager: ConfigManager,
@@ -144,7 +154,7 @@ class ZendureController:
         self._desired_command_batch: Optional[DesiredCommandBatch] = None
         self._last_non_neutral_ac_mode: str = "Output mode"
         self._command_state_verification_signature: str = ""
-        self._command_state_verification_epoch: float = 0.0
+        self._command_state_verification_monotonic: Optional[float] = None
         self._neutralization_physical_signature: str = ""
         self._neutralization_confirmed_signature: str = ""
         self._command_effect_last_charge_soc: Optional[float] = None
@@ -207,6 +217,7 @@ class ZendureController:
         # Lazily opened only on independently confirmed emergency failure.
         # No event-database work is performed during normal control cycles.
         self._care_incident_write_through_journal = None
+        self._command_reset_request = None
         self._unresolved_incident_journal = None
         self._unresolved_continuity_anchor = None
         self._command_session_marker = None
@@ -349,7 +360,7 @@ class ZendureController:
             result = self._timed_mqtt_setter(self.mqtt.set_output_limit, watts)
         return self._publish_result(result)
 
-    def _ensure_command_lifecycle_attrs(self) -> None:
+    def _ensure_command_lifecycle_attrs(self, *, new_session=False) -> None:
         defaults = {
             "_command_effect_watch_target": 0,
             "_command_effect_watch_start_epoch": None,
@@ -378,6 +389,11 @@ class ZendureController:
             "_queued_active_resync": None,
             "_http_zero_mismatch_window": None,
             "_startup_neutral_http_window": None,
+            "_smart_window": None,
+            "_smart_attempt_pending": None,
+            "_smart_last_attempt": None,
+            "_recovery_block_seen": {},
+            "_recovery_ready": set(),
             "_http_zero_retry_last_monotonic": None,
             "_http_zero_recovery_attempts": {},
             "_http_zero_recovery_notified": set(),
@@ -391,7 +407,7 @@ class ZendureController:
             "_http_zero_budget_blocked_intent": None,
             "_active_resync_in_cycle": None,
             "_command_state_verification_signature": "",
-            "_command_state_verification_epoch": 0.0,
+            "_command_state_verification_monotonic": None,
             "_neutralization_physical_signature": "",
             "_neutralization_confirmed_signature": "",
             "_command_effect_last_charge_soc": None,
@@ -421,7 +437,7 @@ class ZendureController:
             "_mqtt_uncertain_had_hard_loss": False,
         }
         for name, value in defaults.items():
-            if not hasattr(self, name):
+            if new_session or not hasattr(self, name):
                 setattr(self, name, value)
 
     def _reset_charge_acceptance_episode(self) -> None:
@@ -812,7 +828,7 @@ class ZendureController:
                                 and (completed is None or completed <= barrier)
                                 and not self.state.has_unresolved_write
                                 and not self.state.command_continuity_arm_failed
-                                and self.state.mqtt_connected and not self.state.mqtt_local_transport_unavailable
+                                and self._writer_connected()
                                 and self._config_control_allowed()
                                 and self._post_operation_neutral_group(cfg, barrier,
                                     absolute_tolerance_w, http_only=True) == group):
@@ -1156,13 +1172,29 @@ class ZendureController:
         # publish authorization. The current regular control decision owns it.
         self._ensure_command_lifecycle_attrs()
         self._reconcile_pending_command_transport()
+        if cfg.get("MANUAL_MODE") != "AUTO":
+            self._cancel_auto_return()
+        if (getattr(self, "_command_reset_request", None) is not None
+                and cfg.get("MANUAL_MODE") != "STOP_HOLD"):
+            self._command_reset_request = None
+            self.state.command_reset_status = "Reset abgebrochen, STOP/HOLD wurde verlassen."
         request = self._queued_active_resync
         self._queued_active_resync = None
         self._active_resync_in_cycle = request
+        # A deferred MIN_SOC action is local to this decision cycle. It is
+        # not a retained charging permit, including on an exceptional exit.
+        self._night_min_charge_recheck_pending = False
         try:
             self._run_once_impl(cfg)
+        except Exception:
+            if self._night_min_charge_recheck_pending:
+                self._hold_night_min_soc()
+            raise
         finally:
+            self._night_min_charge_recheck_pending = False
             self._active_resync_in_cycle = None
+            if self._direct_http():
+                self._sync_stop_incident()
 
     def _run_once_impl(self, cfg: Dict[str, Any]) -> None:
         now = time.time()
@@ -1244,6 +1276,22 @@ class ZendureController:
         # Grid/Shelly-kompatible HTTP-/SMA-Daten werden für die Statusseite in festen Modi zusätzlich
         # best-effort aktualisiert, aber nicht als Pflichtquelle für diese Modi benutzt.
         self._timed_local_api_snapshot_apply_phase(cfg)
+        if getattr(self, "_channel_request", None):
+            self._apply_channel(cfg)
+        if getattr(self, "_evcc_change", None):
+            self._apply_evcc_change(cfg)
+        self._sync_external_owner(cfg)
+        if getattr(self, "_auto_incident", None):
+            self._observe_auto_return(cfg)
+        if self._direct_http() and not self._external_veto(cfg):
+            self._observe_smart_transition(cfg)
+            self.state.smart_activation_pending = bool(self._smart_attempt_pending)
+        if self._http_zero_recovery_attempts:
+            self._observe_recovery_change(cfg)
+            if self._external_veto(cfg):
+                self._recovery_ready.clear()
+        if getattr(self, "_command_reset_request", None) is not None:
+            self._service_command_reset(cfg)
         self._observe_protection_demand(cfg)
         self._timed_phase("sma_energy_meter_ms", self.update_sma_energy_meter_status, cfg)
         # Per-cycle housekeeping: display/CSV metrics that are derived from
@@ -1253,6 +1301,11 @@ class ZendureController:
         # after a valid grid measurement.
         self._timed_phase("cycle_display_metrics_ms", self.update_cycle_display_metrics, cfg)
 
+        if (self._direct_http() and self.mqtt.http_writer.stop_pending
+                and cfg.get("MANUAL_MODE") != "STOP_HOLD"):
+            self.safe_state("Stopp nicht bestätigt. Gerätebericht und Leistung prüfen.",
+                            cause=SafeStateCause.HTTP_SEQUENCE)
+            return
         night_active = self.is_night_discharge_active(cfg)
         if not night_active:
             night_exit_neutralized = self.neutralize_ended_night_discharge_if_needed()
@@ -1287,7 +1340,8 @@ class ZendureController:
             if not self.soc_is_fresh(cfg):
                 self._timed_phase("grid_display_read_ms", self.refresh_grid_power_for_display, cfg)
                 self.state.add_limiter("SOC_STALE")
-                self.safe_state("Nachtmodus blockiert: Zendure SOC fehlt oder ist veraltet")
+                self.safe_state("Nachtmodus blockiert: Zendure SOC fehlt oder ist veraltet",
+                                cause=SafeStateCause.NIGHT_SOC_STALE)
                 return
             if self.night_reserve_soc_reached(cfg):
                 # Der Nachtmodus-Reserve-SOC pausiert nur die feste Nacht-Basisentladung.
@@ -1320,6 +1374,24 @@ class ZendureController:
         self._observe_protection_demand(cfg)
         if self._battery_care_grid_dispatch(cfg):
             return
+        # A just-ended fixed night discharge can still contribute its old
+        # AC output to the measured export. Do not reinterpret that sample
+        # as an ordinary AUTO charge request while its explicit zero operation
+        # is still being verified. Keep that neutral intent, including its
+        # existing retry/uncertainty monitor; no second preparation zero, no
+        # mode write, and no active authorization. Care and manual priorities
+        # above are unchanged; normal AUTO reevaluates fresh demand once the
+        # existing neutralization contract is satisfied.
+        if isinstance(self.mqtt, MqttBridge) and grid_power < -float(cfg["DEADBAND_W"]):
+            with self.state.lock:
+                if (self.state.current_mode == "HOLD"
+                        and self.state.command_desired_intent == INTENT_NEUTRALIZE
+                        and self.state.command_neutralization_active
+                        and self.state.command_neutralization_reason == "NIGHT_WINDOW_ENDED"):
+                    self.state.control_reason = "Nachtfenster beendet: Neutralisierung vor AUTO-Ladung wird geprüft"
+                    self.state.technical_control_path = "GRID -> NIGHT_MODE -> WINDOW_ENDED -> HOLD"
+                    self.state.last_control_action = "NIGHT_WINDOW_ENDED -> WAIT_NEUTRALIZATION"
+                    return
         if night_active:
             with self.state.lock:
                 night_soc = self.state.battery_soc
@@ -1327,9 +1399,12 @@ class ZendureController:
                 self._fast_capture_force_zero("NIGHT_MIN_SOC")
                 self.state.add_limiter("MIN_SOC")
                 if grid_power >= -float(cfg["DEADBAND_W"]):
-                    # The fixed night output was already neutralized above.
-                    # A fresh import/deadband reading must never reopen output
-                    # or emit a second redundant neutralization in this cycle.
+                    # No grid Care dispatch and no ordinary export-charge
+                    # path: a deferred positive intent is no longer justified.
+                    # Do not issue a redundant neutralization for the path
+                    # that already neutralized possible discharge above.
+                    if self._night_min_charge_recheck_pending:
+                        self._hold_night_min_soc()
                     return
         # The SOC floor is checked BEFORE any branch that may retain an older
         # discharge command (cross-charge, Fast Capture, or deadband HOLD).
@@ -1356,40 +1431,22 @@ class ZendureController:
         if (night_active and care_floor is not None and care_soc is not None
                 and care_soc <= care_floor and grid_power >= -float(cfg["DEADBAND_W"])):
             self.state.add_limiter("BATTERY_CARE_RESERVE")
-            # A SOC-stale episode may have entered SAFE_STATE in an earlier
-            # cycle. Once the SOC and grid have recovered, this early-return
-            # branch must not leave an obsolete stale fault latched until the
-            # night window ends. Recover status ONLY after independent neutral
-            # command/readback and fresh physical 0-W evidence; never publish a
-            # new command or reopen discharge to effect the state transition.
-            with self.state.lock:
-                self.state.bind_command_readback_context(cfg.get("DEVICE_ID"))
-                self.state.refresh_bound_command_match(max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30)))
-                recoverable_stale = (
-                    self.state.current_mode == "SAFE_STATE"
-                    and str(self.state.control_reason or "").startswith(
-                        "Nachtmodus blockiert: Zendure SOC fehlt oder ist veraltet"
-                    )
-                    and int(self.state.last_output_power or 0) == 0
-                    and int(self.state.last_input_power or 0) == 0
-                    and int(self.state.command_desired_signed_target_w or 0) == 0
-                    and bool(self.state.command_readback_matches_desired)
-                    and not self.state.command_neutralization_active
-                    and bool(self.state.actual_zendure_power_valid)
-                    and abs(int(self.state.actual_zendure_system_signed_power or 0)) <= 30
-                )
-                if recoverable_stale:
-                    self.state.control_reason = "Battery Care: Schutzreserve erreicht; Nachtentladung bleibt gesperrt"
-                    self.state.technical_control_path = "NIGHT_MODE -> BATTERY_CARE_RESERVE -> HOLD"
-                    self.state.last_control_action = "SOC_STALE_RECOVERED -> HOLD 0 W"
-                    self.state.current_target_power = 0
-                    self.state.target_power_limit_reason = "BATTERY_CARE_RESERVE"
-            if recoverable_stale:
-                self.state.set_mode("HOLD")
+            self._recover_night_care_stale_hold(cfg)
             return
         self.update_rest_surplus_harvest_state(cfg, grid_power)
 
-        if self.cross_charge_guard_corrects_existing_target(cfg):
+        # AUTO import has its own absolute AC headroom calculation. Applying
+        # the generic HOLD correction first would subtract the same SMA load
+        # on every cycle, including when Zendure serves only household demand.
+        with self.state.lock:
+            import_dispatch = (grid_power > cfg["DEADBAND_W"]
+                               and self.state.last_input_power == 0
+                               and self.state.last_output_power > 0
+                               and not self._care_pv_live_active
+                               and not self._care_pv_return_to_baseline_pending
+                               and not self._fast_capture_return_to_baseline_pending
+                               and not self.state.fast_capture_overlay_w)
+        if not import_dispatch and self.cross_charge_guard_corrects_existing_target(cfg):
             self._fast_capture_force_zero("CROSS_CHARGE_ACTIVE")
             return
 
@@ -1557,6 +1614,41 @@ class ZendureController:
         self._care_grid_episode = episode
         self._care_grid_persistence_ready = True
 
+    def _care_evcc_preparation(self, cfg):
+        """May a fresh emergency request enter the existing static preparation?
+
+        Never acknowledge a write here. Only the normal sender may activate
+        SmartMode, prepare a direction and subsequently issue a power limit.
+        """
+        st = self.state
+        if (getattr(self.mqtt, "evcc", None) is None or self._external_veto(cfg)
+                or self._care_grid_live_active or not self._direct_http()
+                or cfg.get("MANUAL_MODE") != "AUTO" or not self._config_control_allowed()
+                or st.command_continuity_arm_failed or st.command_not_effective_active
+                or st.command_late_effect_guard_active or st.command_uncertain_mqtt_active
+                or not self.soc_is_fresh(cfg) or self.mqtt.pending_command_observation()[0]):
+            return False
+        evidence = self._smart_evidence(cfg)
+        if not evidence or not st.qualified_neutral_receipt_group(cfg, 15, 0, local_reset=True):
+            return False
+        smart = evidence[0][2]
+        if st.command_neutralization_active:
+            # At startup a rejected zero pair with SmartMode off is not an
+            # attempted write. Retain every fence for any actual operation.
+            rec = st.command_last_dispatch_record
+            if (smart != 0 or st.command_publish_event_id or st.command_last_accepted_dispatch
+                    or self._last_active_dispatch_for_fence or self._preparation_pending
+                    or not rec or rec.desired.intent != INTENT_NEUTRALIZE or not rec.receipts
+                    or any(r.attempted or r.status != LOCAL_REJECTED for r in rec.receipts)):
+                return False
+        if smart == 0:
+            return not self._smart_attempt_pending
+        return bool(smart == 1 and st.zendure_flash_protection_active
+                    and st.command_state_gate_state in (COMMAND_GATE_WAIT_SMART_MODE,
+                                                        COMMAND_GATE_WAIT_FULL_STATE)
+                    and self._desired_command_batch is not None
+                    and self._desired_command_batch.reason == "BATTERY_CARE_EMERGENCY")
+
     def _battery_care_grid_shadow_step(self, cfg: Dict[str, Any]) -> None:
         """Evaluate source-backed grid/urgent-care intent, WITHOUT issuing it.
 
@@ -1657,7 +1749,21 @@ class ZendureController:
                     primary_floor_valid=bool(self.state.primary_storage_current_discharge_floor_valid and
                                              self.state.primary_storage_current_discharge_floor_fresh),
                 )
+            # A veto cannot start a grid episode or bank a future emergency
+            # charge. Preserve the existing reserve latch, not a watt request.
+            if self._external_veto(cfg):
+                self._care_grid_http_continuation = False
+                self._care_grid_shadow_decision = None
+                return
             obs = observe_grid_policy(readings)
+            if (not command_ready and obs.soc_fresh and obs.soc is not None
+                    and obs.grid_fresh and obs.zendure_power_fresh
+                    and (obs.soc <= care.emergency_soc or self._care_grid_episode.active_level == 3)
+                    and self._care_evcc_preparation(cfg)):
+                from dataclasses import replace
+                # Only propose preparation. Re-run the same source and
+                # freshness policy; never force a positive safety result.
+                obs = observe_grid_policy(replace(readings, command_ready=True))
             decision = decide_care(
                 care, obs, self._care_grid_episode,
                 normal_min_soc=int(cfg["MIN_SOC_PERCENT"]),
@@ -1665,6 +1771,12 @@ class ZendureController:
                 maximum_soc=int(cfg["MAX_SOC_PERCENT"]),
             )
             self._battery_care_persist_episode(decision.episode)
+            # Do not start a new charge while a second reserve observation
+            # is pending after EVCC has returned authority.
+            if (getattr(self.mqtt, "evcc", None) is not None and not self._care_grid_live_active
+                    and decision.reason == "reserve_recovery_confirmation_pending"):
+                self._care_grid_shadow_decision = None
+                return
             self._care_grid_shadow_decision = decision
         except (ValueError, TypeError, OverflowError, KeyError, CareEpisodePersistenceError):
             # No shadow error can create or retain an active charge command.
@@ -1730,7 +1842,9 @@ class ZendureController:
         if target <= 0:
             # A changed device/BMS limit must not leave yesterday's Care
             # input command active. The publisher retains its own guards.
-            if self._care_grid_live_active:
+            with self.state.lock:
+                previously_charging = self.state.last_input_power > 0
+            if self._care_grid_live_active or previously_charging:
                 self._publish_signed_target(0, force_zero=True,
                                             reason="BATTERY_CARE_GRID_DEVICE_CAP_STOP")
                 with self.state.lock:
@@ -1763,7 +1877,14 @@ class ZendureController:
         care_reason = ("BATTERY_CARE_EMERGENCY" if decision.allow_emergency_cross_charge_exception
                        else "BATTERY_CARE_GRID_MAINTENANCE")
         held_http = False
-        if self._care_grid_http_continuation:
+        # The owner sync separately withdraws our previous command. Do not
+        # count the old HTTP target as accepted while a handover is pending.
+        blocked_external = self._external_veto(cfg)
+        preparing = False
+        if blocked_external:
+            sent = 0
+            self.state.add_limiter("EXTERNAL_EVCC_OVERRIDE")
+        elif self._care_grid_http_continuation:
             # Keep only the exact current accepted target. Changed limits or
             # lost qualification must not inherit the earlier intent/permit.
             with self.state.lock:
@@ -1788,7 +1909,14 @@ class ZendureController:
                     sent = target
                     held_http = True
         else:
+            before = self.state.command_last_dispatch_record
             sent = self._publish_signed_target(target, reason=care_reason)
+            if getattr(self.mqtt, "evcc", None) is not None and self._direct_http():
+                receipt = self.state.command_last_dispatch_record
+                if not receipt or receipt is before or not receipt.active_limit_accepted:
+                    # An intent or a static mode operation is not a live charge.
+                    preparing = True
+                    sent = 0
         self._care_grid_live_active = bool(sent > 0)
         with self.state.lock:
             self.state.last_input_power = max(0, int(sent))
@@ -1808,6 +1936,17 @@ class ZendureController:
             )
             self.state.last_control_action = (f"CARE_GRID_REQUEST -> {sent} W (ohne neuen Publish)"
                                               if held_http else f"CARE_GRID_REQUEST -> {sent} W")
+            if preparing:
+                self.state.control_reason = "Netzladung wartet auf bestätigte Gerätebereitschaft."
+                self.state.last_control_action = "CARE_GRID_PREPARING"
+            if blocked_external:
+                self.state.care_dispatched_stage = ""
+                self.state.care_dispatched_target_w = 0
+                self.state.control_reason = (
+                    "Notladebedarf bei EVCC-Sperre. Speicher vor Ort prüfen."
+                    if decision.allow_emergency_cross_charge_exception else
+                    "Netzpflege wartet auf Übergabe durch EVCC.")
+                self.state.last_control_action = "CARE_GRID_EXTERNAL_VETO"
             # Distinguish an issued command from an effect/readback observation.
             if sent > 0:
                 self.state.care_dispatched_stage = (
@@ -1837,9 +1976,9 @@ class ZendureController:
                     self.state.bind_grid_context(context, snap.generation)
                 self.state.sma_energy_meter_enabled = snap.enabled
                 self.state.sma_energy_meter_running = snap.running
-                self.state.sma_energy_meter_power_w = snap.last_power_w
-                self.state.sma_energy_meter_consumption_power_w = snap.last_consumption_power_w
-                self.state.sma_energy_meter_feedin_power_w = snap.last_feedin_power_w
+                self.state.sma_energy_meter_power_w = grid_power_or_none(snap.last_power_w)
+                self.state.sma_energy_meter_consumption_power_w = grid_power_or_none(snap.last_consumption_power_w)
+                self.state.sma_energy_meter_feedin_power_w = grid_power_or_none(snap.last_feedin_power_w)
                 self.state.sma_energy_meter_last_epoch = snap.last_received_epoch
                 self.state.sma_energy_meter_susy_id = snap.last_susy_id
                 self.state.sma_energy_meter_serial_number = snap.last_serial_number
@@ -1975,7 +2114,7 @@ class ZendureController:
             if source == "sma_energy_meter_udp":
                 observation = self.sma_energy_meter.read_grid_observation(cfg)
                 self.state.bind_grid_context(context, observation.generation)
-                raw = float(observation.last_power_w)
+                raw = observation.last_power_w
                 source_sample_epoch = observation.last_received_epoch
                 source_sample_monotonic = observation.last_received_monotonic
             else:
@@ -1986,10 +2125,9 @@ class ZendureController:
             if receipt_age is None:
                 raise RuntimeError("Netzleistungsdaten: ungültige monotone Empfangszeit")
             plausibility_limit = float(cfg.get("GRID_POWER_PLAUSIBILITY_MAX_ABS_W", 30000) or 30000)
-            if plausibility_limit > 0 and abs(float(raw)) > plausibility_limit:
-                raise RuntimeError(
-                    f"Netzleistungswert unplausibel: {float(raw):.1f} W überschreitet absolute Grenze {plausibility_limit:.0f} W"
-                )
+            raw = parse_grid_power(raw, maximum_abs_w=plausibility_limit)
+            # Prepare the original receipt before any filter/state mutation.
+            source_sample_epoch = float(source_sample_epoch)
             now = time.time()
             now_text = datetime.now().strftime("%H:%M:%S")
             guard = (self.sma_energy_meter.observation_guard(observation)
@@ -2004,7 +2142,7 @@ class ZendureController:
                 self.state.grid_power = smoothed
                 self.state.current_rule_deviation = round(smoothed, 1)
                 self.state.last_shelly_update_epoch = now
-                self.state.grid_power_sample_epoch = float(source_sample_epoch)
+                self.state.grid_power_sample_epoch = source_sample_epoch
                 self.state.grid_power_sample_monotonic = source_sample_monotonic
                 self.state._grid_live_admission_seen = True
                 self.state.last_shelly_update_time = now_text
@@ -2028,16 +2166,17 @@ class ZendureController:
                 self.state.grid_power_used_for_control = False
                 age = self.state.grid_observation_age()
                 self.state.grid_power_age_seconds = int(age) if age is not None else None
-                exc_text = str(exc)
-                if "unplausibel" in exc_text.lower():
+                if isinstance(exc, GridPowerRejected):
                     self.state.grid_rejected_count_since_start += 1
                     self.state.grid_last_rejected_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    self.state.grid_last_rejected_reason = "unplausibler Messwert"
-                    try:
-                        self.state.grid_last_rejected_value_w = float(raw)
-                    except Exception:
-                        self.state.grid_last_rejected_value_w = None
-                self.state.grid_power_validity_reason = exc_text if "unplausibel" in exc_text.lower() else f"{source_label} nicht aktuell"
+                    self.state.grid_last_rejected_code = exc.code
+                    self.state.grid_last_rejected_reason = (
+                        "unplausibler Messwert" if exc.code == "GRID_OUT_OF_RANGE"
+                        else "ungültiger numerischer Messwert")
+                    self.state.grid_last_rejected_value_w = exc.value_w
+                    self.state.grid_power_validity_reason = str(exc)
+                else:
+                    self.state.grid_power_validity_reason = f"{source_label} nicht aktuell"
             with self.state.lock:
                 grid_age = self.state.grid_observation_age()
             if not for_control:
@@ -2045,7 +2184,8 @@ class ZendureController:
             if cfg.get("SAFE_STATE_ON_SHELLY_ERROR", True):
                 if grid_age is None or grid_age > cfg.get(stale_timeout_key, 15):
                     self.state.add_limiter(limiter_code)
-                    self.safe_state(f"{source_label} Netzleistungsdaten nicht aktuell")
+                    self.safe_state(f"{source_label} Netzleistungsdaten nicht aktuell",
+                                    cause=SafeStateCause.GRID_STALE)
                     return False
             raise
 
@@ -2138,6 +2278,40 @@ class ZendureController:
             or not 0 <= success_age_s <= stale_after_s
         )
 
+        if self._direct_http() and (not snapshot_valid or snapshot_stale or not snapshot.latest_attempt_ok):
+            writer = self.mqtt.http_writer
+            writer.candidate = writer.withdrawal = None
+            if identity_status == "MISMATCH" or not generation_valid:
+                writer.owned_limit = writer.unconfirmed_limit = None
+        if snapshot_valid and not snapshot_stale and self._direct_http():
+            # Re-reading the worker snapshot must never grow a sequence.
+            writer = self.mqtt.http_writer
+            key = (worker_cfg.generation, snapshot.data_success_sequence)
+            previous, issue = getattr(self, "_http_worker_admission", (None, None))
+            if (not snapshot.latest_attempt_ok or
+                    previous is not None and previous[0] != worker_cfg.generation):
+                writer.candidate = writer.withdrawal = None
+            if previous is not None and previous[0] != worker_cfg.generation:
+                writer.owned_limit = writer.unconfirmed_limit = None
+            if key != previous and snapshot.latest_attempt_ok:
+                issue = None
+                from zen_http_command import ReportRejected, precheck_reason
+                try:
+                    writer.observe_worker(snapshot.successful_data, snapshot.last_success_request_started_monotonic,
+                                          snapshot.last_success_monotonic)
+                except ReportRejected as exc:
+                    issue = precheck_reason(exc)
+                self._http_worker_admission = (key, issue)
+            if not snapshot.latest_attempt_ok and writer.stop_pending:
+                issue = "REPORT_UNREACHABLE"
+            if issue and issue != "SEQUENCE_PENDING":
+                writer.candidate = writer.withdrawal = None
+            self.state.http_report_issue = issue or ""
+            self.state.http_stop_pending = writer.stop_pending
+            if not issue:
+                self.state.http_device_issue = snapshot.successful_data.http_device_issue
+            if issue:
+                snapshot_valid = False
         with self.state.lock:
             self.state.bind_command_readback_context(cfg.get("DEVICE_ID"), current_generation,
                 reject_http=not snapshot_valid)
@@ -2360,7 +2534,7 @@ class ZendureController:
                     or not isinstance(self.mqtt, MqttBridge) or worker is not self.zendure_api_worker
                     or snapshot.successful_data_config_generation != generation
                     or self.mqtt.client is not transport[0]
-                    or self.mqtt._connection_generation != transport[1]
+                    or self.mqtt.command_generation != transport[1]
                     or self.mqtt._headunit_generation != transport[2] or cfg != transport[3]
                     or self.state.command_last_accepted_dispatch is not rec):
                 # Permanently close this observation window on an observed
@@ -2368,18 +2542,20 @@ class ZendureController:
                 self._issued_http_context = None
                 previous = self.state.command_issued_http_observation or {}
                 if previous.get("event_id") == rec.event_id and previous.get("readback") == "PENDING":
-                    self.state.command_issued_http_observation = dict(previous,
-                        readback="NOT_EVALUABLE", reason="EVENT_CONTEXT_CHANGED")
+                    self.state.record_command_issued_observation(dict(previous,
+                        readback="NOT_EVALUABLE", reason="EVENT_CONTEXT_CHANGED"))
                 return
             # A local Paho acceptance can precede actual socket transmission.
             local_pending, local_completed = self.mqtt.pending_command_observation()
             if local_pending or self.state.has_unresolved_write:
                 return
-            # An incomplete local operation is not an issued active target.
+            # Qualify the actual accepted power operation, not the requested
+            # target. A preparation zero pair is NOT the future active target.
             batch = rec.desired
-            if not (rec.active_limit_accepted or (batch.intent == INTENT_NEUTRALIZE
-                    and {"input_limit", "output_limit"}.issubset(rec.accepted_fields))):
+            issued = rec.signed_issued_w
+            if issued is None:
                 return
+            preparation_zero = issued == 0 and batch.intent != INTENT_NEUTRALIZE
             started = snapshot.last_success_request_started_monotonic
             finished = snapshot.last_success_monotonic
             barrier = max(r.finished_monotonic_ns for r in rec.receipts if r.attempted) / 1e9
@@ -2391,35 +2567,41 @@ class ZendureController:
             max_age = max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
             abs_tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80))
             pct = max(0.0, float(cfg.get("COMMAND_EFFECT_TOLERANCE_PERCENT", 10) or 0.0))
-            tolerance = max(abs_tolerance, int(round(abs(batch.signed_target_w) * pct / 100.0)))
+            tolerance = max(abs_tolerance, int(round(abs(issued) * pct / 100.0)))
             core, power = self.state.qualified_http_event_evidence(cfg, snapshot, max_age, tolerance)
             if core is None:
                 return
-            readback_matches = (core["smartMode"] == 1 and core["acMode"] == batch.ac_mode
-                and core["inputLimit"] == batch.input_limit_w and core["outputLimit"] == batch.output_limit_w)
+            # Preparation has deliberately not selected the future AC mode.
+            # Observe the two zero limits in a valid mode, but do not claim
+            # the full desired state or the preparation barrier is satisfied.
+            mode_matches = (core["acMode"] in {"Input mode", "Output mode"}
+                if preparation_zero else core["acMode"] == batch.ac_mode)
+            readback_matches = (core["smartMode"] == 1 and mode_matches
+                and core["inputLimit"] == max(0, issued) and core["outputLimit"] == max(0, -issued))
             actual = None if power is None else power["signed_power_w"]
             tracking = "NOT_EVALUABLE"
             if actual is not None:
-                if batch.intent == INTENT_NEUTRALIZE:
+                if issued == 0:
                     tracking = "OBSERVED_MATCH" if power["magnitude_w"] <= abs_tolerance else "OBSERVED_DIFFERENT"
-                elif abs(batch.signed_target_w) >= max(0, int(cfg.get("COMMAND_EFFECT_MIN_TARGET_W", 120) or 120)):
-                    same_direction = (actual > 0) == (batch.signed_target_w > 0) and actual != 0
-                    tracking = "OBSERVED_MATCH" if same_direction and abs(actual - batch.signed_target_w) <= tolerance else "OBSERVED_DIFFERENT"
+                elif abs(issued) >= max(0, int(cfg.get("COMMAND_EFFECT_MIN_TARGET_W", 120) or 120)):
+                    same_direction = (actual > 0) == (issued > 0) and actual != 0
+                    tracking = "OBSERVED_MATCH" if same_direction and abs(actual - issued) <= tolerance else "OBSERVED_DIFFERENT"
             # Preserve the first matching core+tracking observation until the
             # next attempted batch. It is explicitly historical, never live.
             previous = self.state.command_issued_http_observation or {}
             if previous.get("readback") == "OBSERVED_MATCH" and previous.get("physical_tracking") == "OBSERVED_MATCH":
                 return
-            self.state.command_issued_http_observation = {
-                "event_id": rec.event_id, "attempted_target_w": batch.signed_target_w,
-                "issued_target_w": batch.signed_target_w,
-                "readback": "OBSERVED_MATCH" if readback_matches else "OBSERVED_DIFFERENT",
-                "physical_tracking": tracking, "observed_signed_w": actual,
-                "http_success_sequence": snapshot.data_success_sequence,
-                "observed_epoch": snapshot.last_success_wall_epoch,
-                "reason": "POST_DISPATCH_HTTP_OBSERVATION", "device_ack": False,
-                "historical_observation": True,
-            }
+            self.state.record_command_issued_observation(dict(previous,
+                readback="OBSERVED_MATCH" if readback_matches else "OBSERVED_DIFFERENT",
+                physical_tracking=tracking, observed_signed_w=actual,
+                observed_magnitude_w=None if power is None else power["magnitude_w"],
+                readback_smart_mode=core["smartMode"], readback_ac_mode=core["acMode"],
+                readback_input_limit_w=core["inputLimit"], readback_output_limit_w=core["outputLimit"],
+                report_started_monotonic=started, report_finished_monotonic=finished,
+                observation_barrier_monotonic=barrier,
+                http_success_sequence=snapshot.data_success_sequence,
+                observed_epoch=snapshot.last_success_wall_epoch,
+                reason="POST_DISPATCH_HTTP_OBSERVATION"))
 
     def _reselect_admitted_http_headunit(self, cfg, snapshot, generation, eligible, emit):
         """Re-evaluate selection, not report admission. Never refresh old evidence.
@@ -2690,6 +2872,7 @@ class ZendureController:
             "active": True,
             "limited": int(corrected) != original,
             "blocked": bool(blocked),
+            "primary_charge_w": max(0, int(round(second_power))),
             "reason": "Cross-Charge-Schutz: " + phrase,
             "direction": direction,
         })
@@ -2708,6 +2891,8 @@ class ZendureController:
 
     def _mark_active_command_mqtt_uncertain(self, signed_target_w: int, status: str, live_confirmed: bool) -> None:
         if int(signed_target_w or 0) == 0:
+            return
+        if self.state.command_transport == "HTTP":
             return
         if not self._zendure_mqtt_uncertain_for_active_command(status, live_confirmed):
             return
@@ -2859,6 +3044,60 @@ class ZendureController:
             return int(snapshot.get("input_limit_w") or 0) == 0 and int(snapshot.get("output_limit_w") or 0) == 0
         return False
 
+    def _isolated_active_limit_wait_reason(
+        self, snapshot: Dict[str, Any], batch: DesiredCommandBatch, cfg: Dict[str, Any],
+    ) -> Optional[str]:
+        """Preserve current permissible flow during isolated dynamic uncertainty.
+
+        This is NOT a positive-write authorization. Only an isolated conflict
+        or an expired, previously bound selected receipt qualifies. A missing,
+        retained-only or unbound active receipt is not a stale bound receipt.
+        All static safety properties and independent AC flow must be current.
+        """
+        if batch.intent not in {INTENT_CHARGE, INTENT_DISCHARGE} or snapshot.get("complete"):
+            return None
+        charge = batch.intent == INTENT_CHARGE
+        active, counter = ("inputLimit", "outputLimit") if charge else ("outputLimit", "inputLimit")
+        qualification = snapshot.get("selected_core_qualification", {})
+        counter_value = snapshot.get("output_limit_w" if charge else "input_limit_w")
+        active_qualification = qualification.get(active)
+        if active_qualification == "CONFLICT":
+            reason = "CONFLICT"
+        elif active_qualification == "NOT_CURRENT_OR_UNBOUND":
+            # selected_age() already binds the exact receipt to its current
+            # device/source/generation and rejects retained/invalid evidence.
+            # Do not use the age of a different (or merely cached) value.
+            age = snapshot.get("selected_observations", {}).get(active, {}).get("age_s")
+            max_age = max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
+            if age is None or not age > max_age:
+                return None
+            reason = "STALE"
+        else:
+            return None
+        if (any(qualification.get(key) != "CURRENT" for key in ("smartMode", "acMode", counter))
+                or not snapshot.get("flash_protection_active")
+                or snapshot.get("smart_mode") != 1 or snapshot.get("ac_mode") != batch.ac_mode
+                or type(counter_value) is not int or counter_value != 0):
+            return None
+        with self.state.lock:
+            if (self.state.has_unresolved_write or self.state.command_neutralization_active
+                    or self.state.command_not_effective_active or not self.state._power_live_admission_seen):
+                return None
+            age = self.state.selected_ac_power_age(now_epoch=time.time(), now_monotonic=time.monotonic())
+            if age is None or not 0 <= age <= 15:
+                return None
+            observation = self._command_power_observation(time.time(), cfg)
+        actual = observation["signed"]
+        if (not observation["valid"] or observation["source"] != "independent_observation"
+                or observation["confidence"] not in {"HIGH", "MEDIUM"} or actual is None):
+            return None
+        # Never preserve an observed flow exceeding the current authorised
+        # request or device/config cap. A lower required target is not jitter.
+        if (0 < actual * (1 if charge else -1) <= abs(batch.signed_target_w)
+                and self._clamp_signed_target_to_device_limits(actual, cfg) == actual):
+            return reason
+        return None
+
     def _mark_command_state_waiting(self, batch: DesiredCommandBatch, event: str, fields: Tuple[str, ...]) -> None:
         with self.state.lock:
             self.state.command_lifecycle_state = "COMMAND_STATE_VERIFYING"
@@ -2997,10 +3236,13 @@ class ZendureController:
             self.state.add_event(mismatch_resolution_event)
 
     def _set_command_state_gate(self, gate_state: str, *, retry_s: int = 0, now: Optional[float] = None) -> None:
-        epoch = time.time() if now is None else float(now)
+        # ``now`` remains the callers' wall-clock timestamp. Retry duration
+        # is exclusively process-local and cannot inherit an old session.
+        last = self._command_state_verification_monotonic
         remaining = 0.0
-        if retry_s > 0 and self._command_state_verification_epoch > 0:
-            remaining = max(0.0, float(retry_s) - (epoch - self._command_state_verification_epoch))
+        if retry_s > 0 and last is not None:
+            elapsed = max(0.0, time.monotonic() - last)
+            remaining = max(0.0, float(retry_s) - elapsed)
         with self.state.lock:
             self.state.command_state_gate_state = str(gate_state)
             self.state.command_state_retry_remaining_s = round(remaining, 1)
@@ -3009,13 +3251,15 @@ class ZendureController:
         # Exact watt changes are deliberately excluded. A cloud-driven sequence
         # +1800 -> +2100 -> +1950 W remains one CHARGE gate episode.
         signature = f"{phase}|{intent}"
+        mono = time.monotonic()
+        last = self._command_state_verification_monotonic
         allowed = bool(
             self._command_state_verification_signature != signature
-            or (now - self._command_state_verification_epoch) >= retry_s
+            or (last is not None and mono - last >= retry_s)
         )
         if allowed:
             self._command_state_verification_signature = signature
-            self._command_state_verification_epoch = now
+            self._command_state_verification_monotonic = mono
         return allowed
 
     def _initialize_unresolved_history(self) -> None:
@@ -3073,6 +3317,29 @@ class ZendureController:
             self.state.command_unresolved_write_history = history
             self.state.command_unresolved_persistence = disposition
         self._mark_unresolved_write()
+        if self._direct_http():
+            self._sync_stop_incident(startup=True)
+
+    def _sync_stop_incident(self, *, startup=False):
+        """One durable transition per incident. Never import an old write permit."""
+        journal = self._unresolved_incident_journal
+        writer = self.mqtt.http_writer
+        if journal is None or not self.state.instance_owner_active:
+            return
+        saved = getattr(self, "_stop_incident_open", False)
+        if not startup and saved == writer.stop_pending:
+            return
+        try:
+            if startup:
+                writer.stop_pending = journal.http_stop_incident(writer.identity["sn"])
+            else:
+                journal.http_stop_incident(writer.identity["sn"], writer.stop_pending)
+            self._stop_incident_open = writer.stop_pending
+            self.state.http_stop_pending = writer.stop_pending
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self.log(f"[HTTP_STOP] Journal nicht verfügbar: {type(exc).__name__}")
+            writer.stop_pending = self.state.http_stop_pending = True
+            self._stop_incident_open = None
 
     def _arm_command_session(self, cfg) -> bool:
         """Owner pre-attempt persistence; never manufacture a receipt or permit."""
@@ -3100,7 +3367,7 @@ class ZendureController:
             return
         with self.state.lock:
             pending = self.state.command_unresolved_write
-            complete = (not self.state.command_continuity_arm_failed and
+            complete = (not self.state.http_stop_pending and not self.state.command_continuity_arm_failed and
                         not self._http_zero_budget_dirty and
                         (pending is None or pending is self._last_persisted_unresolved))
         if complete:
@@ -3154,6 +3421,14 @@ class ZendureController:
             # write. Do not label that newer incident snapshot as persisted.
             self.state.command_unresolved_persistence = (disposition if disposition == "DEGRADED"
                 or self.state.command_unresolved_write is pending else "PENDING_OWNER_PERSISTENCE")
+
+    def _direct_http(self):
+        return (self.state.command_transport == "HTTP" and self.state.instance_owner_active
+                and isinstance(self.mqtt, MqttBridge) and self.mqtt.http_writer is not None)
+
+    def _writer_connected(self):
+        return self._direct_http() or (self.state.command_transport == "MQTT"
+            and self.state.mqtt_connected and not self.state.mqtt_local_transport_unavailable)
 
     def _reconcile_pending_command_transport(self):
         if isinstance(self.mqtt, MqttBridge):
@@ -3274,14 +3549,13 @@ class ZendureController:
     def _recover_unresolved_write(self, cfg: Dict[str, Any]) -> None:
         """Use only the existing safety-zero path, never replay a nonzero intent.
 
-        Even an observed neutral state does not clear an ambiguous write. The
-        eventual device-specific completion/abort contract and persistent
-        incident handoff remain separate P0 requirements.
+        A single reading cannot resume power. AUTO recovery is evaluated
+        separately at the start of the next cycle.
         """
         with self.state.lock:
             pending = self.state.command_unresolved_write
             history = self.state.command_unresolved_write_history
-            connected = self.state.mqtt_connected
+            connected = self._writer_connected()
         self._mark_unresolved_write()
         if pending is None and history is None:
             return
@@ -3309,12 +3583,216 @@ class ZendureController:
                 and r.field in {"input_limit", "output_limit"} and r.value == 0} == {
                     "input_limit", "output_limit"}
 
+    def _dispatch_soc_boundary(self, current_cfg, signed, batch):
+        """One effective limit for both telemetry and final device report."""
+        manual_mode = current_cfg.get("MANUAL_MODE", "AUTO")
+        if signed > 0:
+            boundary = int(current_cfg.get("MAX_SOC_PERCENT", 100))
+            if manual_mode == "FIXED_CHARGE":
+                boundary = min(boundary, int(current_cfg.get("MANUAL_FIXED_CHARGE_TARGET_SOC", boundary)))
+            elif (getattr(self.mqtt, "evcc", None) is not None and
+                  batch.reason.removeprefix("DEVICE_CAP_REVALIDATED:") in
+                  ("BATTERY_CARE_EMERGENCY", "BATTERY_CARE_GRID_MAINTENANCE")):
+                reserve = self._care_grid_episode.target_reserve_soc
+                boundary = min(boundary, reserve if type(reserve) is int else 0)
+        else:
+            boundary = int(current_cfg.get("MIN_SOC_PERCENT", 15))
+            if manual_mode == "FIXED_DISCHARGE":
+                boundary = max(boundary, int(current_cfg.get("MANUAL_FIXED_DISCHARGE_TARGET_SOC", boundary)))
+            elif manual_mode == "AUTO":
+                boundary = self._effective_auto_min_soc(current_cfg)
+                if batch.reason.removeprefix("DEVICE_CAP_REVALIDATED:") == "NIGHT_DISCHARGE":
+                    stop_soc = self._effective_night_stop_soc(current_cfg)
+                    if stop_soc is not None:
+                        boundary = max(boundary, stop_soc)
+        return boundary
+
+    def _required_reduction(self, cfg, signed):
+        charge = signed > 0
+        snapshot = self._command_state_snapshot(cfg)
+        current = snapshot.get("input_limit_w" if charge else "output_limit_w")
+        if type(current) is not int or current <= abs(signed):
+            return False
+        return abs(self._clamp_signed_target_to_device_limits(current if charge else -current, cfg)) < current
+
+    def _send_command_field(self, attempt, batch, field, value, forced, attempt_preflight):
+        """Apply the last device and ownership checks before each individual write."""
+        transport_context, dispatch_sequence_id, receipts, published = attempt
+        # Real bridge always supplies explicit RC-based outcomes. Only
+        # historical in-process test doubles use the old bool setters.
+        if isinstance(self.mqtt, MqttBridge):
+            if field in {"input_limit", "output_limit"} and int(value) > 0:
+                current_cfg = self.config_manager.get() if self.config_manager is not None else {}
+                signed = int(value) if field == "input_limit" else -int(value)
+                if self._clamp_signed_target_to_device_limits(signed, current_cfg) != signed:
+                    # Cap changed during the non-atomic sequence. Do not send
+                    # this active limit. Subsequent cycle evaluates current
+                    # demand and safe neutralization, not this old target.
+                    now_ns = time.monotonic_ns()
+                    receipts.append(CommandPublishReceipt(field, value, LOCAL_REJECTED, False, None,
+                        now_ns, now_ns, transport_context[1], transport_context[2], dispatch_sequence_id))
+                    self.state.add_limiter("DEVICE_CAP_CHANGED_BEFORE_DISPATCH")
+                    return False
+                prior_preflight = attempt_preflight
+
+                def active_state_allows_dispatch():
+                    current_cfg = self.config_manager.get() if self.config_manager is not None else {}
+                    if self._clamp_signed_target_to_device_limits(signed, current_cfg) != signed:
+                        self.state.add_limiter("DEVICE_CAP_CHANGED_BEFORE_DISPATCH")
+                        return False
+                    snapshot = self._command_state_snapshot(current_cfg)
+                    if (not snapshot.get("flash_protection_active")
+                            or not self._command_static_invariants_match(snapshot, batch)):
+                        self.state.add_limiter("COMMAND_STATIC_STATE_CHANGED_BEFORE_DISPATCH")
+                        return False
+                    # Use the current selected SOC, not the cycle's earlier
+                    # value. A durable marker can outlive a hard limit or
+                    # the active fixed-mode target. Do not replay that intent.
+                    with self.state.lock:
+                        soc = self.state.battery_soc
+                        soc_fresh = self.soc_is_fresh(current_cfg)
+                    if not soc_fresh or soc is None:
+                        self.state.add_limiter("SOC_STALE")
+                        return False
+                    boundary = self._dispatch_soc_boundary(current_cfg, signed, batch)
+                    allowed = soc < boundary if signed > 0 else soc > boundary
+                    if not allowed:
+                        self.state.add_limiter("SOC_LIMIT_CHANGED_BEFORE_DISPATCH")
+                        return False
+                    return True
+
+                def active_preflight():
+                    # The durable owner marker and optional retry budget
+                    # reservation can block. Recheck after each boundary.
+                    if not active_state_allows_dispatch():
+                        return False
+                    if prior_preflight is None:
+                        return True
+                    return prior_preflight() and active_state_allows_dispatch()
+
+                attempt_preflight = active_preflight
+                forced = forced or self._required_reduction(current_cfg, signed)
+            preflight_args = {} if attempt_preflight is None else {"attempt_preflight": attempt_preflight}
+            if (self.mqtt.http_writer is not None and field in {"input_limit", "output_limit"}
+                    and int(value) > 0):
+                preflight_args["soc_boundary"] = self._dispatch_soc_boundary(current_cfg, signed, batch)
+            receipt = self._timed_mqtt_setter(
+                self.mqtt.publish_command_receipt, field, value, force=forced,
+                expected_context=transport_context, dispatch_sequence_id=dispatch_sequence_id, **preflight_args)
+            receipts.append(receipt)
+            with self.state.lock:
+                old_unresolved = self.state.command_unresolved_write
+                self.state.command_unresolved_write = UnresolvedCommandWrites.observe(old_unresolved, receipt,
+                    self._unresolved_write_binding(transport_context[3]))
+                new_unresolved = self.state.command_unresolved_write
+            if (new_unresolved is not None and field in {"input_limit", "output_limit"}
+                    and value == 0 and receipt.attempted):
+                self._unresolved_zero_last_attempt_monotonic = receipt.finished_monotonic_ns / 1e9
+            if new_unresolved is not old_unresolved:
+                self._persist_unresolved_transition(new_unresolved)
+                if old_unresolved is None and self._direct_http() and transport_context[3].get("MANUAL_MODE") == "AUTO":
+                    self._auto_incident = (new_unresolved, self.mqtt.http_writer,
+                                           self.zendure_api_worker, self.state._command_http_generation)
+                    self._auto_window = None
+            if old_unresolved is None and new_unresolved is not None:
+                self.state.add_event("Gerätekommando ungeklärt: aktive Steuerung bis zur sicheren Klärung gesperrt.")
+            accepted = receipt.accepted
+        else:
+            accepted = getattr(self, "_mqtt_set_" + field)(value, force=forced)
+        if accepted:
+            published.append(field)
+        return accepted
+
+    def _record_command_attempt(self, attempt, batch, worker, http_generation, publish_kind, event, forced):
+        """Keep the per-write receipts and aggregate observation on one attempt."""
+        transport_context, dispatch_sequence_id, receipts, published = attempt
+        if receipts and any(r.failed for r in receipts):
+            unknown = any(r.status == "OUTCOME_UNKNOWN" for r in receipts)
+            event = ("COMMAND_BATCH_PARTIAL_UNKNOWN" if published and unknown else
+                     "COMMAND_BATCH_PARTIAL" if published else
+                     "COMMAND_BATCH_OUTCOME_UNKNOWN" if unknown else "COMMAND_BATCH_REJECTED")
+        # Hold the state lock across legacy event identity and immutable
+        # operation record publication; status cannot observe half a batch.
+        with self.state.lock:
+            self._record_desired_command_batch(batch, tuple(published), forced=forced,
+                                               publish_event=event)
+            if receipts:
+                rec = BatchDispatchRecord(batch, publish_kind,
+                    self.state.command_publish_event_id if published else None,
+                    tuple(receipts), dispatch_sequence_id)
+                self.state.command_last_dispatch_record = rec
+                self.state.capture_command_dispatch(rec)
+                # Bind to this exact record, including losses observed by
+                # the network callback before event registration.
+                self.mqtt.bind_pending_batch_event(rec)
+                attempts = [r.finished_monotonic_ns / 1e9 for r in receipts if r.attempted
+                            and (getattr(self, "_preparation_pending", False)
+                                 or (batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE}
+                                     and (r.field in {"smart_mode", "ac_mode"} or r.value == 0)))]
+                if attempts and not rec.active_limit_accepted:
+                    self._preparation_pending = True
+                    self._preparation_barrier = max(attempts)
+                    self._preparation_neutral_first = None
+                    self._preparation_neutral_last = None
+                    self._preparation_receipt_context = None
+                outstanding, completed = self.mqtt.pending_command_observation()
+                if (batch.intent == INTENT_NEUTRALIZE and (outstanding or (
+                        completed is not None and any(r.attempted and
+                            completed >= r.started_monotonic_ns / 1e9 for r in receipts)))):
+                    self._preparation_pending = True
+                    self._preparation_mode_sent = None
+                    self._preparation_neutral_first = None
+                    self._preparation_neutral_last = None
+                    self._preparation_receipt_context = None
+                if rec.active_limit_accepted:
+                    self._preparation_last_active_mode = batch.ac_mode
+                    active_field = "input_limit" if batch.intent == INTENT_CHARGE else "output_limit"
+                    active_receipt = next(r for r in rec.receipts if r.field == active_field
+                        and r.accepted and type(r.value) is int and r.value == abs(batch.signed_target_w))
+                    self._last_active_dispatch_for_fence = (
+                        active_receipt, self._unresolved_write_binding(transport_context[3]), rec.event_id)
+                if published:
+                    self.state.command_last_accepted_dispatch = rec
+                if any(r.attempted for r in receipts):
+                    issued = rec.signed_issued_w
+                    power_issued = issued is not None
+                    evaluable = power_issued and worker is not None and http_generation is not None
+                    previous_observation = self.state.command_issued_http_observation or {}
+                    if previous_observation.get("readback") == "PENDING":
+                        self.state.record_command_issued_observation(dict(previous_observation,
+                            readback="NOT_EVALUABLE", reason="SUPERSEDED_BY_ATTEMPT"))
+                    self._issued_http_context = (rec, transport_context, worker, http_generation) if evaluable else None
+                    self.state.record_command_issued_observation({
+                        "event_id": rec.event_id, "dispatch_sequence_id": dispatch_sequence_id,
+                        "connection_generation": transport_context[1], "headunit_generation": transport_context[2],
+                        "http_generation": http_generation,
+                        "dispatch_finished_monotonic_ns": max(r.finished_monotonic_ns for r in receipts if r.attempted),
+                        "attempted_target_w": batch.signed_target_w, "issued_target_w": issued,
+                        "readback_scope": ("NEUTRALIZATION_LIMITS_ONLY" if issued == 0 and batch.intent != INTENT_NEUTRALIZE
+                                           else "FULL_ISSUED_STATE" if power_issued else "NONE"),
+                        "readback": "PENDING" if evaluable else "NOT_EVALUABLE",
+                        "physical_tracking": "NOT_EVALUABLE",
+                        "reason": ("AWAITING_POST_DISPATCH_REPORT" if evaluable else
+                                   "HTTP_NOT_AVAILABLE" if power_issued else "LOCAL_DISPATCH_NOT_COMPLETE"),
+                        "device_ack": False, "historical_observation": True,
+                    })
+        # A concurrent worker GET may predate the final validation GET. Never
+        # promote that old report or the writer's readback to a power sample.
+        if (isinstance(worker, ZendureLocalApiWorker) and self._direct_http()
+                and any(r.attempted for r in receipts)):
+            worker.refresh_after_write()
+        self._mark_unresolved_write()
+        return event
+
     def _publish_command_batch(
         self,
         batch: DesiredCommandBatch,
         *,
         force: bool = False,
         publish_kind: str = "normal",
+        required_context=None,
+        active_retry_check=None,
+        strict_active_retry=False,
     ) -> Tuple[str, ...]:
         """Publish the minimum safe Zendure command set (RC13 contract).
 
@@ -3329,6 +3807,13 @@ class ZendureController:
         self._reconcile_pending_command_transport()
         with self.state.lock:
             unresolved = self.state.has_unresolved_write
+        if (batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE} and self._direct_http()
+                and self.state.http_device_issue and not unresolved):
+            self.state.add_limiter("HTTP_DEVICE_GUARD")
+            return tuple()
+        if batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE} and self._external_veto(cfg):
+            self.state.add_limiter("EXTERNAL_EVCC_OVERRIDE")
+            return tuple()
         if unresolved and batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE}:
             # Keep current intent separate from the safety zero operation. No
             # active publish (including resync) can bypass this common gate.
@@ -3340,6 +3825,8 @@ class ZendureController:
         if batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE}:
             bounded = self._clamp_signed_target_to_device_limits(batch.signed_target_w, cfg)
             if bounded != batch.signed_target_w:
+                if strict_active_retry and bounded != 0:
+                    return tuple()
                 batch = self._new_command_batch(bounded,
                     reason="DEVICE_CAP_REVALIDATED:" + batch.reason,
                     explicit_neutralize=bounded == 0, safety_relevant=bounded == 0)
@@ -3369,115 +3856,22 @@ class ZendureController:
         self._command_dispatch_sequence_id += 1
         dispatch_sequence_id = self._command_dispatch_sequence_id
         transport_context = self.mqtt.command_context() if isinstance(self.mqtt, MqttBridge) else None
+        if required_context is not None and (transport_context != required_context
+                or cfg != required_context[3] or unresolved or local_pending
+                or batch.intent != INTENT_NEUTRALIZE):
+            return tuple()
         # Observe the HTTP generation at dispatch, never infer it from a later
         # report. This private reference is bounded to one attempted batch.
         worker = self.zendure_api_worker
         http_generation = worker.config_generation if worker is not None else None
 
+        attempt = _DispatchAttempt(transport_context, dispatch_sequence_id, receipts, published)
+
         def send(field, value, *, forced, attempt_preflight=None):
-            # Real bridge always supplies explicit RC-based outcomes. Only
-            # historical in-process test doubles use the old bool setters.
-            if isinstance(self.mqtt, MqttBridge):
-                if field in {"input_limit", "output_limit"} and int(value) > 0:
-                    current_cfg = self.config_manager.get() if self.config_manager is not None else {}
-                    signed = int(value) if field == "input_limit" else -int(value)
-                    if self._clamp_signed_target_to_device_limits(signed, current_cfg) != signed:
-                        # Cap changed during the non-atomic sequence. Do not send
-                        # this active limit. Subsequent cycle evaluates current
-                        # demand and safe neutralization, not this old target.
-                        now_ns = time.monotonic_ns()
-                        receipts.append(CommandPublishReceipt(field, value, LOCAL_REJECTED, False, None,
-                            now_ns, now_ns, transport_context[1], transport_context[2], dispatch_sequence_id))
-                        self.state.add_limiter("DEVICE_CAP_CHANGED_BEFORE_DISPATCH")
-                        return False
-                preflight_args = {} if attempt_preflight is None else {"attempt_preflight": attempt_preflight}
-                receipt = self._timed_mqtt_setter(
-                    self.mqtt.publish_command_receipt, field, value, force=forced,
-                    expected_context=transport_context, dispatch_sequence_id=dispatch_sequence_id, **preflight_args)
-                receipts.append(receipt)
-                with self.state.lock:
-                    old_unresolved = self.state.command_unresolved_write
-                    self.state.command_unresolved_write = UnresolvedCommandWrites.observe(old_unresolved, receipt,
-                        self._unresolved_write_binding(transport_context[3]))
-                    new_unresolved = self.state.command_unresolved_write
-                if (new_unresolved is not None and field in {"input_limit", "output_limit"}
-                        and value == 0 and receipt.attempted):
-                    self._unresolved_zero_last_attempt_monotonic = receipt.finished_monotonic_ns / 1e9
-                if new_unresolved is not old_unresolved:
-                    self._persist_unresolved_transition(new_unresolved)
-                if old_unresolved is None and new_unresolved is not None:
-                    self.state.add_event("Gerätekommando ungeklärt: aktive Steuerung bis zur sicheren Klärung gesperrt.")
-                accepted = receipt.accepted
-            else:
-                accepted = getattr(self, "_mqtt_set_" + field)(value, force=forced)
-            if accepted:
-                published.append(field)
-            return accepted
+            return self._send_command_field(attempt, batch, field, value, forced, attempt_preflight)
 
         def record(event, *, forced):
-            if receipts and any(r.failed for r in receipts):
-                unknown = any(r.status == "OUTCOME_UNKNOWN" for r in receipts)
-                event = ("COMMAND_BATCH_PARTIAL_UNKNOWN" if published and unknown else
-                         "COMMAND_BATCH_PARTIAL" if published else
-                         "COMMAND_BATCH_OUTCOME_UNKNOWN" if unknown else "COMMAND_BATCH_REJECTED")
-            # Hold the state lock across legacy event identity and immutable
-            # operation record publication; status cannot observe half a batch.
-            with self.state.lock:
-                self._record_desired_command_batch(batch, tuple(published), forced=forced,
-                                                   publish_event=event)
-                if receipts:
-                    rec = BatchDispatchRecord(batch, publish_kind,
-                        self.state.command_publish_event_id if published else None,
-                        tuple(receipts), dispatch_sequence_id)
-                    self.state.command_last_dispatch_record = rec
-                    # Bind to this exact record, including losses observed by
-                    # the network callback before event registration.
-                    self.mqtt.bind_pending_batch_event(rec)
-                    attempts = [r.finished_monotonic_ns / 1e9 for r in receipts if r.attempted
-                                and (getattr(self, "_preparation_pending", False)
-                                     or (batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE}
-                                         and (r.field in {"smart_mode", "ac_mode"} or r.value == 0)))]
-                    if attempts and not rec.active_limit_accepted:
-                        self._preparation_pending = True
-                        self._preparation_barrier = max(attempts)
-                        self._preparation_neutral_first = None
-                        self._preparation_neutral_last = None
-                        self._preparation_receipt_context = None
-                    outstanding, completed = self.mqtt.pending_command_observation()
-                    if (batch.intent == INTENT_NEUTRALIZE and (outstanding or (
-                            completed is not None and any(r.attempted and
-                                completed >= r.started_monotonic_ns / 1e9 for r in receipts)))):
-                        self._preparation_pending = True
-                        self._preparation_mode_sent = None
-                        self._preparation_neutral_first = None
-                        self._preparation_neutral_last = None
-                        self._preparation_receipt_context = None
-                    if rec.active_limit_accepted:
-                        self._preparation_last_active_mode = batch.ac_mode
-                        active_field = "input_limit" if batch.intent == INTENT_CHARGE else "output_limit"
-                        active_receipt = next(r for r in rec.receipts if r.field == active_field
-                            and r.accepted and type(r.value) is int and r.value == abs(batch.signed_target_w))
-                        self._last_active_dispatch_for_fence = (
-                            active_receipt, self._unresolved_write_binding(transport_context[3]), rec.event_id)
-                    if published:
-                        self.state.command_last_accepted_dispatch = rec
-                    if any(r.attempted for r in receipts):
-                        power_issued = rec.status == "LOCAL_ACCEPTED" and (
-                            rec.active_limit_accepted or (batch.intent == INTENT_NEUTRALIZE
-                            and {"input_limit", "output_limit"}.issubset(rec.accepted_fields)))
-                        evaluable = power_issued and worker is not None and http_generation is not None
-                        self._issued_http_context = (rec, transport_context, worker, http_generation) if evaluable else None
-                        self.state.command_issued_http_observation = {
-                            "event_id": rec.event_id, "attempted_target_w": batch.signed_target_w,
-                            "issued_target_w": batch.signed_target_w if power_issued else None,
-                            "readback": "PENDING" if evaluable else "NOT_EVALUABLE",
-                            "physical_tracking": "NOT_EVALUABLE",
-                            "reason": ("AWAITING_POST_DISPATCH_REPORT" if evaluable else
-                                       "HTTP_NOT_AVAILABLE" if power_issued else "LOCAL_DISPATCH_NOT_COMPLETE"),
-                            "device_ack": False, "historical_observation": True,
-                        }
-            self._mark_unresolved_write()
-            return event
+            return self._record_command_attempt(attempt, batch, worker, http_generation, publish_kind, event, forced)
 
         # Compatibility path for historical test doubles only.
         if not smart_supported:
@@ -3523,6 +3917,14 @@ class ZendureController:
         complete = bool(snapshot.get("complete"))
         state_matches = self._command_state_matches_batch(snapshot, batch)
         static_matches = self._command_static_invariants_match(snapshot, batch)
+        if required_context is not None and not (flash_active and complete and state_matches):
+            return tuple()
+        # A nonzero HTTP retry grants one active-limit operation only. It
+        # cannot open static preparation or acquire another write authority.
+        if (strict_active_retry and batch.intent in {INTENT_CHARGE, INTENT_DISCHARGE}
+                and (local_pending or not flash_active or not static_matches
+                     or active_retry_check is None or not active_retry_check(batch))):
+            return tuple()
 
         def publish_full_state(*, include_smart: bool, event: str, include_ac_mode: bool = True) -> Tuple[str, ...]:
             if include_smart:
@@ -3549,6 +3951,24 @@ class ZendureController:
         # Safety neutralisation is the only write path allowed before fresh flash
         # protection. It is strictly rate-limited and never changes off-grid mode.
         if batch.intent == INTENT_NEUTRALIZE:
+            if self._direct_http():
+                external = self._observe_external_stop(cfg, batch)
+                if self.mqtt.http_writer.stop_pending:
+                    self._set_command_state_gate(COMMAND_GATE_SAFETY_NEUTRALIZATION, now=now)
+                    field = self._owned_stop_field(cfg, transport_context, unresolved, local_pending)
+                    if field is None:
+                        return self._wait_for_stop(batch)
+                    publish_kind = "http_counter_stop"
+                    send(field, 0, forced=True)
+                    record("HTTP_COUNTER_STOP", forced=True)
+                    return tuple(published)
+                if external:
+                    return self._wait_for_stop(batch)
+            if unresolved and self._only_smart_unknown(cfg):
+                self._record_desired_command_batch(batch, tuple(), forced=False,
+                                                   publish_event="COMMAND_STATE_WAITING")
+                self._mark_unresolved_write()
+                return tuple()
             if unresolved:
                 self._ensure_command_lifecycle_attrs()
                 mono = time.monotonic()
@@ -3558,7 +3978,7 @@ class ZendureController:
                     self._mark_unresolved_write()
                     return tuple()
                 with self.state.lock:
-                    connected = self.state.mqtt_connected
+                    connected = self._writer_connected()
                     pending = self.state.command_unresolved_write
                     history = self.state.command_unresolved_write_history
                 if (not connected or transport_context is None or transport_context[3] != cfg
@@ -3585,10 +4005,16 @@ class ZendureController:
                 self._record_desired_command_batch(batch, tuple(), forced=False,
                     publish_event="COMMAND_STATE_WAITING")
                 return tuple()
+            if state_matches and self._last_active_dispatch_for_fence is not None:
+                # A pre-command zero cannot cancel the first safety reduction.
+                active = self._last_active_dispatch_for_fence[0]
+                barrier = active.finished_monotonic_ns / 1e9
+                tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80))
+                state_matches = self._post_operation_neutral_group(cfg, barrier, tolerance) is not None
             if state_matches and not pending_nonzero and publish_kind not in {"resync", "late_effect_guard", "late_effect_guard_resync"}:
                 self._set_command_state_gate(COMMAND_GATE_READY, now=now)
                 self._command_state_verification_signature = ""
-                self._command_state_verification_epoch = 0.0
+                self._command_state_verification_monotonic = None
                 self._record_desired_command_batch(
                     batch, tuple(), forced=False,
                     publish_event="NEUTRALIZATION_REASON_UPDATED" if previous and previous.intent == INTENT_NEUTRALIZE and previous.reason != batch.reason else "COMMAND_BATCH_DEDUPED",
@@ -3609,7 +4035,7 @@ class ZendureController:
                 else "FULL_STATE_NEUTRALIZATION_SENT"
             )
             result = publish_full_state(
-                include_smart=not flash_active,
+                include_smart=not flash_active and not isinstance(self.mqtt, MqttBridge),
                 include_ac_mode=(not isinstance(self.mqtt, MqttBridge)
                                  and publish_kind not in {"late_effect_guard", "late_effect_guard_resync"}),
                 event=event,
@@ -3639,8 +4065,17 @@ class ZendureController:
         # may unlock active limits, including force/resync paths.
         if not flash_active:
             phase = COMMAND_GATE_WAIT_SMART_MODE
-            can_retry = self._gate_retry_allowed(phase, batch.intent, retry_s=smart_retry_s, now=now)
-            if can_retry:
+            if self._direct_http():
+                reserve = self._smart_reservation(cfg, batch, smart_retry_s)
+                if reserve and not local_pending:
+                    preflight, cancel = reserve
+                    send("smart_mode", True, forced=True, attempt_preflight=preflight)
+                    if receipts:
+                        cancel(receipts[-1], dispatch_sequence_id)
+            elif not isinstance(self.mqtt, MqttBridge) and self._gate_retry_allowed(
+                    phase, batch.intent, retry_s=smart_retry_s, now=now):
+                # Isolated legacy adapters only. MQTT lacks the bound final
+                # device report needed to authorize the one-shot operation.
                 send("smart_mode", True, forced=True)
             self._set_command_state_gate(phase, retry_s=smart_retry_s, now=now)
             event = "SMART_MODE_ENABLE_SENT" if published else "COMMAND_STATE_WAITING"
@@ -3664,6 +4099,65 @@ class ZendureController:
                 self._preparation_neutral_last = None
                 self._preparation_receipt_context = None
                 self._preparation_mode_sent = None
+            # A change of only the current fixed-power setting to a higher
+            # value is not a new device/session or direction transition. It
+            # cannot authorize a write: only the no-write wait below may use
+            # this relation, and all current safety/readback/power checks still
+            # apply. Reductions or any other config change remain strict.
+            wait_context_matches = self._preparation_context in (None, context)
+            if (not self._preparation_pending and not wait_context_matches
+                    and transport_context is not None):
+                old_transport, old_worker, old_http_generation = self._preparation_context
+                fixed_mode, power_key = (
+                    ("FIXED_CHARGE", "MANUAL_FIXED_CHARGE_POWER_W")
+                    if batch.intent == INTENT_CHARGE else
+                    ("FIXED_DISCHARGE", "MANUAL_FIXED_DISCHARGE_POWER_W"))
+                if (old_transport is not None and old_transport[:3] == transport_context[:3]
+                        and old_worker is worker and old_http_generation == http_generation
+                        and manual == fixed_mode):
+                    old_cfg = old_transport[3]
+                    old_power, new_power = old_cfg.get(power_key), cfg.get(power_key)
+                    wait_context_matches = bool(
+                        type(old_power) is int and type(new_power) is int
+                        and 0 < old_power < new_power
+                        and dict(old_cfg, **{power_key: new_power}) == cfg)
+            # Uncertainty confined to the volatile active register must not
+            # manufacture a direction-change episode. Preserve qualified,
+            # already permissible physical flow, but do not write until the
+            # original complete-state gate is satisfied. Genuine preparation,
+            # unresolved/transition operations and safety zero retain priority.
+            if (not self._preparation_pending and not pending_transition
+                    and wait_context_matches
+                    and self._preparation_last_active_mode in (None, batch.ac_mode)
+                    and (previous is None or previous.intent == batch.intent)
+                    # A retry cannot turn incomplete dynamic readback into
+                    # evidence of a required direction change. It is consumed
+                    # by the current cycle without sending or replaying it.
+                    and publish_kind in {"normal", "resync"}
+                    and transport_context is not None and transport_context[3] == cfg
+                    and self._config_control_allowed() and not self._late_effect_guard_active
+                    and str(cfg.get("MANUAL_MODE", "AUTO")) != "STOP_HOLD"
+                    and (wait_reason := self._isolated_active_limit_wait_reason(snapshot, batch, cfg))
+                    # An already accepted same-direction local queue is not
+                    # a transition, but each pending payload must remain
+                    # bound to the current session and within today's limits.
+                    # No new writes; lost/unknown/unsafe queue retains safety.
+                    and (not local_pending or (
+                        all(r.accepted and r.attempted
+                            and r.connection_generation == transport_context[1]
+                            and r.headunit_generation == transport_context[2]
+                            and r.field == active_field and type(r.value) is int
+                            and 0 < r.value <= abs(batch.signed_target_w)
+                            for r in local_pending)
+                        and self._clamp_signed_target_to_device_limits(batch.signed_target_w, cfg)
+                            == batch.signed_target_w))):
+                self._preparation_context = context
+                self._set_command_state_gate(COMMAND_GATE_WAIT_FULL_STATE, retry_s=retry_s, now=now)
+                event = record(f"COMMAND_ACTIVE_LIMIT_{wait_reason}_WAIT", forced=False)
+                self._mark_command_state_waiting(batch, event, ())
+                self.state.add_limiter(f"DYNAMIC_ACTIVE_LIMIT_READBACK_{wait_reason}")
+                self._mark_unresolved_write()
+                return tuple()
             self._preparation_context = context
             if not static_matches or (self._preparation_last_active_mode is not None
                     and self._preparation_last_active_mode != batch.ac_mode):
@@ -3703,6 +4197,11 @@ class ZendureController:
                 self._mark_unresolved_write()
                 return tuple(published)
 
+            # A qualified nonzero retry is never a preparation authority.
+            # Even if the transition gate changes after the earlier snapshot,
+            # leave any new preparation to the ordinary current decision.
+            if strict_active_retry and (self._preparation_pending or not decision.active_candidate):
+                return tuple()
             if (transport_context is None or transport_context[3] != cfg
                     or not self._config_control_allowed() or self._late_effect_guard_active
                     or str(cfg.get("MANUAL_MODE", "AUTO")) == "STOP_HOLD"):
@@ -3776,6 +4275,11 @@ class ZendureController:
                 send("input_limit", 0, forced=True)
                 send("output_limit", 0, forced=True)
                 return wait_preparation("COMMAND_PREPARATION_NEUTRALIZATION_SENT" if published else "COMMAND_STATE_WAITING")
+            # Observe SmartMode and the preparation window concurrently.
+            # Inhibit both static and active writes until independently stable.
+            # Retain the separate zero reduction above.
+            if self._direct_http() and self._smart_attempt_pending:
+                return wait_preparation()
             if decision.step == "SET_AC_MODE_ONLY":
                 # A confirmed neutral state permits this next step, not an
                 # active limit. A new complete post-mode observation is needed.
@@ -3814,23 +4318,24 @@ class ZendureController:
             self._preparation_last_attempt = None
             self._preparation_last_kind = None
             self._command_state_verification_signature = ""
-            self._command_state_verification_epoch = 0.0
+            self._command_state_verification_monotonic = None
             self._set_command_state_gate(COMMAND_GATE_READY, now=now)
             if self._command_state_matches_batch(fresh, batch) and not force:
                 record("COMMAND_BATCH_DEDUPED", forced=False)
                 return tuple()
-            # CP339: all real positive attempts from a confirmed HTTP-zero
-            # recovery episode share a bounded budget, even on a different
-            # watt target or through the ordinary dispatch path at 0/0.
+            # One recovery per qualified change. Historical counts never set a lifetime limit.
             # Healthy normal nonzero-register updates are not throttled here.
             budget = self._http_zero_recovery_attempts.get(batch.intent)
+            if strict_active_retry and (budget is None or (self.state.instance_owner_active
+                    and self._http_zero_budget_anchor is None)):
+                return tuple()  # no unreserved/nonpersistent nonzero retry
             recovery_attempt = (budget is not None or self._http_zero_budget_fault) and (publish_kind == "resync" or (
                 fresh.get("complete") and fresh.get("input_limit_w") == 0
                 and fresh.get("output_limit_w") == 0))
             preflight = None
             if recovery_attempt:
-                if self._http_zero_recovery_exhausted(batch.intent):
-                    self._mark_http_zero_recovery_exhausted(batch.intent)
+                if self._recovery_waiting_for_change(batch.intent):
+                    self._explain_recovery_wait(batch.intent)
                     return tuple()  # preserve previous actual dispatch/desired identity
                 count, last = budget
                 interval = max(10, int(cfg.get("COMMAND_EFFECT_TIMEOUT_SECONDS", 90) or 90),
@@ -3872,11 +4377,24 @@ class ZendureController:
                         # still allow a new decision next cycle. The bridge
                         # also revalidates transport generation and fence.
                         return current_evidence_allows()
+            if active_retry_check is not None:
+                # The durable write marker or budget reservation can delay
+                # dispatch. Reuse the bridge's final preflight; it must not
+                # turn an expired retry into a forced write.
+                budget_preflight = preflight
+                def preflight():
+                    if not active_retry_check(batch):
+                        return False
+                    if budget_preflight is None:
+                        return True
+                    # Only this invocation owns the persisted transition.
+                    return budget_preflight() and active_retry_check(batch, budget_reserved=True)
             if batch.intent == INTENT_CHARGE:
                 send("input_limit", batch.input_limit_w, forced=force, attempt_preflight=preflight)
             else:
                 send("output_limit", batch.output_limit_w, forced=force, attempt_preflight=preflight)
             if recovery_attempt and receipts and receipts[-1].attempted:
+                self._recovery_ready.discard(batch.intent)
                 self._http_zero_recovery_attempts[batch.intent] = (
                     count + 1, receipts[-1].finished_monotonic_ns / 1e9)
             record("COMMAND_LIMIT_UPDATED" if published else "COMMAND_BATCH_DEDUPED", forced=force)
@@ -3902,7 +4420,7 @@ class ZendureController:
         # READY: same direction and confirmed static invariants. Only the active
         # volatile limit may change at high frequency.
         self._command_state_verification_signature = ""
-        self._command_state_verification_epoch = 0.0
+        self._command_state_verification_monotonic = None
         self._set_command_state_gate(COMMAND_GATE_READY, now=now)
         if state_matches:
             self._record_desired_command_batch(batch, tuple(), forced=False, publish_event="COMMAND_BATCH_DEDUPED")
@@ -3977,6 +4495,37 @@ class ZendureController:
             created_epoch=time.time(),
         )
 
+    def _observe_recovery_change(self, cfg):
+        """Recognize loss and subsequent restoration, never grant from a timer or changed watts."""
+        st = self.state
+        if st.has_unresolved_write or self._late_effect_guard_active or not self._config_control_allowed():
+            return
+        snap = self._command_state_snapshot(cfg)
+        if not snap.get("complete") or not self.soc_is_fresh(cfg):
+            return
+        binding = self._unresolved_binding_digest(self._unresolved_write_binding(cfg))
+        for intent in tuple(self._http_zero_recovery_attempts):
+            if self._http_zero_budget_bindings.get(intent) != binding:
+                continue
+            charge = intent == INTENT_CHARGE
+            prop = "chargeMaxLimit" if charge else "inverseMaxPower"
+            cap = snap.get("charge_max_limit_w" if charge else "inverse_max_power_w")
+            fresh = snap.get("selected_observations", {}).get(prop, {}).get("qualification") == "CURRENT"
+            if snap.get("smart_mode") == 0 or (fresh and cap == 0):
+                self._recovery_ready.discard(intent)
+                self._recovery_block_seen[intent] = ("SMART" if snap.get("smart_mode") == 0 else "CAP", binding)
+                continue
+            prior = self._recovery_block_seen.get(intent)
+            if not prior or prior[1] != binding or not snap.get("flash_protection_active"):
+                continue
+            if prior[0] == "CAP" and not (fresh and cap and cap > 0):
+                continue
+            if self._direct_http() and (self._smart_attempt_pending or st.http_report_issue):
+                continue
+            if st.qualified_neutral_receipt_group(cfg, 15, 0) is not None:
+                self._recovery_ready.add(intent)
+                self._recovery_block_seen.pop(intent, None)
+
     def _initialize_http_zero_budget(self):
         self._ensure_command_lifecycle_attrs()
         if not self.state.instance_owner_active:
@@ -3986,7 +4535,7 @@ class ZendureController:
             entries = self._http_zero_budget_anchor.load()
             # Never restore monotonic timestamps or old command intent. A
             # conservative new-session cooldown applies to consumed slots.
-            self._http_zero_recovery_attempts = {k: (v["count"], time.monotonic() if v["count"] else None)
+            self._http_zero_recovery_attempts = {k: (v["count"], time.monotonic())
                                                    for k, v in entries.items()}
             self._http_zero_budget_bindings = {k: v["binding_sha256"] for k, v in entries.items()}
         except Exception as exc:
@@ -4016,6 +4565,8 @@ class ZendureController:
             self.log(f"[RECOVERY_HISTORY] Persistenz fehlgeschlagen: {type(exc).__name__}")
             return False
         for k in resets:
+            self._recovery_ready.discard(k)
+            self._recovery_block_seen.pop(k, None)
             self._http_zero_recovery_attempts.pop(k, None)
             self._http_zero_budget_bindings.pop(k, None)
             self._http_zero_recovery_notified.discard(k)
@@ -4025,7 +4576,7 @@ class ZendureController:
         return True
 
     def _reserve_http_zero_budget(self, intent, cfg):
-        if self._http_zero_recovery_exhausted(intent):
+        if self._recovery_waiting_for_change(intent):
             return False
         count, _ = self._http_zero_recovery_attempts[intent]
         # A slot is a reservation, not a claim that the packet was sent. Do not
@@ -4035,29 +4586,31 @@ class ZendureController:
         if self._http_zero_budget_bindings.get(intent) != binding:
             self._http_zero_budget_bindings[intent] = None
         self._http_zero_budget_resets.discard(intent)
+        self._recovery_ready.discard(intent)
         self._http_zero_recovery_attempts[intent] = (count + 1, time.monotonic())
         self._http_zero_budget_dirty = True
         if not self._flush_http_zero_budget():
-            self._mark_http_zero_recovery_exhausted(intent)
+            self._explain_recovery_wait(intent)
             return False
         return True
 
-    def _http_zero_recovery_exhausted(self, intent: str) -> bool:
-        return (self._http_zero_budget_fault or
-                self._http_zero_recovery_attempts.get(intent, (0, None))[0] >= HTTP_ZERO_RECOVERY_MAX_ATTEMPTS)
+    def _recovery_waiting_for_change(self, intent: str) -> bool:
+        # A first qualified mismatch is fresh evidence. After a reservation
+        # only a new observed change or explicit reset can start another retry.
+        entry = self._http_zero_recovery_attempts.get(intent)
+        return self._http_zero_budget_fault or (entry is not None and entry[1] is not None
+                                               and intent not in self._recovery_ready)
 
     def _http_zero_recovery_block_reason(self):
         return ("HTTP_ZERO_RECOVERY_HISTORY_UNAVAILABLE" if self._http_zero_budget_fault
-                else "HTTP_ZERO_RECOVERY_BUDGET_EXHAUSTED")
+                else "COMMAND_RECOVERY_WAIT_CHANGE")
 
-    def _mark_http_zero_recovery_exhausted(self, intent: str) -> None:
+    def _explain_recovery_wait(self, intent: str) -> None:
         # Diagnostic only. Do not invent a write incident or retire a packet.
         # In particular, keep the already admitted Safety-0-W path available.
-        text = (("Recovery-Versuchshistorie nicht verfügbar. " if self._http_zero_budget_fault else
-                 "Recovery-Versuchsbudget ausgeschöpft. ") +
-                "Weitere aktive Wiederholung nicht verfügbar. Anlage vor Ort prüfen; "
-                "Herstellersteuerung nur bei gesichert exklusiver Steuerungsautorität "
-                "und bestätigten Schutzgrenzen/Wirkung nutzen.")
+        text = (("Lokale Versuchshistorie nicht lesbar. " if self._http_zero_budget_fault else
+                 "Die Ursache hat sich noch nicht nachweislich geändert. ") +
+                "Anlage vor Ort prüfen. In STOP/HOLD lassen sich die lokalen Sperren in den Settings zurücksetzen.")
         with self.state.lock:
             if intent not in self._http_zero_recovery_notified:
                 self._http_zero_recovery_notified.add(intent)
@@ -4071,8 +4624,17 @@ class ZendureController:
                 self.state.command_effect_reason = self.state.command_not_effective_reason
             self.state.add_limiter(self._http_zero_recovery_block_reason())
 
-    def _active_resync_eligible(self, intent: str, cfg: Dict[str, Any]) -> bool:
-        request = self._active_resync_in_cycle
+    @staticmethod
+    def _live_recovery_request(request) -> bool:
+        return bool(request is not None and (
+            request[1] in {"RESYNC_AFTER_RECONNECT", "RESYNC_AFTER_LONG_STALE"}
+            or request[1].startswith("RESYNC_AFTER_CONFIRMED_MISMATCH_")))
+
+    def _active_resync_eligible(self, intent: str, cfg: Dict[str, Any],
+                                batch: Optional[DesiredCommandBatch] = None,
+                                *, request=None, budget_reserved=False) -> bool:
+        if request is None:
+            request = self._active_resync_in_cycle
         if request is None or not isinstance(self.mqtt, MqttBridge):
             return False
         wanted, _, context, worker, generation, cycle = request
@@ -4085,13 +4647,43 @@ class ZendureController:
                     and self.mqtt.command_context() == context and context[3] == cfg
                     and worker is self.zendure_api_worker
                     and (worker is None or generation == worker.config_generation))
-        if eligible and self._http_zero_recovery_exhausted(intent):
+        if eligible and (self._http_zero_budget_fault or (not budget_reserved
+                and self._recovery_waiting_for_change(intent))):
             return False
+        if eligible and request[1] == "RESYNC_AFTER_HTTP_NONZERO_READBACK":
+            return bool(batch is not None and batch.signed_target_w == self._current_signed_target()
+                        and batch.reason == ("MANUAL_FIXED_CHARGE" if intent == INTENT_CHARGE
+                                             else "MANUAL_FIXED_DISCHARGE")
+                        and self._evaluate_current_http_effect(cfg, batch.signed_target_w, intent,
+                            time.time(), retry_check=True, retry_reason=request[1],
+                            budget_reserved=budget_reserved))
         if eligible and request[1] == "RESYNC_AFTER_HTTP_ZERO_READBACK":
             # Never force an old retry if a newer report now matches, the
             # report expired, or its event/transport context was superseded.
             return self._evaluate_current_http_effect(cfg, self._current_signed_target(),
                                                       intent, time.time(), retry_check=True)
+        if eligible and self._live_recovery_request(request):
+            # Monitor admission is not a lease on live evidence. Recompute
+            # monotonic group freshness in the current controller cycle; a
+            # connected broker or the previous cycle's OK flag is insufficient.
+            self.state.update_zendure_mqtt_status(cfg)
+            with self.state.lock:
+                live = (self.state.zendure_mqtt_overall_status == "ZENDURE_MQTT_OK"
+                        and self.state.zendure_mqtt_live_confirmed)
+            observation = self._command_power_observation(time.time(), cfg)
+            if not live or not observation["valid"]:
+                return False
+            # If fresh state and independent physical tracking already agree,
+            # do not bypass normal dedupe merely because recovery was queued.
+            if (batch is not None and observation["source"] == "independent_observation"
+                    and observation["confidence"] in {"HIGH", "MEDIUM"}
+                    and observation["signed"] is not None
+                    and self._command_state_matches_batch(self._command_state_snapshot(cfg), batch)):
+                tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80),
+                                int(round(abs(batch.signed_target_w) * max(0.0, float(
+                                    cfg.get("COMMAND_EFFECT_TOLERANCE_PERCENT", 10) or 0.0)) / 100.0)))
+                if abs(observation["signed"] - batch.signed_target_w) <= tolerance:
+                    return False
         return eligible
 
     def _publish_signed_target(
@@ -4104,6 +4696,21 @@ class ZendureController:
         require_active_resync: bool = False,
     ) -> int:
         signed_target_w = int(signed_target_w or 0)
+        coupled = getattr(self.mqtt, "evcc", None) is not None
+        if coupled and self._external_veto(self.config_manager.get()):
+            self.state.add_limiter("EXTERNAL_EVCC_OVERRIDE")
+            if not signed_target_w and force_zero:
+                self._publish_neutralization(reason or "EVCC_SAFETY_ZERO", force=force)
+            return 0
+        if signed_target_w and (coupled or getattr(self, "_evcc_opt_out_ramp", False)):
+            now = time.monotonic()
+            if getattr(self, "_evcc_ramp_start", None) is None:
+                self._evcc_ramp_start = now
+            elapsed = max(0, now - self._evcc_ramp_start)
+            bound = 400 + int(elapsed // 5) * 400
+            signed_target_w = max(-bound, min(bound, signed_target_w))
+            if bound >= 2400:
+                self._evcc_opt_out_ramp = False
         originally_active = signed_target_w != 0
         if originally_active:
             current_cfg = self.config_manager.get() if self.config_manager is not None else {}
@@ -4145,7 +4752,7 @@ class ZendureController:
         if batch.intent != INTENT_IDLE:
             current_cfg = self.config_manager.get() if self.config_manager is not None else {}
             request = self._active_resync_in_cycle
-            retry = self._active_resync_eligible(batch.intent, current_cfg)
+            retry = self._active_resync_eligible(batch.intent, current_cfg, batch)
             # Consume on the first current decision, including neutralization
             # or changed intent. Never carry the previous request to a second
             # decision or to a later cycle.
@@ -4156,10 +4763,25 @@ class ZendureController:
                 return self._current_signed_target() if not self.state.has_unresolved_write else 0
             publish_kind = ("resync" if retry else
                             "neutralization" if batch.intent == INTENT_NEUTRALIZE else "normal")
+            retry_check_args = {}
+            if retry and (self._live_recovery_request(request)
+                          or request[1] == "RESYNC_AFTER_HTTP_NONZERO_READBACK"):
+                def current_retry_allows(current_batch, *, budget_reserved=False):
+                    return bool(self._active_resync_eligible(
+                        current_batch.intent, current_cfg, current_batch, request=request,
+                        budget_reserved=budget_reserved)
+                        and self._command_static_invariants_match(
+                            self._command_state_snapshot(current_cfg), current_batch)
+                        and self._clamp_signed_target_to_device_limits(
+                            current_batch.signed_target_w, current_cfg) == current_batch.signed_target_w)
+                retry_check_args["active_retry_check"] = current_retry_allows
+                if request[1] == "RESYNC_AFTER_HTTP_NONZERO_READBACK":
+                    retry_check_args["strict_active_retry"] = True
             fields = self._publish_command_batch(
                 batch,
                 force=(retry or force or (force_zero and not same_neutral_episode)),
                 publish_kind=publish_kind,
+                **retry_check_args,
             )
             if retry:
                 with self.state.lock:
@@ -4245,8 +4867,8 @@ class ZendureController:
                                                explicit_neutralize=True, safety_relevant=True)
                 self._publish_command_batch(zero, force=True, publish_kind="neutralization")
                 return False
-            if self._http_zero_recovery_exhausted(desired.intent):
-                self._mark_http_zero_recovery_exhausted(desired.intent)
+            if self._recovery_waiting_for_change(desired.intent):
+                self._explain_recovery_wait(desired.intent)
                 return False
             worker = self.zendure_api_worker
             with self.state.lock:
@@ -4497,7 +5119,8 @@ class ZendureController:
     def _confirm_unissued_startup_neutral_http(self, cfg, target, intent, now):
         """Current neutral state after a no-write startup dedupe, never an ACK.
 
-        Only a session without any command dispatch record can use this path.
+        An HTTP decision rejected before any transmission also qualifies.
+        Never infer completion of an attempted command from this observation.
         An unresolved write, transition fence, pending operation or changed
         owner/configuration must continue through its own recovery contract.
         """
@@ -4510,21 +5133,43 @@ class ZendureController:
             return False
         context = self.mqtt.command_context()
         local_pending, completed = self.mqtt.pending_command_observation()
+        external_hold = self._external_veto(cfg)
         with self.state.lock:
             state = self.state
+            rec = state.command_last_dispatch_record
+            # A single withdrawal is not a full issued 0/0. Observe the
+            # current physical state independently, even after AUTO -> STOP.
+            withdrawal = (rec is not None and rec.publish_kind == "http_counter_stop"
+                          and self._direct_http() and not self.mqtt.http_writer.stop_pending
+                          and rec is state.command_last_accepted_dispatch and rec.status == "LOCAL_ACCEPTED"
+                          and len(rec.receipts) == 1 and rec.receipts[0].attempted
+                          and rec.receipts[0].field in {"input_limit", "output_limit"}
+                          and rec.receipts[0].value == 0 and rec.receipts[0].headunit_generation == context[2]
+                          and rec.receipts[0].connection_generation == context[1])
+            # External hold intentionally suppresses further publishes. After
+            # our one-register withdrawal, observe physical neutrality even
+            # while the write gate stays closed. Never infer dispatch authority.
+            observing_hold = (withdrawal and external_hold
+                              and state.command_state_gate_state == COMMAND_GATE_SAFETY_NEUTRALIZATION
+                              and state.command_publish_event == "COMMAND_STATE_WAITING")
+            unissued = (rec is not None and state.command_transport == "HTTP"
+                        and bool(rec.receipts) and all(r.status == LOCAL_REJECTED and not r.attempted
+                                                       for r in rec.receipts))
             batch = self._desired_command_batch
             if (context[3] != cfg or local_pending or completed is not None
-                    or not state.mqtt_connected or state.mqtt_local_transport_unavailable
+                    or not self._writer_connected()
                     or state.has_unresolved_write or state.command_continuity_arm_failed
-                    or state.command_last_dispatch_record is not None
-                    or state.command_last_accepted_dispatch is not None
-                    or state.command_publish_event_id != 0
-                    or self._last_active_dispatch_for_fence is not None
+                    or (not withdrawal and (
+                        (rec is not None and not unissued)
+                        or state.command_last_accepted_dispatch is not None
+                        or state.command_publish_event_id != 0
+                        or self._last_active_dispatch_for_fence is not None))
                     or state.command_not_effective_active
                     or state.command_uncertain_mqtt_active
-                    or state.command_state_gate_state != COMMAND_GATE_READY
-                    or state.command_publish_event not in {
-                        "COMMAND_BATCH_DEDUPED", "NEUTRALIZATION_REASON_UPDATED"}
+                    or (not observing_hold and (
+                        state.command_state_gate_state != COMMAND_GATE_READY
+                        or state.command_publish_event not in {
+                            "COMMAND_BATCH_DEDUPED", "NEUTRALIZATION_REASON_UPDATED"}))
                     or batch is None or batch.intent != INTENT_NEUTRALIZE
                     or not batch.safety_relevant or batch.signed_target_w != 0
                     or state.command_desired_intent != INTENT_NEUTRALIZE
@@ -4532,13 +5177,13 @@ class ZendureController:
                 self._startup_neutral_http_window = None
                 return False
             key = (context, worker, worker.config_generation,
-                   state.command_neutralization_episode_id, batch.ac_mode)
+                   state.command_neutralization_episode_id, batch.ac_mode, rec if withdrawal else None)
             window = self._startup_neutral_http_window
             if window is None or window[0] != key:
                 window = (key, time.monotonic(), None, None, None)
             _, barrier, receipt_context, first, last = window
             tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80))
-            group = self._post_operation_neutral_group(cfg, barrier, tolerance, http_only=True)
+            group = self._post_operation_neutral_group(cfg, barrier, 0 if withdrawal else tolerance, http_only=True)
             if (group is None or self._command_state_snapshot(cfg).get("ac_mode") != batch.ac_mode
                     or self.mqtt.command_context() != context
                     or worker is not self.zendure_api_worker or worker.config_generation != key[2]
@@ -4563,7 +5208,8 @@ class ZendureController:
                 state.command_effect_confirmed = False
                 self._neutralization_confirmed_signature = ""
                 self._set_command_effect_state("COMMAND_NEUTRALIZATION_PENDING",
-                    "Lokale API: neutraler Ausgangszustand ohne Publish wird durch neue Beobachtungen geprüft.",
+                    ("Lokale API: Rücknahme wird am Leistungsfluss geprüft." if withdrawal else
+                     "Lokale API: neutraler Ausgangszustand ohne Publish wird durch neue Beobachtungen geprüft."),
                     "NEUTRALIZATION_OBSERVING")
                 return True
             state.command_neutralization_active = False
@@ -4571,8 +5217,9 @@ class ZendureController:
             state.command_neutralization_since_time = "-"
             self._neutralization_confirmed_signature = self._neutralization_physical_signature
             self._set_command_effect_state("COMMAND_NEUTRALIZATION_CONFIRMED",
-                "Lokale API: vorhandener neutraler Ausgangszustand (0/0 und AC-Neutralität) "
-                "stabil beobachtet; kein Gerätekommando gesendet.", "NEUTRALIZATION_CONFIRMED")
+                ("Lokale API: Nach Rücknahme sind beide Limits und AC-Leistungen stabil null."
+                 if withdrawal else "Lokale API: vorhandener neutraler Ausgangszustand (0/0 und AC-Neutralität) "
+                 "stabil beobachtet; kein Gerätekommando gesendet."), "NEUTRALIZATION_CONFIRMED")
             if not state.command_effect_confirmed:
                 state.command_effect_confirmed_time = datetime.now().strftime("%H:%M:%S")
             state.command_effect_confirmed = True  # observed neutral STATE, not a publish effect/ACK
@@ -4585,13 +5232,80 @@ class ZendureController:
             self._http_zero_mismatch_window = None
         return handled
 
+    def _resume_rejected_neutralization_http(self, cfg, target, intent):
+        """Reissue only a current, definitively unattempted safety zero pair.
+
+        A reconnect with qualified neutral HTTP observations is not proof of
+        an earlier command effect or queue drain.  Do not clear the neutral
+        latch here: the ordinary post-dispatch effect gate must still qualify
+        the new operation.  Unknown/partial/pending writes keep their fences.
+        """
+        if (target != 0 or intent != INTENT_NEUTRALIZE
+                or not isinstance(self.mqtt, MqttBridge)
+                or self._late_effect_guard_active or self._preparation_pending
+                or not self._config_control_allowed()):
+            return False
+        context = self.mqtt.command_context()
+        if context[3] != cfg or self.mqtt.observe_local_command_transport():
+            return False
+        pending, _ = self.mqtt.pending_command_observation()
+        if pending:
+            return False
+        with self.state.lock:
+            state = self.state
+            rejected = state.command_last_dispatch_record
+            accepted = state.command_last_accepted_dispatch
+            saved = self._last_active_dispatch_for_fence
+            desired = self._desired_command_batch
+            connected_at = state._zendure_mqtt_connect_monotonic
+            if (state.has_unresolved_write or not state.mqtt_connected
+                    or not state.command_neutralization_active
+                    or state.command_desired_intent != INTENT_NEUTRALIZE
+                    or state.command_desired_signed_target_w != 0
+                    or desired is None or desired.intent != INTENT_NEUTRALIZE
+                    or not desired.safety_relevant or desired.signed_target_w != 0
+                    or rejected is None or rejected.desired.intent != INTENT_NEUTRALIZE
+                    or not rejected.desired.safety_relevant or rejected.event_id is not None
+                    or accepted is None or not accepted.active_limit_accepted
+                    or saved is None or saved[2] != accepted.event_id
+                    or saved[1] != self._unresolved_write_binding(cfg)
+                    or saved[0].headunit_generation != context[2]
+                    or connected_at is None):
+                return False
+            receipts = rejected.receipts
+            if (not {"input_limit", "output_limit"}.issubset(r.field for r in receipts)
+                    or any(r.status != "LOCAL_REJECTED" or r.attempted
+                           or r.headunit_generation != context[2]
+                           or r.connection_generation >= context[1]
+                           or r.finished_monotonic_ns / 1e9 >= connected_at
+                           or (r.field in {"input_limit", "output_limit"} and r.value != 0)
+                           for r in receipts)):
+                return False
+        tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80))
+        if self._post_operation_neutral_group(cfg, connected_at, tolerance, http_only=True) is None:
+            return False
+        # Revalidate the transport binding before entering the ordinary
+        # rate-limited safety publisher; no active intent is constructed here.
+        if self.mqtt.command_context() != context:
+            return False
+        fields = self._publish_command_batch(desired, force=True, publish_kind="resync",
+                                             required_context=context)
+        with self.state.lock:
+            record = self.state.command_last_dispatch_record
+            if (self.state.has_unresolved_write or not fields or record is None
+                    or record.status != "LOCAL_ACCEPTED"
+                    or not {"input_limit", "output_limit"}.issubset(record.accepted_fields)):
+                return False
+        self._record_successful_resync(0, "RESYNC_AFTER_REJECTED_NEUTRALIZATION")
+        return True
+
     def _care_http_hold_eligible(self, cfg):
         """Current-state qualification for retaining, never issuing, a Care target."""
         if (not self._care_grid_live_active or self._care_grid_episode.active_level not in (2, 3)
                 or cfg.get("MANUAL_MODE") != "AUTO" or not self._config_control_allowed()):
             return False
         with self.state.lock:
-            if (not self.state.mqtt_command_path_valid or self.state.command_neutralization_active
+            if (not (self._direct_http() or self.state.mqtt_command_path_valid) or self.state.command_neutralization_active
                     or self.state.command_late_effect_guard_active
                     or self.state.command_state_gate_state != COMMAND_GATE_READY):
                 return False
@@ -4600,7 +5314,8 @@ class ZendureController:
             cfg, target, INTENT_CHARGE, time.time(), care_hold_check=True)
 
     def _evaluate_current_http_effect(self, cfg, target, intent, now, *, retry_check=False,
-                                      care_hold_check=False):
+                                      care_hold_check=False, retry_reason="RESYNC_AFTER_HTTP_ZERO_READBACK",
+                                      budget_reserved=False):
         """Current AC observation, not an ACK or fence release.
 
         Only the exact latest locally accepted power event may qualify. The
@@ -4621,8 +5336,7 @@ class ZendureController:
             context = getattr(self, "_issued_http_context", None)
             if (context is None or self._late_effect_guard_active
                     or (self._preparation_pending and intent in {INTENT_CHARGE, INTENT_DISCHARGE})
-                    or state.has_unresolved_write or not state.mqtt_connected
-                    or state.mqtt_local_transport_unavailable
+                    or state.has_unresolved_write or not self._writer_connected()
                     or worker is not self.zendure_api_worker or not accepting
                     or not worker_cfg.enabled or not cfg.get("ZENDURE_LOCAL_API_USE_FOR_TELEMETRY", False)):
                 return False
@@ -4631,7 +5345,7 @@ class ZendureController:
                     or rec.status != "LOCAL_ACCEPTED" or rec.event_id is None
                     or state.command_last_accepted_dispatch is not rec
                     or self.mqtt.client is not transport[0]
-                    or self.mqtt._connection_generation != transport[1]
+                    or self.mqtt.command_generation != transport[1]
                     or self.mqtt._headunit_generation != transport[2] or cfg != transport[3]):
                 return False
             batch = rec.desired
@@ -4727,9 +5441,45 @@ class ZendureController:
                              "inputLimit": batch.input_limit_w, "outputLimit": 0}
                     and power["direction"] in {"CHARGE", "NEUTRAL"}
                     and actual is not None and 0 <= actual <= target + tolerance))
-            if zero_mismatch:
+            # CP483: current fixed-mode underexecution with a strictly
+            # positive but insufficient volatile register, AND independent
+            # coherent same-direction AC power. Do not retry acceptance-only
+            # loss, overpower, contrary flow, or an old/changed request.
+            fixed_mode = "FIXED_CHARGE" if intent == INTENT_CHARGE else "FIXED_DISCHARGE"
+            register = core["inputLimit" if intent == INTENT_CHARGE else "outputLimit"]
+            opposite = core["outputLimit" if intent == INTENT_CHARGE else "inputLimit"]
+            actual = power["signed_power_w"]
+            charge = intent == INTENT_CHARGE
+            threshold = max(30, int(cfg.get("COMMAND_EFFECT_MIN_W", 80) or 80))
+            soc = state.battery_soc
+            soc_limit = (min(int(cfg.get("MAX_SOC_PERCENT", 100)),
+                             int(cfg.get("MANUAL_FIXED_CHARGE_TARGET_SOC", cfg.get("MAX_SOC_PERCENT", 100))))
+                         if charge else max(int(cfg.get("MIN_SOC_PERCENT", 15)),
+                             int(cfg.get("MANUAL_FIXED_DISCHARGE_TARGET_SOC", cfg.get("MIN_SOC_PERCENT", 15)))))
+            active_field = "input_limit" if charge else "output_limit"
+            nonzero_mismatch = bool(
+                intent in {INTENT_CHARGE, INTENT_DISCHARGE} and abs(target) >= minimum and target != 0
+                and cfg.get("MANUAL_MODE") == fixed_mode and batch.reason == "MANUAL_" + fixed_mode
+                and state.current_mode == "MANUAL_" + fixed_mode
+                and not state.command_continuity_arm_failed and self._config_control_allowed()
+                and self.soc_is_fresh(cfg) and soc is not None
+                and (soc < soc_limit if charge else soc > soc_limit)
+                and core["smartMode"] == 1 and core["acMode"] == batch.ac_mode and opposite == 0
+                and 0 < register < abs(target) - tolerance
+                and actual is not None and power["direction"] == intent
+                and threshold <= abs(actual) < abs(target) - tolerance
+                and abs(abs(actual) - register) <= tolerance
+                and self.mqtt.last_published_values.get(self.mqtt.topics(cfg)[active_field]) == abs(target))
+            kind = ("RESYNC_AFTER_HTTP_ZERO_READBACK" if zero_mismatch else
+                    "RESYNC_AFTER_HTTP_NONZERO_READBACK" if nonzero_mismatch else None)
+            if kind is not None:
+                if retry_check and kind != retry_reason:
+                    return False
                 return self._observe_http_zero_mismatch_locked(cfg, rec, transport, worker,
-                    generation, snapshot, target, tolerance, retry_check=retry_check)
+                    generation, snapshot, target, tolerance, retry_check=retry_check,
+                    retry_reason=kind, budget_reserved=budget_reserved,
+                    actual_text=(f"{actual:+d} W (Lokale API, Limit {register} W)" if nonzero_mismatch
+                                 else "neutral (Lokale API, 0/0)"))
             if retry_check:
                 return False
             if core != {"smartMode": 1, "acMode": batch.ac_mode,
@@ -4766,6 +5516,16 @@ class ZendureController:
                 state.command_effect_category = "COMMAND_NEUTRALIZATION_CONFIRMED"
                 state.command_effect_reason = (f"Lokale API: neutraler AC-Gerätezustand, Leistungsbetrag "
                     f"{power['magnitude_w']} W innerhalb {absolute} W beobachtet.")
+                # The exact current, locally accepted zero pair and its
+                # post-operation full readback are now qualified. Do not leave
+                # Care arbitration stuck in the neutralization-only gate.
+                # Preparation and the ordinary active publisher keep their
+                # independent transition and safety requirements.
+                if (state.command_state_gate_state == COMMAND_GATE_SAFETY_NEUTRALIZATION
+                        and not self._preparation_pending and (self._direct_http() or state.mqtt_command_path_valid)
+                        and state.zendure_command_state_complete
+                        and state.zendure_flash_protection_active):
+                    self._set_command_state_gate(COMMAND_GATE_READY, now=now)
             else:
                 state.command_lifecycle_state = "RECOVERED" if was_mismatch else "ACTIVE_EFFECTIVE"
                 state.command_effect_category = "COMMAND_TARGET_TRACKING_EFFECTIVE"
@@ -4807,7 +5567,9 @@ class ZendureController:
         return True
 
     def _observe_http_zero_mismatch_locked(self, cfg, rec, transport, worker,
-                                           generation, snapshot, target, tolerance, *, retry_check):
+                                           generation, snapshot, target, tolerance, *, retry_check,
+                                           retry_reason="RESYNC_AFTER_HTTP_ZERO_READBACK",
+                                           budget_reserved=False, actual_text="neutral (Lokale API, 0/0)"):
         """Bounded, event-bound evidence; the next normal decision owns any retry.
 
         Caller holds State.lock and the admitted HTTP worker configuration.
@@ -4825,21 +5587,23 @@ class ZendureController:
         max_gap = min(15.0, float(cfg.get("ZENDURE_POWER_STALE_TIMEOUT_SECONDS", 90)),
                       state.zendure_local_api_snapshot_stale_after_s)
         same = (window is not None and window[0] is rec and stamp >= window[2]
-                and sequence >= window[3] and stamp - window[2] <= max_gap)
+                and sequence >= window[3] and stamp - window[2] <= max_gap
+                and window[4] == retry_reason)
         if retry_check:
             independent_or_same = same and ((stamp == window[2] and sequence == window[3])
                 or (stamp > window[2] and sequence > window[3]))
             return bool(independent_or_same and window[2] - window[1] >= resend
                         and state.command_not_effective_active and not state.has_unresolved_write
-                        and not self._http_zero_recovery_exhausted(rec.desired.intent))
+                        and not self._http_zero_budget_fault
+                        and (budget_reserved or not self._recovery_waiting_for_change(rec.desired.intent)))
         if not same:
-            window = (rec, stamp, stamp, sequence)
+            window = (rec, stamp, stamp, sequence, retry_reason)
         elif stamp > window[2] and sequence > window[3]:
-            window = (rec, window[1], stamp, sequence)
+            window = (rec, window[1], stamp, sequence, retry_reason)
         elif stamp != window[2] or sequence != window[3]:
             # Neither a changed receipt for the same report nor a new sequence
             # with the same receipt is independent evidence.
-            window = (rec, stamp, stamp, sequence)
+            window = (rec, stamp, stamp, sequence, retry_reason)
         self._http_zero_mismatch_window = window
         elapsed = max(0.0, window[2] - window[1])
         if elapsed < timeout:
@@ -4848,15 +5612,15 @@ class ZendureController:
                 state.command_lifecycle_state = "ACTIVE_OBSERVING"
                 state.command_effect_category = "COMMAND_PENDING"
                 state.command_effect_reason = (
-                    f"Lokale API: Leistungsregister 0/0 und AC-Neutralität trotz aktuellem "
-                    f"Leistungsauftrag {target:+d} W beobachtet; {elapsed:.1f}/{timeout} s Nachweiszeit.")
+                    f"Lokale API: {actual_text} trotz aktuellem Leistungsauftrag "
+                    f"{target:+d} W beobachtet; {elapsed:.1f}/{timeout} s Nachweiszeit.")
             return True
         # This is a qualified current-state mismatch, not causal device ACK.
         # The completed-cycle protection omission observer persists critical
         # unmet demand asynchronously; do not add synchronous legacy incident
         # write-through I/O to this new HTTP monitor route.
         previous_elapsed = state.command_not_effective_duration_s if state.command_not_effective_active else 0
-        self._mark_mismatch_state(target=target, actual_text="neutral (Lokale API, 0/0)",
+        self._mark_mismatch_state(target=target, actual_text=actual_text,
                                   elapsed_s=max(int(elapsed), previous_elapsed), tolerance_w=tolerance)
         # No reset on changed setpoint, config, reconnect, cache expiry or
         # neutral intent. Only a qualified positive current effect can reset
@@ -4873,14 +5637,14 @@ class ZendureController:
         if direction in self._http_zero_budget_resets:
             self._http_zero_budget_resets.discard(direction)
             self._http_zero_budget_dirty = True
-        if self._http_zero_recovery_exhausted(rec.desired.intent):
-            self._mark_http_zero_recovery_exhausted(rec.desired.intent)
+        if self._recovery_waiting_for_change(rec.desired.intent):
+            self._explain_recovery_wait(rec.desired.intent)
             return True
         last_retry = self._http_zero_retry_last_monotonic
         if (elapsed >= resend and (last_retry is None or stamp - last_retry >= resend)
                 and self._queued_active_resync is None and self._config_control_allowed()):
             self._http_zero_retry_last_monotonic = stamp
-            self._queued_active_resync = (rec.desired.intent, "RESYNC_AFTER_HTTP_ZERO_READBACK",
+            self._queued_active_resync = (rec.desired.intent, retry_reason,
                                           transport, worker, generation, state.loop_counter)
             state.command_effect_reason += " Aktueller Auftrag wird im nächsten Regelzyklus erneut geprüft."
         return True
@@ -4891,7 +5655,7 @@ class ZendureController:
             self._update_command_effect_monitor(cfg)
         finally:
             if not self._flush_http_zero_budget() and self.state.command_not_effective_active:
-                self._mark_http_zero_recovery_exhausted(self.state.command_desired_intent)
+                self._explain_recovery_wait(self.state.command_desired_intent)
 
     def _update_command_effect_monitor(self, cfg: Dict[str, Any]) -> None:
         """Intent-based, neutralisation-aware, non-blocking command monitor."""
@@ -4899,9 +5663,23 @@ class ZendureController:
         self._reconcile_pending_command_transport()
         with self.state.lock:
             unresolved = self.state.has_unresolved_write
+        if self._direct_http() and self.mqtt.http_writer.stop_pending:
+            self.state.command_effect_confirmed = False
+            self._set_command_effect_state("COMMAND_TELEMETRY_UNCERTAIN",
+                "Stopp nicht bestätigt. Leistung vor Ort prüfen.")
+            return
         if unresolved:
             self._http_zero_mismatch_window = None
             self._recover_unresolved_write(cfg)
+            return
+        if (self._external_veto(cfg) and not self._late_effect_guard_active
+                and not self.state.command_neutralization_active
+                and self.state.current_mode not in ("STOP_HOLD", "SAFE_STATE")
+                and self.state.command_desired_intent != INTENT_NEUTRALIZE):
+            self._http_zero_mismatch_window = None
+            self.state.command_effect_confirmed = False
+            self._set_command_effect_state("COMMAND_TELEMETRY_UNCERTAIN",
+                "EVCC-Vorrang. Keine ZEC-Leistungsfreigabe.")
             return
         target = self._current_signed_target()
         now = time.time()
@@ -4986,7 +5764,7 @@ class ZendureController:
             or bool(cfg.get("COMMAND_RESYNC_ON_MQTT_RECOVERY_ALWAYS", False))
         )
         recovery_resync_sent = False
-        if desired_intent != INTENT_IDLE and recovered_to_ok and robust_uncertainty:
+        if self.state.command_transport != "HTTP" and desired_intent != INTENT_IDLE and recovered_to_ok and robust_uncertainty:
             reason = "RESYNC_AFTER_RECONNECT" if self._mqtt_uncertain_had_hard_loss else "RESYNC_AFTER_LONG_STALE"
             if self._resync_permitted(target, reason, cfg):
                 recovery_resync_sent = self._force_resend_signed_target(target, reason)
@@ -5003,6 +5781,8 @@ class ZendureController:
             if self._confirm_current_http_effect(cfg, target, desired_intent, now):
                 return
             if self._confirm_unissued_startup_neutral_http(cfg, target, desired_intent, now):
+                return
+            if self._resume_rejected_neutralization_http(cfg, target, desired_intent):
                 return
             if self._late_effect_guard_active and isinstance(self.mqtt, MqttBridge):
                 tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80))
@@ -5876,6 +6656,8 @@ class ZendureController:
             state_reason = str(self.state.zendure_command_state_reason or "")
             gate_state = str(self.state.command_state_gate_state or "")
 
+        if self._direct_http():
+            command_path_valid = mqtt_connected = True
         if not mqtt_connected:
             return False, "MQTT_DISCONNECTED"
         if not command_path_valid:
@@ -6509,7 +7291,71 @@ class ZendureController:
             last_input = int(self.state.last_input_power or 0)
         return last_input > 0 and second_power < thresholds["critical_floor"]
 
-    def safe_state(self, reason: str) -> None:
+    def _recover_night_care_stale_hold(self, cfg: Dict[str, Any]) -> None:
+        """Status-only exit from the two approved stale causes.
+
+        Called only from the active night/Care reserve import/deadband return.
+        Never creates a command, clears a command guard or replays an intent.
+        """
+        state = self.state
+        with state.lock:
+            cause = state.safe_state_cause
+            if (state.current_mode != "SAFE_STATE"
+                    or cause not in (SafeStateCause.NIGHT_SOC_STALE, SafeStateCause.GRID_STALE)):
+                return
+            if not state.stale_recovery_measurements_current(
+                    cfg, primary_required=primary_storage_integration_enabled(cfg)):
+                return
+            # Reconcile the existing local queue observation (no I/O), then
+            # test every relevant guard under the same lock as the transition.
+            pending, completed = (self.mqtt.pending_command_observation()
+                                  if isinstance(self.mqtt, MqttBridge) else ((), None))
+            if (pending or state.has_unresolved_write or state.command_continuity_arm_failed
+                    or state.command_unresolved_persistence in {"DEGRADED", "PENDING_OWNER_PERSISTENCE"}
+                    or state.command_uncertain_mqtt_active or state.command_not_effective_active
+                    or state.command_late_effect_guard_active or self._late_effect_guard_active
+                    or state.command_neutralization_active or self._preparation_pending
+                    or self._http_zero_budget_fault or self._http_zero_budget_dirty
+                    or not self._writer_connected()):
+                return
+            if (state.command_lifecycle_state not in {"NEUTRALIZATION_CONFIRMED", "RECOVERED"}
+                    or state.command_effect_category != "COMMAND_NEUTRALIZATION_CONFIRMED"
+                    or not state.command_effect_confirmed
+                    or state.command_desired_intent != INTENT_NEUTRALIZE
+                    or state.command_desired_sequence_id <= 0
+                    or any(v != 0 for v in (state.last_output_power, state.last_input_power,
+                                            state.current_target_power, state.command_desired_signed_target_w,
+                                            state.command_desired_input_limit_w, state.command_desired_output_limit_w))):
+                return
+            state.bind_command_readback_context(cfg.get("DEVICE_ID"))
+            if not state.refresh_bound_command_match(max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))):
+                return
+            if not state.command_readback_matches_desired:
+                return
+            # Reuse the qualified six-receipt group and existing HTTP
+            # request-start/end fence; require fresh evidence after the fault
+            # and any later local operation. 30 W is the existing HOLD-exit
+            # tolerance, applied to each AC direction (no net cancellation).
+            barrier = state.safe_state_entered_monotonic
+            if completed is not None:
+                barrier = max(barrier, completed)
+            for record in (state.command_last_dispatch_record, state.command_last_accepted_dispatch):
+                if record is not None:
+                    for receipt in record.receipts:
+                        if receipt.attempted:
+                            barrier = max(barrier, receipt.finished_monotonic_ns / 1e9)
+            if self._post_operation_neutral_group(cfg, barrier, 30) is None:
+                return
+            state.control_reason = "Battery Care: Schutzreserve erreicht; Nachtentladung bleibt gesperrt"
+            state.technical_control_path = "NIGHT_MODE -> BATTERY_CARE_RESERVE -> HOLD"
+            state.last_control_action = ("SOC_STALE_RECOVERED -> HOLD 0 W"
+                                         if cause == SafeStateCause.NIGHT_SOC_STALE
+                                         else "GRID_STALE_RECOVERED -> HOLD 0 W")
+            state.current_target_power = 0
+            state.target_power_limit_reason = "BATTERY_CARE_RESERVE"
+            state.set_mode("HOLD")
+
+    def safe_state(self, reason: str, *, cause: SafeStateCause = SafeStateCause.UNKNOWN) -> None:
         self._fast_capture_force_zero("SAFE_STATE")
         self._reset_rest_surplus_harvest("SAFE_STATE")
         with self.state.lock:
@@ -6534,7 +7380,7 @@ class ZendureController:
             self.state.control_reason = reason
             self.state.technical_control_path = "SAFE_STATE"
             self.state.last_control_action = "SAFE_STATE -> 0 W"
-        self.state.set_mode("SAFE_STATE")
+            self.state.set_mode("SAFE_STATE", safe_state_cause=cause)
         self.state.add_event(f"Safe-State: {reason}")
 
     def soc_limit_hold(self, reason: str, limiter: str, *, technical_path: str) -> None:
@@ -6912,6 +7758,53 @@ class ZendureController:
         self.state.set_mode("HOLD")
         return True
 
+    def _night_min_soc_charge_recheck_candidate(self, cfg: Dict[str, Any]) -> bool:
+        """May the discharge floor defer 0/0 until this cycle's normal decision?
+
+        Not a charge permit: do not publish, assert effect, refresh timestamps,
+        or change an existing command/transport fence here. Both the current
+        desired direction and independently qualified observations must exclude
+        discharge. Care/PV eligibility and all existing command gates still
+        decide whether the positive target may be retained or changed.
+        """
+        batch = self._desired_command_batch
+        if (batch is None or batch.intent != INTENT_CHARGE
+                or batch.signed_target_w <= 0 or batch.input_limit_w != batch.signed_target_w
+                or batch.output_limit_w != 0 or self._late_effect_guard_active
+                or self._preparation_pending):
+            return False
+        with self.state.lock:
+            if (self.state.current_mode not in {"CHARGE", "HOLD"}
+                    or self.state.last_input_power != batch.signed_target_w
+                    or self.state.last_output_power != 0
+                    or self.state.command_desired_sequence_id != batch.sequence_id
+                    or self.state.command_desired_intent != INTENT_CHARGE
+                    or self.state.command_desired_signed_target_w != batch.signed_target_w
+                    or self.state.command_neutralization_active
+                    or self.state.command_late_effect_guard_active
+                    or self.state.has_unresolved_write
+                    or not (self._direct_http() or self.state.mqtt_command_path_valid)
+                    or self.state.command_state_gate_state != COMMAND_GATE_READY):
+                return False
+        snapshot = self._command_state_snapshot(cfg)
+        if (not snapshot.get("complete")
+                or snapshot.get("selected_core_qualification", {}).get("outputLimit") != "CURRENT"
+                or snapshot.get("output_limit_w") != 0):
+            return False
+        observation = self._command_power_observation(time.time(), cfg)
+        return bool(observation["source"] == "independent_observation"
+                    and observation["valid"]
+                    and observation["direction"] in {"NEUTRAL", "CHARGE"}
+                    and observation["signed"] is not None
+                    and observation["signed"] >= 0)
+
+    def _hold_night_min_soc(self) -> None:
+        self.soc_limit_hold(
+            "Nachtmodus pausiert: globaler Mindest-SOC erreicht",
+            "MIN_SOC",
+            technical_path="NIGHT_MODE -> MIN_SOC -> HOLD",
+        )
+
     def pause_fixed_night_discharge_for_reserve_soc(self, cfg: Dict[str, Any]) -> bool:
         with self.state.lock:
             soc = self.state.battery_soc
@@ -6928,11 +7821,12 @@ class ZendureController:
             return False
         if soc <= min_soc:
             self.state.add_limiter("MIN_SOC")
-            self.soc_limit_hold(
-                "Nachtmodus pausiert: globaler Mindest-SOC erreicht",
-                "MIN_SOC",
-                technical_path="NIGHT_MODE -> MIN_SOC -> HOLD",
-            )
+            if self._night_min_soc_charge_recheck_candidate(cfg):
+                # Preserve the exact current charge intent for the normal
+                # Care/PV eligibility decision. No new authorization here.
+                self._night_min_charge_recheck_pending = True
+            else:
+                self._hold_night_min_soc()
             # Only discharge is prohibited. Do not skip the fresh grid read:
             # an independently observed PV export may safely enter AUTO charge.
             return True
@@ -7041,7 +7935,26 @@ class ZendureController:
             self.handle_deadband(cfg)
             return
 
-        raw_target = last_output + int(grid_power * cfg.get("CONTROL_GAIN", 0.30))
+        # At the grid meter both the primary charge and the already
+        # delivered AC discharge are included. Only the residual import is
+        # incremental. Never credit an unobserved setpoint as delivered power.
+        correction = self._apply_symmetric_cross_charge_limit(cfg, -max(1, int(grid_power)))
+        ceiling = None
+        delta = grid_power
+        if correction["active"]:
+            with self.state.lock:
+                observed = self.state.zendure_power_observation_signed_w
+                age = self.state.power_observation_age()
+                delivered = 0
+                if (self.state.actual_zendure_power_valid and age is not None and 0 <= age <= 5
+                        and self.state.zendure_power_observation_direction == "DISCHARGE"
+                        and observed is not None and observed < 0):
+                    delivered = min(last_output, int(-observed))
+                measured_grid = (min(grid_power, self.state.raw_grid_power)
+                                 if self.state.grid_power_valid else grid_power)
+            delta = measured_grid - correction["primary_charge_w"]
+            ceiling = max(0, int(delivered + delta))
+        raw_target = last_output + int(delta * cfg.get("CONTROL_GAIN", 0.30))
         target = max(0, min(raw_target, int(cfg["MAX_DISCHARGE_POWER_W"])))
         power_limit_reason = "CONFIG_MAX_DISCHARGE_POWER" if target != max(0, raw_target) else "NONE"
         if power_limit_reason != "NONE":
@@ -7049,10 +7962,14 @@ class ZendureController:
         target_smoothed = self.smooth_transition(last_output, target, cfg)
         target_ramped = self.limit_power_step(last_output, target_smoothed, cfg)
 
-        signed_before_cross = -int(target_ramped)
-        correction = self._apply_symmetric_cross_charge_limit(cfg, signed_before_cross)
-        signed_final = int(correction.get("target", signed_before_cross))
-        final_output = max(0, -signed_final)
+        if ceiling is not None:
+            # Drop immediately on a load collapse, even if the downward
+            # smoothing/ramp would otherwise keep feeding the primary battery.
+            target_ramped = min(target_ramped, ceiling)
+            correction["reason"] = (
+                f"Cross-Charge-Schutz: SMA-Ladung {correction['primary_charge_w']} W, "
+                f"verfügbares Entladelimit {ceiling} W")
+        signed_final = -int(target_ramped)
 
         signed_final = self._publish_signed_target(signed_final, force_zero=(signed_final == 0 and correction.get("active")), reason=("CROSS_CHARGE_NEUTRALIZATION" if signed_final == 0 and correction.get("active") else "AUTO_DISCHARGE"))
         final_output = max(0, -signed_final)
@@ -7629,18 +8546,21 @@ class ZendureController:
             blocker = ("CONFIGURATION_UNAVAILABLE" if not allowed or not demand.configuration_usable else
                        "UNRESOLVED_WRITE" if st.has_unresolved_write else
                        "COMMAND_CONTINUITY_UNAVAILABLE" if st.command_continuity_arm_failed else
-                       "MQTT_DISCONNECTED" if not st.mqtt_connected else
-                       "MQTT_LOCAL_TRANSPORT_UNAVAILABLE" if st.mqtt_local_transport_unavailable else
+                       "MQTT_DISCONNECTED" if not self._direct_http() and not st.mqtt_connected else
+                       "MQTT_LOCAL_TRANSPORT_UNAVAILABLE" if not self._direct_http() and st.mqtt_local_transport_unavailable else
                        "LATE_EFFECT_GUARD" if self._late_effect_guard_active else
                        "SAFE_STATE" if st.current_mode == "SAFE_STATE" else
-                       "MQTT_COMMAND_PATH_UNAVAILABLE" if not st.mqtt_command_path_valid else None)
+                       "EXTERNAL_EVCC_OVERRIDE" if self._external_veto(cfg) else
+                       "MQTT_COMMAND_PATH_UNAVAILABLE" if not self._direct_http() and not st.mqtt_command_path_valid else None)
             def directional_blocker(charge):
                 direction = INTENT_CHARGE if charge else INTENT_DISCHARGE
                 budget_blocked_now = (self._http_zero_budget_blocked_intent == direction
                     and self._http_zero_recovery_block_reason() in st.active_limiters)
                 if ((budget_blocked_now or (st.command_not_effective_active and st.command_desired_intent == direction))
-                        and self._http_zero_recovery_exhausted(direction)
-                        and ac is not None and ac * (1 if charge else -1) <= 0):
+                        and self._recovery_waiting_for_change(direction)
+                        and ac is not None and (ac * (1 if charge else -1) <= 0
+                            or (budget_blocked_now and manual_limit_mismatch
+                                and demand.mode == ("FIXED_CHARGE" if charge else "FIXED_DISCHARGE")))):
                     return self._http_zero_recovery_block_reason()
                 prefix = "ZENDURE_CHARGE_CAP_" if charge else "ZENDURE_DISCHARGE_CAP_"
                 if any(str(x).startswith(prefix) for x in st.active_limiters):
@@ -7648,6 +8568,16 @@ class ZendureController:
                 key = "MAX_CHARGE_POWER_W" if charge else "MAX_DISCHARGE_POWER_W"
                 if cfg.get(key) == 0:
                     return "CONFIGURED_POWER_LIMIT_ZERO"
+                # This cycle's isolated dynamic-limit wait is a lack of
+                # control authority, not a direction-change preparation.
+                # Keep the independent observed AC flow as a separate fact.
+                # Never reuse an earlier cycle's limiter as a new blocker.
+                if (st.command_state_gate_state == COMMAND_GATE_WAIT_FULL_STATE
+                        and st.command_desired_intent == direction):
+                    for reason in ("DYNAMIC_ACTIVE_LIMIT_READBACK_CONFLICT",
+                                   "DYNAMIC_ACTIVE_LIMIT_READBACK_STALE"):
+                        if reason in st.active_limiters:
+                            return reason
                 return None
             # Both AC properties must be current; no legacy or pack-power
             # substitution, nor success inferred from an old effect flag.
@@ -7665,6 +8595,38 @@ class ZendureController:
                      or self._manual_counterflow_ac_qualified_locked(cfg, mono)))
             primary = (self._manual_counterflow_primary_locked(cfg, now, mono)
                        if counterflow_applicable and demand.mode in {"FIXED_CHARGE", "FIXED_DISCHARGE"} else None)
+            # Diagnostic only: a deduped current fixed request can remain
+            # materially different from freshly qualified active-limit and AC
+            # observations. Do not equate any nonzero flow with fulfilment.
+            # Do not broaden retry authority or infer a physical acceptance
+            # failure when the requested register already matches.
+            manual_limit_mismatch = False
+            desired = self._desired_command_batch
+            if (isinstance(self.mqtt, MqttBridge) and current and blocker is None
+                    and demand.manual_demand == "REQUIRED" and desired is not None
+                    and demand.mode in {"FIXED_CHARGE", "FIXED_DISCHARGE"}
+                    and desired.reason == "MANUAL_" + demand.mode
+                    and st.current_mode == desired.reason
+                    and desired.signed_target_w == self._current_signed_target()
+                    and desired.sequence_id == st.command_desired_sequence_id
+                    and desired.intent == st.command_desired_intent
+                    and st.command_state_gate_state == COMMAND_GATE_READY
+                    and st.command_publish_event == "COMMAND_BATCH_DEDUPED"
+                    and not self._preparation_pending and not st.command_neutralization_active
+                    and st._command_bound_device == cfg.get("DEVICE_ID")
+                    and ac is not None and ac * desired.signed_target_w > 0):
+                target = desired.signed_target_w
+                tolerance = max(10, int(cfg.get("COMMAND_EFFECT_TOLERANCE_W", 80) or 80),
+                                int(round(abs(target) * max(0.0, float(cfg.get("COMMAND_EFFECT_TOLERANCE_PERCENT", 10) or 0.0)) / 100.0)))
+                max_age = max(5, int(cfg.get("ZENDURE_COMMAND_STATE_FRESH_SECONDS", 30) or 30))
+                if st.refresh_bound_command_match(max_age) and st.zendure_command_state_complete:
+                    active_field = "INPUT_LIMIT" if target > 0 else "OUTPUT_LIMIT"
+                    limit = (st.zendure_command_input_limit_w if target > 0
+                             else st.zendure_command_output_limit_w)
+                    manual_limit_mismatch = bool(
+                        st.command_readback_mismatch_fields == active_field
+                        and type(limit) is int and limit > 0
+                        and abs(limit - abs(target)) > tolerance and abs(ac - target) > tolerance)
             previous = st.protection_execution_observation
             st.protection_execution_observation = assess_execution(
                 demand, observed_epoch=now, demand_current=current,
@@ -7674,7 +8636,8 @@ class ZendureController:
                 observed_ac_signed_w=ac,
                 previous_critical_need_seen=bool(previous and previous.critical_need_seen),
                 primary_signed_w=primary, counterflow_threshold_w=self._cross_charge_thresholds(cfg)[0],
-                counterflow_applicable=counterflow_applicable)
+                counterflow_applicable=counterflow_applicable,
+                manual_active_limit_mismatch=manual_limit_mismatch)
             st.capture_protection_incident_sample(cfg, mono)
 
     def finish_cycle(self, cfg: Dict[str, Any], loop_start: float) -> None:
@@ -7688,8 +8651,11 @@ class ZendureController:
                 if token.strip()
             }
             mode = self.state.current_mode
-            self.state.grid_power_used_for_control = path.startswith("GRID")
-            self.state.effective_export_power_used_for_control = path.startswith("GRID") and (
+            # A stale technical path is not evidence that this cycle admitted
+            # a grid observation. Preserve the actual admission decision.
+            self.state.grid_power_used_for_control = (
+                self.state.grid_power_used_for_control and path.startswith("GRID"))
+            self.state.effective_export_power_used_for_control = self.state.grid_power_used_for_control and (
                 "CHARGE_CONTROL" in path_tokens
                 or "CROSS_CHARGE" in path_tokens
                 or "REST_SURPLUS_HARVEST" in path_tokens

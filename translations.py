@@ -19,7 +19,7 @@ LIMITER_LABELS = {
     "MQTT_LOCAL_TRANSPORT_UNAVAILABLE": "Lokaler MQTT-Sendepfad nicht verfügbar",
     "LATE_EFFECT_GUARD": "Neutralisierungsprüfung noch offen",
     "COMMAND_CONTINUITY_UNAVAILABLE": "Safety-Persistenz nicht verfügbar",
-    "HTTP_ZERO_RECOVERY_BUDGET_EXHAUSTED": "Recovery-Versuchsbudget ausgeschöpft",
+    "COMMAND_RECOVERY_WAIT_CHANGE": "Warte auf geänderten Gerätezustand",
     "HTTP_ZERO_RECOVERY_HISTORY_UNAVAILABLE": "Recovery-Versuchshistorie nicht verfügbar",
     "SOC_STALE": "Zendure-SOC zu alt oder fehlt",
     "EVCC_STALE": "Primärspeicher-Daten zu alt",

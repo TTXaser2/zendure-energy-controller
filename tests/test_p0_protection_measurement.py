@@ -9,7 +9,9 @@ import time
 import pytest
 from measurement_v4 import MeasurementV4Logger, build_v4_row
 from measurement_v4_contract import (STANDARD_HEADER, EXTENDED_HEADER, V18_3_STANDARD_HEADER,
-    V18_3_EXTENDED_HEADER, P0_PROTECTION_FIELDS, header_hash, header_for_profile)
+    V18_3_EXTENDED_HEADER, P0_PROTECTION_FIELDS, P0_PRE_COMMAND_TRUTH_STANDARD_HEADER,
+    P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER, COMMAND_TRUTH_FIELDS, COMMAND_ISSUED_OBSERVATION_FIELDS,
+    P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER, P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER, header_hash, header_for_profile)
 from protection_execution import protection_measurement_values
 from tests.test_p0_protection_execution import demand, assess
 from tests.test_measurement_v4_writer import base_row, base_config
@@ -19,9 +21,12 @@ from tools.replay_web import _scan_csv_profile
 def test_exact_old_headers_and_additive_current_scalar_contract():
     assert hashlib.sha256(';'.join(V18_3_STANDARD_HEADER).encode()).hexdigest()=='c68c9a10bd0fc5c362b2ecaa41c8807b09c873a21e018e453a736a44e4031c1f'
     assert hashlib.sha256(';'.join(V18_3_EXTENDED_HEADER).encode()).hexdigest()=='77afa735ef95de0303ff892e2b48e8ce08e3e8e447ed6aa0ad05c2616239466c'
-    assert STANDARD_HEADER==V18_3_STANDARD_HEADER+P0_PROTECTION_FIELDS
-    assert len(STANDARD_HEADER)==304 and len(EXTENDED_HEADER)==307
-    assert header_hash(STANDARD_HEADER)=='b5cffc412ffa8b25'
+    assert P0_PRE_COMMAND_TRUTH_STANDARD_HEADER==V18_3_STANDARD_HEADER+P0_PROTECTION_FIELDS
+    assert len(P0_PRE_COMMAND_TRUTH_STANDARD_HEADER)==304 and len(P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER)==307
+    assert header_hash(P0_PRE_COMMAND_TRUTH_STANDARD_HEADER)=='b5cffc412ffa8b25'
+    assert P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER==P0_PRE_COMMAND_TRUTH_STANDARD_HEADER+COMMAND_TRUTH_FIELDS
+    assert STANDARD_HEADER==P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER+COMMAND_ISSUED_OBSERVATION_FIELDS
+    assert len(STANDARD_HEADER)==308 and len(EXTENDED_HEADER)==311
     assert all(not x.endswith('_json') for x in P0_PROTECTION_FIELDS)
 
 
@@ -64,7 +69,9 @@ def test_execution_not_joined_to_wrong_cycle(bad):
     assert row['protection_incident_persistence']=='NOT_CHECKED'
 
 
-@pytest.mark.parametrize('profile,old_header',[('standard',V18_3_STANDARD_HEADER),('extended',V18_3_EXTENDED_HEADER)])
+@pytest.mark.parametrize('profile,old_header',[('standard',V18_3_STANDARD_HEADER),('extended',V18_3_EXTENDED_HEADER),
+    ('standard',P0_PRE_COMMAND_TRUTH_STANDARD_HEADER),('extended',P0_PRE_COMMAND_TRUTH_EXTENDED_HEADER),
+    ('standard',P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER),('extended',P0_PRE_ISSUED_OBSERVATION_EXTENDED_HEADER)])
 def test_old_v18_3_file_rotates_and_both_headers_replayable(tmp_path,profile,old_header):
     cfg=base_config(str(tmp_path),profile)
     cfg['MEASUREMENT_LOG_FILE']='history.csv'

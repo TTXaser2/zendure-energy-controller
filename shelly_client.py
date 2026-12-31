@@ -7,6 +7,8 @@
 import requests
 from typing import Dict, Any
 
+from measurement import parse_grid_power
+
 
 class ShellyClient:
     def __init__(self) -> None:
@@ -21,4 +23,4 @@ class ShellyClient:
         if config.get("LOG_RAW_RESPONSE", False):
             print(f"[RAW] {data}")
 
-        return float(data["em:0"]["total_act_power"])
+        return parse_grid_power(data["em:0"]["total_act_power"])

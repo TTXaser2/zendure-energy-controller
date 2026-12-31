@@ -51,7 +51,9 @@ def test_reversal_zero_stable_mode_then_new_readback_and_latest_target(first,new
     command(c,new,101)
     assert calls(b)==[('input_limit','0'),('output_limit','0')]
     assert not s.command_last_dispatch_record.active_limit_accepted
-    assert s.command_issued_http_observation['issued_target_w'] is None
+    assert s.command_issued_http_observation['issued_target_w'] == 0
+    assert s.command_issued_http_observation['attempted_target_w'] == new
+    assert s.command_issued_http_observation['readback_scope'] == 'NEUTRALIZATION_LIMITS_ONLY'
     zero_report(c,cfg,r,103,2,prior)
     command(c,new,103.1)
     command(c,new,110)  # cache age alone cannot complete stability

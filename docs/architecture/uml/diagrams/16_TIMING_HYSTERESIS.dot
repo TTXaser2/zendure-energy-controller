@@ -1,9 +1,9 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="16 — V18.4.4: Zeitachsen und Bestätigungen", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="16 — V19.0.2: Zeitachsen und Bestätigungen", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
- cycle [label="Regelzyklus: Config / Worker-Generation → run_once → finish_cycle\nperf_counter misst Aufwand; sleep INTERVAL_SECONDS nach Arbeit\nMode-Dauer: Wall-Clock-Epoch (keine Harvest-/Fast-Zeitbasis)",fillcolor="#e9f4eb"];
+ cycle [label="Regelzyklus: Config / Worker-Generation → run_once → finish_cycle\nperf_counter misst Aufwand; sleep INTERVAL_SECONDS nach Arbeit\nMode-Dauer: monotonic; historische Wall-Clock-Epoche separat",fillcolor="#e9f4eb"];
  h [label="Harvest: vollständiges Grid/Primary-Token-Tupel\nÄnderung eines Tokens genügt; identische Tupel zählen nicht"];
  ht [label="Distinct: monotone Zeit seit letzter Beobachtung\nErstwert / zu große Lücke: nominaler Schritt, kein Stall-Bonus\nGap-Grenze: Minimum der konfig. Grid-/Primary-Timeouts"];
  hc [label="Entry: Eligibility baut Progress auf; inaktiv/ineligible baut ab\nHigh-SOC: konfig. Zeitfenster 60/30/15 s (Beispieldefaults)\nActive Hold: Countdown nur bei neuen Beobachtungen\nExit-SOC bei fehlender Eligibility, siehe Blatt 04"];

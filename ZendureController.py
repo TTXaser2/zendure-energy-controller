@@ -58,7 +58,12 @@ def _run_owned(instance_lock) -> None:
         state.instance_owner_lock_path = instance_lock.path
     state.ensure_graph_limit(int(config.get("GRAPH_HISTORY_LIMIT", 300)))
 
+    from pathlib import Path
+    from zen_http_command import selected
     mqtt_bridge = MqttBridge(state, config_manager.get, app_logger=app_logger)
+    mqtt_bridge.http_writer = selected(config, Path.home())
+    state.command_transport = "HTTP" if mqtt_bridge.http_writer else "MQTT"
+    app_logger.log(config, "[COMMAND] Schreibkanal " + state.command_transport)
     first_install_setup = config_manager.startup_mode() == "FIRST_INSTALL_SETUP"
     if first_install_setup:
         app_logger.log(config, "[MQTT] FIRST_INSTALL_SETUP: Verbindungsaufbau bis zum erforderlichen Neustart ausgesetzt")
@@ -91,10 +96,18 @@ def _run_owned(instance_lock) -> None:
         sma_energy_meter_client=SmaEnergyMeterClient(),
     )
 
+    from evcc_interlock import configured
+    guard = configured(config, Path.home())
+    if guard is not None:
+        mqtt_bridge.evcc = guard
+        state.evcc_interlock = "START"
+        guard.start()
+
     app = create_app(
         config_manager=config_manager,
         state=state,
         sma_energy_meter_client=controller.sma_energy_meter,
+        command_owner=controller,
     )
 
     def request_shutdown(signum, frame) -> None:  # type: ignore[no-untyped-def]
@@ -138,6 +151,8 @@ def _run_owned(instance_lock) -> None:
         except Exception:
             pass
         try:
+            if mqtt_bridge.evcc is not None:
+                mqtt_bridge.evcc.close()
             controller.close()
         except Exception:
             pass

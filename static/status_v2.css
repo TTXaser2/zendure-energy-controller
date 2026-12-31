@@ -345,3 +345,16 @@ html[data-theme="dark"] .zec-wordmark{color:#f4f7fb}
 .zec-zendure-card .zec-card-actions{flex:0 1 auto;max-width:100%;margin-inline-start:auto}
 .zec-zendure-card .zec-warning-chip{height:auto;min-height:24px;min-width:0;max-width:100%;padding:4px 9px;white-space:normal;overflow:visible;text-overflow:clip;line-height:1.2;text-align:start}
 .zec-warning-chip [data-zec-warning-label]{min-width:0;overflow-wrap:anywhere}
+
+.zec-care-alert:not([hidden]) {
+  margin: 12px auto 0;
+  max-width: min(96%, 1800px);
+  padding: .8rem 1rem;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  color: var(--zec-text);
+  background: var(--zec-amber-soft);
+  border-left: 4px solid var(--zec-amber);
+  font-weight: 600;
+  line-height: 1.45;
+}

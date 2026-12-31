@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from graph_core_v3 import (
+    INT64_MIN, INT64_MAX, valid_graph_timestamp,
     ENTITY_BINDING_ENTITY_TABLE,
     ENTITY_BINDING_SYSTEM_PRIMARY,
     ENTITY_BINDING_SYSTEM_ZENDURE,
@@ -94,6 +95,29 @@ _ENTITY_LABEL_KEYS: Dict[str, str] = {
 
 class GraphQueryError(RuntimeError):
     pass
+
+
+def _sqlite_integer(value: Any, reason: str) -> int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError("bool is not a timestamp or identity")
+        result = int(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise GraphQueryError(reason) from exc
+    if not INT64_MIN <= result <= INT64_MAX:
+        raise GraphQueryError(reason)
+    return result
+
+
+def _query_timestamp(value: Any) -> int:
+    result = _sqlite_integer(value, "INVALID_TIME_RANGE")
+    if valid_graph_timestamp(result) is None:
+        raise GraphQueryError("INVALID_TIME_RANGE")
+    return result
+
+
+def _query_window(start: Any, end: Any) -> Tuple[int, int]:
+    return _query_timestamp(start), _query_timestamp(end)
 
 
 @dataclass(frozen=True)
@@ -177,7 +201,7 @@ def _schema_version(conn: sqlite3.Connection) -> Optional[int]:
 
 
 def plan_query(start_ms: int, end_ms: int, *, resolution: str = "auto", purpose: str = "overview") -> QueryPlan:
-    start_ms, end_ms = int(start_ms), int(end_ms)
+    start_ms, end_ms = _query_window(start_ms, end_ms)
     if end_ms <= start_ms:
         raise GraphQueryError("INVALID_TIME_RANGE")
     span = end_ms - start_ms
@@ -429,17 +453,68 @@ def _recorded_readback_snapshot(conn, event, timestamps, values, desired, start_
 
 def _command_event_to_dict(row: Mapping[str, Any]) -> Dict[str, Any]:
     item = dict(row)
-    for key in ("requested_target_dw", "desired_target_dw", "input_limit_dw", "output_limit_dw", "effect_reference_dw"):
+    for key in ("requested_target_dw", "desired_target_dw", "input_limit_dw", "output_limit_dw", "effect_reference_dw", "issued_target_dw"):
         if key in item:
             item[key.replace("_dw", "_w")] = decode_scaled(item.pop(key), scale=10)
+    item.setdefault("issued_target_w", None)
+    if item.get("event_type") == "PUBLISHED":
+        item["command_truth_status"] = item.get("command_truth_status") or "LEGACY_UNBOUND"
+    # Full evidence is only retrieved for the selected command, not every
+    # overview event. Retain the identity and scalar qualification here.
+    item.pop("command_truth_json", None)
+    item.pop("command_evidence_key", None)
     return item
+
+
+# Persisted receipt identities are a stronger ordering key than wall time.
+# A MEASUREMENT_ANCHOR is only an upper bound, not a publish timestamp.
+# Never compare sequence numbers across sessions, runs, entities or legacy rows.
+_DISPATCH_ORDER_BOUND = (
+    "COALESCE((command_evidence_key='DISPATCH' AND "
+    "command_truth_status IN ('BOUND_LOCAL_ACCEPTED','BOUND_LOCAL_PARTIAL') AND "
+    "typeof(dispatch_session_id)='text' AND length(dispatch_session_id)>0 AND "
+    "typeof(dispatch_sequence_id)='integer' AND dispatch_sequence_id>0),0)"
+)
+
+
+def _dispatch_order_identity(row: Mapping[str, Any]) -> Optional[Tuple[str, int]]:
+    item = dict(row)
+    session, sequence = item.get("dispatch_session_id"), item.get("dispatch_sequence_id")
+    if (item.get("command_evidence_key") == "DISPATCH"
+            and item.get("command_truth_status") in {"BOUND_LOCAL_ACCEPTED", "BOUND_LOCAL_PARTIAL"}
+            and isinstance(session, str) and session
+            and type(sequence) is int and sequence > 0):
+        return session, sequence
+    return None
+
+
+def _command_truth_context(conn, event_row):
+    event = _command_event_to_dict(event_row)
+    truth = {"status": event.get("command_truth_status") or "LEGACY_UNBOUND",
+             "issued_target_w": event.get("issued_target_w"), "desired_target_w": event.get("desired_target_w"),
+             "dispatch_session_id": event.get("dispatch_session_id"), "dispatch_sequence_id": event.get("dispatch_sequence_id"),
+             "timestamp_kind": event.get("command_timestamp_kind"), "receipt": None, "observations": [],
+             "observations_truncated": False, "device_ack": False}
+    if not truth["dispatch_session_id"] or truth["dispatch_sequence_id"] is None or truth["status"] not in {"BOUND_LOCAL_ACCEPTED", "BOUND_LOCAL_PARTIAL"}:
+        return truth
+    try:
+        truth["receipt"] = json.loads(event_row["command_truth_json"])
+        rows = conn.execute("SELECT command_truth_json FROM graph_command_events WHERE run_id=? AND entity_id IS ? "
+            "AND dispatch_session_id=? AND dispatch_sequence_id=? AND publish_event_id=? AND event_type='ISSUED_HTTP_OBSERVATION' "
+            "ORDER BY event_id LIMIT 65", (event["run_id"], event["entity_id"], truth["dispatch_session_id"],
+                                          truth["dispatch_sequence_id"], event["publish_event_id"])).fetchall()
+        truth["observations_truncated"] = len(rows) > 64
+        truth["observations"] = [json.loads(row[0]) for row in rows[:64]]
+    except (ValueError, TypeError, IndexError, KeyError):
+        truth.update(status="INVALID_EVIDENCE", issued_target_w=None, receipt=None, observations=[])
+    return truth
 
 
 def _query_events(conn: sqlite3.Connection, start_ms: int, end_ms: int, *, limit: int) -> Dict[str, Any]:
     rows = conn.execute(
         """
         SELECT * FROM graph_command_events
-         WHERE ts_ms>=? AND ts_ms<=?
+         WHERE ts_ms>=? AND ts_ms<=? AND event_type NOT IN ('ISSUED_HTTP_OBSERVATION','DISPATCH_ATTEMPT')
          ORDER BY ts_ms,event_id
          LIMIT ?
         """,
@@ -1129,6 +1204,10 @@ def _primary_limit_point(payload, index):
             "history_status": payload.get("status") or "UNKNOWN_HISTORY"}
 
 
+MINUTE_BOUNDS = ("SELECT (SELECT MIN(bucket_start_ms) FROM measurement_1min), "
+                 "(SELECT MAX(bucket_start_ms) FROM measurement_1min)")
+
+
 class GraphQueryService:
     def __init__(self, *, cache_max_entries: int = CACHE_MAX_ENTRIES, cache_ttl_s: float = CACHE_TTL_S) -> None:
         self.cache_max_entries = max(0, int(cache_max_entries))
@@ -1172,9 +1251,8 @@ class GraphQueryService:
             missing_required = sorted(required - tables)
             first_ms = last_ms = None
             if "measurement_1min" in tables:
-                row = conn.execute(
-                    "SELECT MIN(bucket_start_ms), MAX(bucket_start_ms) FROM measurement_1min"
-                ).fetchone()
+                # Single consistent read snapshot, two endpoint seeks.
+                row = conn.execute(MINUTE_BOUNDS).fetchone()
                 if row:
                     first_ms, last_ms = row[0], row[1]
             return {
@@ -1273,7 +1351,7 @@ class GraphQueryService:
         resolution: str = "auto",
         include_storage_soc_quality: bool = False,
     ) -> Dict[str, Any]:
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         if end_ms <= start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
         if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:
@@ -1419,7 +1497,7 @@ class GraphQueryService:
         event_limit: int = DEFAULT_EVENT_LIMIT,
         include_sample_metadata: bool = False,
     ) -> Dict[str, Any]:
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         ids = _validate_series(series_ids)
         if end_ms <= start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
@@ -1476,7 +1554,7 @@ class GraphQueryService:
 
     def config_timeline(self, path: str, start_ms: int, end_ms: int) -> Dict[str, Any]:
         """Return sparse historical effective-config rows through the V3 service."""
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         if end_ms <= start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
         if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:
@@ -1509,7 +1587,7 @@ class GraphQueryService:
         this compatibility path.  Existing consumers keep their point-shaped
         payload while numeric/history semantics come from ``overview()``.
         """
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         ids = (
             "grid_power_w", "raw_grid_power_w", "target_final_w",
             "zendure_actual_power_w", "pv_power_w", "house_power_w",
@@ -1649,7 +1727,7 @@ class GraphQueryService:
         runs, retention, coverage or evidence. Those belong to the analysis
         workspace, not to the small status chart.
         """
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         if end_ms <= start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
         if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:
@@ -1788,7 +1866,7 @@ class GraphQueryService:
         series_ids: Optional[Sequence[str]] = None,
         resolution: str = "highres",
     ) -> Dict[str, Any]:
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         if end_ms < start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
         if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:
@@ -1832,8 +1910,9 @@ class GraphQueryService:
         new historical truth is synthesized in the inspector layer.
         """
         ids = _validate_series(series_ids)
-        target = int(ts_ms)
+        target = _query_timestamp(ts_ms)
         tolerance = max(0, min(int(tolerance_ms), 60_000))
+        _query_window(target - tolerance, target + tolerance)
         conn = self._open_v3(path)
         started = time.perf_counter()
         try:
@@ -1874,6 +1953,7 @@ class GraphQueryService:
             runs = _query_runs(conn, context_ms, context_ms)
 
             linked_event = None
+            linked_command_truth = None
             publish_id = correlation.get("publish_event_id") if correlation else None
             run_id = correlation.get("run_id") if correlation else None
             if publish_id is not None:
@@ -1891,6 +1971,7 @@ class GraphQueryService:
                     ).fetchone()
                 if event_row is not None:
                     linked_event = _command_event_to_dict(event_row)
+                    linked_command_truth = _command_truth_context(conn, event_row)
                     correlation["linked_event_id"] = int(event_row["event_id"])
 
             evidence_start = max(0, context_ms - tolerance)
@@ -1975,6 +2056,7 @@ class GraphQueryService:
                 "groups": groups,
                 "correlation": correlation,
                 "linked_command_event": linked_event,
+                "linked_command_truth": linked_command_truth,
                 "protection_observation": {
                     "sample_ms": actual_ms,
                     "values": decode_protection_sample(row),
@@ -2014,7 +2096,8 @@ class GraphQueryService:
         anchors, not presumed contiguous or chronologically allocated.
         This endpoint conveys no command-effect or physical-care evidence.
         """
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        event_id = _sqlite_integer(event_id, "INVALID_COMMAND_EVENT")
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         if start_ms < 0 or end_ms <= start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
         if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:
@@ -2022,7 +2105,7 @@ class GraphQueryService:
         conn = self._open_v3(path)
         try:
             anchor = conn.execute(
-                "SELECT event_id,ts_ms,run_id,entity_id,event_type FROM graph_command_events WHERE event_id=?",
+                "SELECT * FROM graph_command_events WHERE event_id=?",
                 (int(event_id),),
             ).fetchone()
             if anchor is None:
@@ -2044,27 +2127,51 @@ class GraphQueryService:
                 "AND run_id=? AND " + identity_clause + " AND ts_ms>=? AND ts_ms<=? "
             )
             params = (int(run_id),) + identity_args + (start_ms, end_ms)
-            previous = conn.execute(
-                "SELECT event_id,ts_ms" + common +
-                "AND (ts_ms<? OR (ts_ms=? AND event_id<?)) "
-                "ORDER BY ts_ms DESC,event_id DESC LIMIT 1",
-                params + (ts, ts, int(event_id)),
-            ).fetchone()
-            following = conn.execute(
-                "SELECT event_id,ts_ms" + common +
-                "AND (ts_ms>? OR (ts_ms=? AND event_id>?)) "
-                "ORDER BY ts_ms,event_id LIMIT 1",
-                params + (ts, ts, int(event_id)),
-            ).fetchone()
+            identity = _dispatch_order_identity(anchor)
+            if identity is not None:
+                session, sequence = identity
+                scoped = common + "AND " + _DISPATCH_ORDER_BOUND + " AND dispatch_session_id=? "
+                previous = conn.execute(
+                    "SELECT event_id,ts_ms" + scoped + "AND dispatch_sequence_id<? "
+                    "ORDER BY dispatch_sequence_id DESC,event_id DESC LIMIT 1",
+                    params + (session, sequence),
+                ).fetchone()
+                following = conn.execute(
+                    "SELECT event_id,ts_ms" + scoped + "AND dispatch_sequence_id>? "
+                    "ORDER BY dispatch_sequence_id,event_id LIMIT 1",
+                    params + (session, sequence),
+                ).fetchone()
+                order = ["dispatch_sequence_id", "event_id"]
+                scope = "BOUND_DISPATCH_SESSION"
+            else:
+                # Old read-only V3 databases may not yet have evidence columns.
+                # A legacy anchor cannot silently cross into a receipt session.
+                if "command_evidence_key" in anchor.keys():
+                    common += "AND NOT " + _DISPATCH_ORDER_BOUND + " "
+                previous = conn.execute(
+                    "SELECT event_id,ts_ms" + common +
+                    "AND (ts_ms<? OR (ts_ms=? AND event_id<?)) "
+                    "ORDER BY ts_ms DESC,event_id DESC LIMIT 1",
+                    params + (ts, ts, int(event_id)),
+                ).fetchone()
+                following = conn.execute(
+                    "SELECT event_id,ts_ms" + common +
+                    "AND (ts_ms>? OR (ts_ms=? AND event_id>?)) "
+                    "ORDER BY ts_ms,event_id LIMIT 1",
+                    params + (ts, ts, int(event_id)),
+                ).fetchone()
+                order = ["ts_ms", "event_id"]
+                scope = "LEGACY_TIMESTAMP_ORDER"
             return {
                 "contract_version": 1, "event_id": int(event_id), "ts_ms": ts,
                 "run_id": int(run_id), "entity_id": int(entity_id) if entity_id is not None else None,
                 "from_ms": start_ms, "to_ms": end_ms,
                 "previous": dict(previous) if previous is not None else None,
                 "next": dict(following) if following is not None else None,
-                "boundary_message": "Keine weitere persistierte Publish-Aufzeichnung im Zeitraum",
+                "boundary_message": ("Keine weitere persistierte Publish-Aufzeichnung derselben Dispatch-Sitzung im Zeitraum"
+                                     if identity is not None else "Keine weitere historische ungebundene Publish-Aufzeichnung im Zeitraum"),
                 "meta": {"read_only": True, "event_type": "PUBLISHED",
-                         "sort": ["ts_ms", "event_id"],
+                         "sort": order, "order_scope": scope,
                          "effectiveness_from_publish_alone": False,
                          "causal_attribution": "NOT_PROVEN"},
             }
@@ -2098,14 +2205,15 @@ class GraphQueryService:
             event_row = None
             if event_id is not None:
                 event_row = conn.execute(
-                    "SELECT * FROM graph_command_events WHERE event_id=?", (int(event_id),)
+                    "SELECT * FROM graph_command_events WHERE event_id=?", (_sqlite_integer(event_id, "INVALID_COMMAND_EVENT"),)
                 ).fetchone()
                 if event_row is None:
                     raise GraphQueryError("UNKNOWN_COMMAND_EVENT")
                 if str(event_row["event_type"] or "").upper() != "PUBLISHED":
                     raise GraphQueryError("COMMAND_EVENT_NOT_PUBLISHED")
             else:
-                target = int(ts_ms if ts_ms is not None else time.time() * 1000)
+                target = _query_timestamp(ts_ms if ts_ms is not None else time.time() * 1000)
+                _query_window(target - tolerance, target + tolerance)
                 event_row = conn.execute(
                     "SELECT * FROM graph_command_events WHERE event_type='PUBLISHED' AND ts_ms BETWEEN ? AND ? "
                     "ORDER BY ABS(ts_ms-?),ts_ms,event_id LIMIT 1",
@@ -2114,9 +2222,11 @@ class GraphQueryService:
                 if event_row is None:
                     raise GraphQueryError("COMMAND_EVENT_NOT_FOUND")
             event = _command_event_to_dict(event_row)
+            command_truth = _command_truth_context(conn, event_row)
             event_ts = int(event["ts_ms"])
             start_ms = event_ts - before
             requested_end_ms = event_ts + after
+            _query_window(start_ms, requested_end_ms)
 
             # A Command-Follow result belongs to exactly one persisted publish.
             # Later publishes may continue the same controller intent, but their
@@ -2125,26 +2235,49 @@ class GraphQueryService:
             # the same run/entity and expose that boundary explicitly.
             run_id = event.get("run_id")
             entity_id = event.get("entity_id")
-            params: List[Any] = [int(run_id), event_ts, event_ts, int(event["event_id"])]
-            entity_clause = "entity_id IS NULL"
-            if entity_id is not None:
-                entity_clause = "entity_id=?"
-                params.append(int(entity_id))
-            next_publish_row = conn.execute(
-                "SELECT * FROM graph_command_events WHERE event_type='PUBLISHED' AND run_id=? "
-                "AND (ts_ms>? OR (ts_ms=? AND event_id>?)) AND " + entity_clause +
-                " ORDER BY ts_ms,event_id LIMIT 1",
-                tuple(params),
-            ).fetchone()
+            identity = _dispatch_order_identity(event_row)
+            common = " FROM graph_command_events WHERE event_type='PUBLISHED' AND run_id IS ? AND entity_id IS ? "
+            params = (run_id, entity_id)
+            foreign_publish_boundary = None
+            if identity is not None:
+                session, sequence = identity
+                next_publish_row = conn.execute(
+                    "SELECT *" + common + "AND " + _DISPATCH_ORDER_BOUND +
+                    " AND dispatch_session_id=? AND dispatch_sequence_id>? "
+                    "ORDER BY dispatch_sequence_id,event_id LIMIT 1",
+                    params + (session, sequence),
+                ).fetchone()
+                # A different/unbound session in the same run is not an ordered
+                # successor. It can invalidate temporal attribution, however.
+                foreign_publish_boundary = conn.execute(
+                    "SELECT MIN(ts_ms)" + common + "AND event_id<>? AND ts_ms BETWEEN ? AND ? "
+                    "AND NOT (" + _DISPATCH_ORDER_BOUND + " AND dispatch_session_id IS ?)",
+                    params + (event["event_id"], event_ts, requested_end_ms, session),
+                ).fetchone()[0]
+            else:
+                next_publish_row = conn.execute(
+                    "SELECT *" + common + "AND (ts_ms>? OR (ts_ms=? AND event_id>?)) "
+                    "ORDER BY ts_ms,event_id LIMIT 1",
+                    params + (event_ts, event_ts, int(event["event_id"])),
+                ).fetchone()
             next_publish = _command_event_to_dict(next_publish_row) if next_publish_row is not None else None
             next_publish_ms = int(next_publish["ts_ms"]) if next_publish is not None else None
-            censored = next_publish_ms is not None and next_publish_ms <= requested_end_ms
-            if censored and next_publish_ms > event_ts:
+            # A later dispatch with an approximate sample-time anchor can have
+            # happened at any earlier time after the selected dispatch. Never
+            # use its upper bound as a safe effect window. Clock reversals and
+            # same-ms writes also cannot establish a separating wall time.
+            next_time_unbound = next_publish is not None and (
+                next_publish.get("command_timestamp_kind") == "MEASUREMENT_ANCHOR"
+                or (identity is not None and next_publish.get("command_timestamp_kind") != "PUBLISH_EPOCH")
+                or next_publish_ms <= event_ts)
+            time_ambiguous = bool((identity is not None and command_truth["timestamp_kind"] != "PUBLISH_EPOCH")
+                                  or next_time_unbound or foreign_publish_boundary is not None)
+            censored = bool(next_publish is not None and (next_time_unbound or next_publish_ms <= requested_end_ms))
+            if censored and not time_ambiguous:
                 end_ms = next_publish_ms - 1
-            elif censored:
-                # Same-ms publishes cannot be separated from raw samples by the
-                # current millisecond storage key. Keep the event timestamp only
-                # and flag the ambiguity instead of attributing later time.
+            elif censored or foreign_publish_boundary is not None:
+                # Display the anchor and baseline as context, not as the
+                # selected operation's measured outcome.
                 end_ms = event_ts
             else:
                 end_ms = requested_end_ms
@@ -2188,6 +2321,24 @@ class GraphQueryService:
                 if post_pairs:
                     desired_target = post_pairs[0][1]
             desired_target = None if desired_target is None else float(desired_target)
+            # Keep historic desired-only metrics explicitly descriptive. For
+            # instrumented events, compare to the actual local power operation,
+            # never a future target or a batch whose exact time is unknown.
+            snapshot_desired_target = desired_target
+            reference_kind = "LEGACY_DESIRED_ONLY"
+            if command_truth["status"] != "LEGACY_UNBOUND":
+                if (command_truth["status"] == "BOUND_LOCAL_ACCEPTED"
+                        and command_truth["timestamp_kind"] == "PUBLISH_EPOCH"
+                        and command_truth["issued_target_w"] is not None):
+                    desired_target = float(command_truth["issued_target_w"])
+                    reference_kind = "ACTUAL_LOCAL_ISSUED"
+                else:
+                    desired_target = None
+                    reference_kind = "ISSUED_UNKNOWN_OR_TIME_UNBOUND"
+
+            if time_ambiguous:
+                desired_target = None
+                reference_kind = "ISSUED_UNKNOWN_OR_TIME_UNBOUND"
 
             raw_actual_values = list(series.get("zendure_actual_power_w") or [])
             quality_flags = list(numeric.get("quality_flags") or [])
@@ -2309,7 +2460,13 @@ class GraphQueryService:
                     }
 
             readback_payload["evidence_kind"] = "NUMERIC_REGISTER_EQUALITY_ONLY"
-            recorded_readback = _recorded_readback_snapshot(conn, event, timestamps, readback_values, desired_target, start_ms, end_ms)
+            recorded_readback = _recorded_readback_snapshot(conn, event, timestamps, readback_values,
+                                                           None if time_ambiguous else snapshot_desired_target, start_ms, end_ms)
+            if time_ambiguous:
+                recorded_readback["reason"] = "PUBLISH_ORDER_TIME_UNBOUND"
+            recorded_readback["reference_kind"] = "DESIRED_STATE_SNAPSHOT_ONLY"
+            direction_payload["reference_kind"] = reference_kind
+            readback_payload["reference_kind"] = reference_kind
 
             tracking_errors: List[Tuple[int, float]] = []
             if desired_target is not None:
@@ -2326,6 +2483,7 @@ class GraphQueryService:
                 "best_abs_error_w": min((x[1] for x in tracking_errors), default=None),
                 "last_abs_error_w": tracking_errors[-1][1] if tracking_errors else None,
                 "sample_count": len(tracking_errors),
+                "reference_kind": reference_kind,
             }
 
             interval_payload = _query_intervals(conn, start_ms, end_ms, limit=2000)
@@ -2354,8 +2512,8 @@ class GraphQueryService:
             elif "COMMAND_PENDING" in effect_categories:
                 recorded_status = "PENDING_RECORDED"
             controller_assessment = {
-                "status": recorded_status,
-                "categories": effect_categories,
+                "status": "UNKNOWN" if time_ambiguous else recorded_status,
+                "categories": [] if time_ambiguous else effect_categories,
                 "source": "PERSISTED_COMMAND_EFFECT_INTERVALS",
                 "independent_wp8_verdict": False,
             }
@@ -2390,6 +2548,7 @@ class GraphQueryService:
             return {
                 "contract_version": 1,
                 "event": event,
+                "command_truth": command_truth,
                 "window": {
                     "from_ms": start_ms,
                     "requested_from_ms": requested_start_ms,
@@ -2405,6 +2564,10 @@ class GraphQueryService:
                     "next_publish_event_id": int(next_publish["event_id"]) if next_publish is not None else None,
                     "next_publish_ms": next_publish_ms,
                     "same_timestamp_publish_ambiguity": bool(censored and next_publish_ms == event_ts),
+                    "publish_order_time_ambiguous": time_ambiguous,
+                    "foreign_publish_boundary_ms": foreign_publish_boundary,
+                    "publish_order_scope": "BOUND_DISPATCH_SESSION" if identity is not None else "LEGACY_TIMESTAMP_ORDER",
+                    "next_publish_timestamp_kind": next_publish.get("command_timestamp_kind") if next_publish is not None else None,
                 },
                 "timeline": {
                     "format": FORMAT_COLUMNAR_V1,
@@ -2483,7 +2646,7 @@ class GraphQueryService:
         raw = str(trigger_id or "").strip()
         if raw.startswith("event:"):
             try:
-                ident = int(raw.split(":", 1)[1])
+                ident = _sqlite_integer(raw.split(":", 1)[1], "INVALID_EPISODE_TRIGGER")
             except Exception as exc:
                 raise GraphQueryError("INVALID_EPISODE_TRIGGER") from exc
             row = conn.execute("SELECT * FROM graph_command_events WHERE event_id=?", (ident,)).fetchone()
@@ -2494,7 +2657,7 @@ class GraphQueryService:
             return GraphQueryService._episode_trigger_from_row(row, "PUBLISHED_EVENT")
         if raw.startswith("interval:"):
             try:
-                ident = int(raw.split(":", 1)[1])
+                ident = _sqlite_integer(raw.split(":", 1)[1], "INVALID_EPISODE_TRIGGER")
             except Exception as exc:
                 raise GraphQueryError("INVALID_EPISODE_TRIGGER") from exc
             row = conn.execute(
@@ -2516,7 +2679,7 @@ class GraphQueryService:
         *,
         limit: int = 500,
     ) -> Dict[str, Any]:
-        start_ms, end_ms = int(start_ms), int(end_ms)
+        start_ms, end_ms = _query_window(start_ms, end_ms)
         if end_ms <= start_ms:
             raise GraphQueryError("INVALID_TIME_RANGE")
         if end_ms - start_ms > DEFAULT_MAX_WINDOW_MS:

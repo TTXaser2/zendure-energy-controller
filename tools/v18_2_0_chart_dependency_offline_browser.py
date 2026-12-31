@@ -5,6 +5,7 @@
 This does NOT prove real Chart.js parity. No physical Pi or controller is touched.
 """
 from __future__ import annotations
+import os
 import json
 from pathlib import Path
 import sys
@@ -19,7 +20,7 @@ page_html = render_graph_page('<!doctype html><html lang="de"><head></head><body
 # The browser has NO Chart global, and no real or fake graph API data is provided.
 results=[]
 with sync_playwright() as pw:
-    browser=pw.chromium.launch(headless=True,executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+    browser=pw.chromium.launch(headless=True,executable_path=os.environ.get('ZEC_QA_CHROMIUM','/usr/bin/chromium'),args=['--no-sandbox'])
     for width in (320,390,1280):
         browser_errors=[]; graph_requests=[]
         ctx=browser.new_context(viewport={'width':width,'height':850},locale='de-DE')

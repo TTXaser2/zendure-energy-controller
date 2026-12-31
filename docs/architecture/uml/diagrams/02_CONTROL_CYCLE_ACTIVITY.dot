@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="02 — V18.4.4: run_once() Control Cycle", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="02 — V19.0.2: run_once() Control Cycle", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -7,9 +7,9 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  tel [label="API-Snapshot, unabhängige Bedarfsermittlung,\nSMA-Status, Displaymetriken\nNachtfenster-Exit ggf. neutralisieren; Fast vorbereiten"];
  man [label="Manual ≠ AUTO?",shape=diamond]; mh [label="Fast 0 / Harvest reset\nDisplay-Grid best effort; Manual-Handler"];
  night [label="Nacht aktiv?",shape=diamond]; ns [label="Fast 0 / Harvest reset\nSOC frisch?",shape=diamond]; nr [label="Reserve erreicht?",shape=diamond]; nh [label="Fixer Night-Handler\ninkl. effektiver SOC-Untergrenze"]; pause [label="Nachtbasis ggf. neutralisieren\nAUTO weiterhin möglich"];
- soc [label="SOC frisch?",shape=diamond]; grid [label="Grid-Control-Messung gültig?",shape=diamond]; care [label="Display-/Cross-Charge-Metriken\nPV-Proposal + Grid-Policy/Persistenz"];
+ soc [label="SOC frisch?",shape=diamond]; grid [label="Grid-Control-Messung numerisch gültig und frisch?",shape=diamond]; care [label="Display-/Cross-Charge-Metriken\nPV-Proposal + Grid-Policy/Persistenz"];
  cd [label="Care-Grid-Dispatch übernimmt?",shape=diamond]; careend [label="Ein Command-Owner: Grid/Notladung,\nVeto oder Neutralisierung"];
- floor [label="Nacht MIN / Care-Reserve Guards\nRückkehr SAFE_STATE nur qualifiziert"];
+ floor [label="Fensterende: alte Neutralisierung ggf. abwarten\nNacht-MIN / Care-R: Entladung sperren, Exportpfad erhalten\nQualifiziertes positives MIN-Ziel nur zur Neubewertung\nStale-HOLD-Rückkehr: typisierte Ursache, frische Pflichtdaten und\npost-Fault-Neutralität, keine offenen Guards (01/10)"];
  blocked [label="Guard beendet Zyklus?",shape=diamond]; harvest [label="Harvest-Zustand aktualisieren"];
  cc [label="Cross-Charge korrigiert altes Target?",shape=diamond]; ccend [label="Korrektur / Fast 0"];
  fast [label="Fast aktiv / Baseline-Rückkehr\nUND Importabbruch oder zu wenig Export?",shape=diamond]; db [label="Grid im Deadband?",shape=diamond]; ex [label="Care-Extra / Care-Return / Grid-Care aktiv\noder High-SOC-Harvest aktiv?",shape=diamond]; imp [label="Import?",shape=diamond]; ret [label="Care-PV aktiv / Return pending?",shape=diamond]; ch [label="handle_charge\nBaseline, Care/Fast, Cross-Charge, Command"]; dis [label="handle_discharge"]; hold [label="handle_deadband\nHOLD / Ramp-down / Korrektur"]; 

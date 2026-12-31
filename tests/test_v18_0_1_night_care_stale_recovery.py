@@ -1,6 +1,7 @@
 """V18.0.1: evidence-gated recovery from historical night-SOC SAFE_STATE."""
 import time
 import unittest
+from state import SafeStateCause
 from tests.test_battery_care_discharge_floor import care_cfg
 from tests.test_operation_priority import make_controller, fresh_state, OkShelly
 
@@ -13,7 +14,7 @@ class NightCareStaleRecoveryTests(unittest.TestCase):
         ctrl, state, mqtt, _ = make_controller(cfg, state=state, shelly=OkShelly(400))
         ctrl.is_night_discharge_active = lambda _cfg: True
         with state.lock:
-            state.current_mode = 'SAFE_STATE'
+            state.set_mode('SAFE_STATE', safe_state_cause=SafeStateCause.NIGHT_SOC_STALE)
             state.control_reason = 'Nachtmodus blockiert: Zendure SOC fehlt oder ist veraltet'
             state.last_output_power = 0
             state.last_input_power = 0
@@ -24,14 +25,14 @@ class NightCareStaleRecoveryTests(unittest.TestCase):
             state.actual_zendure_system_signed_power = 0
         return ctrl,cfg,state,mqtt
 
-    def test_fresh_soc_and_confirmed_neutral_recover_without_publish(self):
+    def test_epoch_only_confirmation_cannot_authorize_recovery(self):
         ctrl,cfg,state,mqtt = self.prepare()
         ctrl.run_once(cfg)
-        self.assertEqual(state.current_mode, 'HOLD')
+        self.assertEqual(state.current_mode, 'SAFE_STATE')
         self.assertIn('BATTERY_CARE_RESERVE', state.active_limiters)
         self.assertEqual(state.last_output_power, 0)
         self.assertEqual(mqtt.commands, [])
-        self.assertNotIn('veraltet', state.control_reason)
+        self.assertIn('veraltet', state.control_reason)
         ctrl.run_once(cfg)
         self.assertEqual(mqtt.commands, [])
 
@@ -53,6 +54,7 @@ class NightCareStaleRecoveryTests(unittest.TestCase):
     def test_unrelated_safe_state_cannot_be_silently_recovered(self):
         ctrl,cfg,state,_=self.prepare()
         with state.lock:
+            state.set_mode('SAFE_STATE')
             state.control_reason = 'Fehlender Commandpfad'
         ctrl.run_once(cfg)
         self.assertEqual(state.current_mode, 'SAFE_STATE')

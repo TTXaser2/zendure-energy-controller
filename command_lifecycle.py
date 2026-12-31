@@ -137,9 +137,38 @@ class BatchDispatchRecord:
             r.field == field and r.accepted and type(r.value) is int
             and r.value == expected for r in self.receipts))
 
+    @property
+    def signed_issued_w(self):
+        """Unambiguous locally accepted power operation, never device effect.
+
+        Use actual typed receipt payloads only. Mode/smart-only, incomplete,
+        rejected and contradictory operations cannot imply a signed target.
+        """
+        if self.status != LOCAL_ACCEPTED:
+            return None
+        power = [r for r in self.receipts if r.accepted and r.field in {"input_limit", "output_limit"}]
+        if not power or any(not r.attempted or type(r.value) is not int or r.value < 0 for r in power):
+            return None
+        values = {r.field: r.value for r in power}
+        if len(values) != len(power):
+            return None
+        if values == {"input_limit": 0, "output_limit": 0}:
+            return 0
+        active = [(field, value) for field, value in values.items() if value > 0]
+        if len(active) != 1:
+            return None
+        field, value = active[0]
+        # The owner qualifies direction/static registers before the active
+        # write. Do not reconstruct a different intent from desired watts.
+        expected = {INTENT_CHARGE: "input_limit", INTENT_DISCHARGE: "output_limit"}.get(self.desired.intent)
+        if field != expected or not self.active_limit_accepted:
+            return None
+        return value if field == "input_limit" else -value
+
     def as_dict(self) -> Dict[str, object]:
         from dataclasses import asdict
         return {**asdict(self), "status": self.status,
+                "signed_issued_w": self.signed_issued_w,
                 "accepted_fields": list(self.accepted_fields),
                 "active_limit_accepted": self.active_limit_accepted}
 

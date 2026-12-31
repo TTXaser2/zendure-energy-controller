@@ -126,7 +126,10 @@ class MeasurementV4WriterTests(unittest.TestCase):
             self.assertEqual("AUTO", rows[0]["operating_mode"])
             self.assertEqual("CHARGE", rows[0]["control_intent"])
             self.assertEqual("SENT", rows[0]["command_action"])
-            self.assertEqual("650.0", rows[0]["command_effective_w"])
+            # This legacy synthetic row has a desired target and send flag,
+            # but no immutable receipt or physical effect evidence.
+            self.assertEqual("", rows[0]["command_sent_w"])
+            self.assertEqual("", rows[0]["command_effective_w"])
             self.assertNotIn("measurement_log_status", rows[0])
             self.assertNotIn("zendure_pack_temperatures_json", rows[0])
 

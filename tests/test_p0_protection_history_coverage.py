@@ -80,9 +80,13 @@ def test_possible_history_gap_does_not_deny_healthy_active_publish(tmp_path):
     assert j.begin_owner_protection_coverage()  # prior owner left marker
     c,s,cfg,b=owned(tmp_path)
     j=OperationalEventJournal(lambda:cfg,s)
-    before=build_ready_payload(cfg,s.readiness_snapshot())
+    # owned() creates telemetry at t=100. Compare the complete checks at
+    # one observation time, independent of how long journal I/O takes.
+    with clock(100):
+        before=build_ready_payload(cfg,s.readiness_snapshot())
     assert not j.begin_owner_protection_coverage()
-    after=build_ready_payload(cfg,s.readiness_snapshot())
+    with clock(100):
+        after=build_ready_payload(cfg,s.readiness_snapshot())
     assert before['ready']==after['ready'] and before['checks']==after['checks']
     assert before['proof_revision']==after['proof_revision']
     assert after['protection']['history_gap_possible'] is True

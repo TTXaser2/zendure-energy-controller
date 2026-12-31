@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 import pytest
 from command_continuity import HttpZeroRecoveryBudget
-from controller_logic import HTTP_ZERO_RECOVERY_MAX_ATTEMPTS
 from tests.test_p0_http_zero_readback_recovery import qualify, sample
 from tests.test_p0_staged_preparation_dispatch import live, command, calls, zero_report
 from tests.test_p0_issued_http_observation import matching, report_at
@@ -69,8 +68,8 @@ def test_reservations_survive_clean_restart_and_journal_change(tmp_path,sign):
     assert not calls(b2)
     zero_report(c2,cfg2,r2,117,3,'Input mode' if sign>0 else 'Output mode')
     command(c2,sign*850,118)
-    assert calls(b2)==[('input_limit' if sign>0 else 'output_limit','850')]
-    assert restored.load()[direction]['count']==2
+    assert not calls(b2)  # Restart and cooldown alone provide no new evidence.
+    assert restored.load()[direction]['count']==1
     c2.close()
 
 
@@ -124,7 +123,7 @@ def test_exhaustion_restored_without_old_dispatch_and_no_reset_by_time(tmp_path)
     zero_report(c,cfg,r,2000,2,'Input mode');command(c,650,2001,force=True)
     assert not calls(b) and not s.has_unresolved_write
     assert s.command_last_accepted_dispatch is None
-    assert s.command_resync_suppressed_reason=='HTTP_ZERO_RECOVERY_BUDGET_EXHAUSTED'
+    assert s.command_resync_suppressed_reason=='COMMAND_RECOVERY_WAIT_CHANGE'
     assert anchor.load()['CHARGE']['count']==3
     c.close()
 

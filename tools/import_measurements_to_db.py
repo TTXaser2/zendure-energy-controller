@@ -97,13 +97,18 @@ def find_csv_files(config: Dict[str, Any], log_dir: Optional[str], files: Sequen
         p = Path(item).expanduser()
         if not p.is_absolute():
             p = Path.cwd() / p
+        matches: List[Path] = []
         if p.is_dir():
             for pat in patterns:
-                found.extend(Path(x) for x in glob.glob(str(p / pat)))
+                matches.extend(Path(x) for x in glob.glob(str(p / pat)))
         else:
-            for x in glob.glob(str(p)):
-                found.append(Path(x))
-    if not found:
+            matches.extend(Path(x) for x in glob.glob(str(p)))
+        matches = [path for path in matches if path.is_file() and
+                   not path.name.startswith(".") and path.suffix.lower() == ".csv"]
+        if not matches:
+            raise ValueError(f"Explizite CSV-Auswahl ohne Treffer: {item}")
+        found.extend(matches)
+    if not files:
         for d in _candidate_log_dirs(config, log_dir):
             if not d.exists() or not d.is_dir():
                 continue
@@ -117,6 +122,8 @@ def find_csv_files(config: Dict[str, Any], log_dir: Optional[str], files: Sequen
         except Exception:
             rp = p
         if rp.name.startswith(".") or rp.suffix.lower() != ".csv":
+            if files:
+                raise ValueError(f"Explizite CSV-Auswahl ungültig: {p}")
             continue
         key = str(rp)
         if key in seen:
@@ -286,7 +293,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             db_path = (Path.cwd() / db_path).resolve()
     else:
         db_path = Path(resolve_measurement_db_path(config)).expanduser().resolve()
-    csv_files = find_csv_files(config, args.log_dir, args.files, patterns)
+    try:
+        csv_files = find_csv_files(config, args.log_dir, args.files, patterns)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print("ZEC Measurement SQLite Import")
     print(f"Konfiguration: {config_path}")
     print(f"SQLite-Ziel:   {db_path}")

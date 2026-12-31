@@ -40,58 +40,6 @@ LEGACY_MIGRATION_MATRIX = {
 }
 
 
-def _active_registry_specs():
-    for spec in SETTINGS:
-        if spec.lifecycle.startswith("remove_") and spec.key not in LEGACY_RUNTIME_COMPAT_KEYS:
-            continue
-        yield spec
-
-def registry_defaults(*, new_install: bool = False) -> Dict[str, Any]:
-    result: Dict[str, Any] = {}
-    for spec in _active_registry_specs():
-        if new_install:
-            value = spec.bootstrap_value
-        else:
-            value = spec.default_rc19
-            if value is None and spec.origin != "RC19":
-                value = spec.default_new_install
-        result[spec.key] = value
-    return result
-
-
-def configured_view_from_raw(raw: Mapping[str, Any], *, new_install: bool = False) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
-    """Build the UI-facing configured view without coercing invalid values.
-
-    The exact bytes/object from the primary file remain authoritative for CAS and
-    repair. Missing known keys are represented by inherited defaults, while every
-    explicitly present value -- including an invalid one -- remains visible.
-    """
-    defaults = registry_defaults(new_install=new_install)
-    view: Dict[str, Any] = {}
-    inherited = []
-    for spec in _active_registry_specs():
-        if spec.key in raw:
-            view[spec.key] = raw[spec.key]
-        else:
-            view[spec.key] = defaults.get(spec.key)
-            inherited.append(spec.key)
-    view.update({key: value for key, value in raw.items() if key not in SETTINGS_BY_KEY})
-    return view, tuple(inherited)
-
-
-def _expected_pi_owner() -> Tuple[int, int]:
-    """Resolve the production owner, with a test/development-safe fallback."""
-    try:
-        uid = int(pwd.getpwnam("pi").pw_uid)
-    except KeyError:
-        uid = int(os.geteuid())
-    try:
-        gid = int(grp.getgrnam("pi").gr_gid)
-    except KeyError:
-        gid = int(os.getegid())
-    return uid, gid
-
-
 def migrate_rc19_to_rc20(raw: Mapping[str, Any]) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
     """Exact and idempotent RC19 -> RC20 config migration.
 

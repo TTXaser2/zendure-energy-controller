@@ -153,11 +153,27 @@ def test_smart_mode_only_attempt_not_issued_power():
         r['properties']['smartMode']=0
         report_at(c,cfg,r,100,1,started=99)
     with clock(101):c._publish_signed_target(650,reason='TEST')
-    o=s.command_issued_http_observation
-    assert o['attempted_target_w']==650 and o['issued_target_w'] is None
-    assert o['readback']=='NOT_EVALUABLE' and o['reason']=='LOCAL_DISPATCH_NOT_COMPLETE'
+    # MQTT does not have a bound final GET. Never send or invent an issuance.
+    b.client.publish.assert_not_called()
+    assert s.command_issued_http_observation is None
     matching(r);report_at(c,cfg,r,104,2,started=103)
-    assert s.command_issued_http_observation==o
+    assert s.command_issued_http_observation is None
+    # Exercise the actual isolated HTTP activation and its independent receipt.
+    from tests.test_v1848_command_path import CommandPath
+    t = CommandPath()
+    try:
+        t.setUp()
+        t.device["smartMode"] = 0
+        for now in (112,115,118):
+            t.cycle(now)
+        assert t.posts == [{"smartMode":1}]
+        o=t.s.command_issued_http_observation
+        assert o["attempted_target_w"]==-400 and o["issued_target_w"] is None
+        assert o["readback"]=="NOT_EVALUABLE" and o["reason"]=="LOCAL_DISPATCH_NOT_COMPLETE"
+        t.cycle(121)
+        assert t.s.command_issued_http_observation==o and t.posts==[{"smartMode":1}]
+    finally:
+        t.doCleanups()
 
 
 def test_qualified_neutral_readback_and_physical_observation_not_guard_release():

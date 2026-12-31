@@ -71,7 +71,8 @@ V4_FIELDS = (
     "control_cross_charge_detected", "control_cross_charge_limited",
     "target_raw_w", "target_final_w", "target_final_reason", "target_changed_by_soc_limit",
     "target_changed_by_cross_charge", "command_action", "command_requested_w",
-    "command_sent_w", "command_sent_flag", "command_lifecycle_state",
+    "command_sent_w", "command_effective_w", "command_sent_flag", "command_lifecycle_state",
+    "command_dispatch_session_id", "command_dispatch_truth", "command_dispatch_records_json", "command_issued_observations_json",
     "command_neutralization_active", "command_neutralization_reason",
     "command_effect_category", "command_effect_reason", "command_effect_confirmed",
     "command_readback_matches_desired", "command_not_effective_active",
@@ -417,13 +418,29 @@ def discover_v4(root, config, explicit_dirs, explicit_files, warnings, start_ms=
                       "selection_strategy": "filename_utc_window_with_predecessor_not_mtime"}
 
 
+# Standalone mirror of the raw export-presence contract, not an independent
+# validator. Parity is checked against measurement_v4_contract in the product QA.
+def command_export_evidence_status(row, source_fields):
+    fields = set(source_fields)
+    required = {"command_dispatch_session_id", "command_dispatch_truth", "command_dispatch_records_json"}
+    markers = required | {"command_issued_observations_json"}
+    if not fields.intersection(markers):
+        return "LEGACY_UNBOUND" if fields.intersection(markers | {"command_sent_w", "command_effective_w",
+            "command_desired_signed_target_w", "command_publish_event_id"}) else "NOT_INSTRUMENTED"
+    if not required.issubset(fields):
+        return "INCOMPLETE_INSTRUMENTED_SCHEMA"
+    if not row.get("command_dispatch_session_id") or not row.get("command_dispatch_truth"):
+        return "MISSING_EVIDENCE"
+    return "RECORDED_UNVALIDATED"
+
+
 def export_v4(paths, dest, start_ms, end_ms, warnings):
     stats = {"files_scanned": 0, "bytes_examined": 0, "rows_scanned": 0,
              "rows_selected": 0, "files_with_rows": 0, "missing_columns": [],
              "truncated": False, "time_min": None, "time_max": None}
     seen_columns = set()
     with dest.open("w", newline="", encoding="utf-8") as target:
-        writer = csv.DictWriter(target, fieldnames=("source_name", "local_time") + V4_FIELDS)
+        writer = csv.DictWriter(target, fieldnames=("source_name", "local_time") + V4_FIELDS + ("command_export_evidence_status",))
         writer.writeheader()
         for path in paths:
             try:
@@ -458,6 +475,7 @@ def export_v4(paths, dest, start_ms, end_ms, warnings):
                             export[field] = finite(row.get(field))
                         for field in P0_PROTECTION_TEXT_FIELDS:
                             export[field] = machine_code(row.get(field))
+                        export["command_export_evidence_status"] = command_export_evidence_status(row, cols)
                         export["source_name"] = path.name
                         export["local_time"] = time_text(int(ts))
                         writer.writerow(export)
