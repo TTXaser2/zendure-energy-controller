@@ -75,8 +75,12 @@ def test_expiry_is_independent(age,soc_timeout,power_timeout,expected_soc,expect
 
 
 def test_expired_15s_effect_is_not_recreated_by_reselection():
-    c,s,cfg,_,_,_,mono=setup()
-    s.mark_zendure_mqtt_disconnect()
+    # Use an exactly representable origin. At a binary exponent boundary
+    # (real uptime near 2048 s), (mono + 20) - mono need not equal 20.
+    with patch('time.monotonic',return_value=2040.0):
+        c,s,cfg,_,_,_,mono=setup()
+        s.mark_zendure_mqtt_disconnect()
+    assert mono == 2038.0
     with patch('time.monotonic',return_value=mono+20):
         assert c.update_zendure_telemetry_from_local_api_snapshot(cfg)
         assert s.selected_ac_power_age()==20

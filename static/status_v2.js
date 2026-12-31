@@ -180,6 +180,12 @@
       list.innerHTML = (warnings.length ? warnings : ['Keine aktiven Warnungen oder Fehler.'])
         .map(item => `<li>${escapeHtml(item)}</li>`).join('');
     }
+    const care = $('#evccCareAlert');
+    if (care) {
+      const message = String(system.evcc_care_alert || '');
+      care.hidden = !message;
+      if (care.textContent !== message) care.textContent = message;
+    }
     const banner = $('#criticalBanner');
     if (banner) banner.hidden = system.kind !== 'bad';
     text('system.critical_text', system.critical_text || 'Regelung ist eingeschränkt.');
@@ -399,6 +405,8 @@
     text('diag.slowest_text',`${p.diag?.slowest_step||'—'} · ${fmtMs(p.diag?.slowest_ms)}`);text('diag.uptime_text',fmtDuration(p.diag?.controller_uptime_s));
     text('diag.resync_text',p.diag?.resync_text||'Keiner seit Controllerstart');
     text('diag.effect_confirmation_text',p.diag?.effect_confirmation_text||'Noch nicht bestätigt');
+    text('diag.command_truth_dispatch_text',p.diag?.command_truth_dispatch_text||'Nicht nachgewiesen');
+    text('diag.command_truth_observation_text',p.diag?.command_truth_observation_text||'Nicht nachgewiesen');
     text('diag.resync_suppressed_text',p.diag?.resync_suppressed_text||'Keiner seit Controllerstart');
     const phases=Array.isArray(p.diag?.timing_phases)?p.diag.timing_phases:[];
     const phaseClass=key=>`zec-phase-${String(key||'other').replace(/[^a-z0-9_-]/gi,'-')}`;
@@ -1123,7 +1131,7 @@
     miniPoll.run();
   }));
 
-  let selectedDate=new Date(); let dayController=null; let dayRequestSequence=0; let lastSocDayRequestedDate=null;
+  let selectedDate=new Date(); let followToday=true; let dayController=null; let dayRequestSequence=0; let lastSocDayRequestedDate=null;
   function setSocDayBusy(mode,label=''){
     const busy=$('#storageSocLoading');if(!busy)return;
     busy.hidden=!mode;busy.classList.toggle('is-background',mode==='background');
@@ -1154,8 +1162,14 @@
     $('#socDayLabel').textContent=dayLabel(selectedDate);$('#dayNext').disabled=ds>=today;
     if(picker){picker.value=ds;picker.max=payload.available_to||today;if(payload.available_from)picker.min=payload.available_from;}
   }
+  function chooseSocDate(day){
+    selectedDate=day;
+    followToday=dateString(day)===dateString(new Date());
+    refreshSocDay();
+  }
   async function refreshSocDay(){
     if(document.visibilityState==='hidden')return;
+    if(followToday)selectedDate=new Date();
     const requestId=++dayRequestSequence;
     const requestedDate=dateString(selectedDate);
     if(dayController)dayController.abort();
@@ -1205,13 +1219,13 @@
     }
   }
 
-  $('#dayPrev').addEventListener('click',()=>{const n=new Date(selectedDate);n.setDate(n.getDate()-1);selectedDate=n;refreshSocDay();});
-  $('#dayNext').addEventListener('click',()=>{const n=new Date(selectedDate);n.setDate(n.getDate()+1);if(dateString(n)<=dateString(new Date())){selectedDate=n;refreshSocDay();}});
-  $('#dayToday').addEventListener('click',()=>{selectedDate=new Date();refreshSocDay();});
-  const dayPicker=$('#socDayPicker'),dayPickerButton=$('#socDayPickerButton');if(dayPicker){dayPicker.addEventListener('change',()=>{const chosen=localDateFromString(dayPicker.value);if(chosen&&dateString(chosen)<=dateString(new Date())){selectedDate=chosen;refreshSocDay();}});const openDayPicker=()=>{try{if(typeof dayPicker.showPicker==='function'){dayPicker.showPicker();return;}}catch(_){}try{dayPicker.focus({preventScroll:true});dayPicker.click();}catch(_){dayPicker.focus();}};if(dayPickerButton){dayPickerButton.addEventListener('click',openDayPicker);dayPickerButton.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openDayPicker();}});}}
+  $('#dayPrev').addEventListener('click',()=>{const n=new Date(selectedDate);n.setDate(n.getDate()-1);chooseSocDate(n);});
+  $('#dayNext').addEventListener('click',()=>{const n=new Date(selectedDate);n.setDate(n.getDate()+1);if(dateString(n)<=dateString(new Date())){chooseSocDate(n);}});
+  $('#dayToday').addEventListener('click',()=>{chooseSocDate(new Date());});
+  const dayPicker=$('#socDayPicker'),dayPickerButton=$('#socDayPickerButton');if(dayPicker){dayPicker.addEventListener('change',()=>{const chosen=localDateFromString(dayPicker.value);if(chosen&&dateString(chosen)<=dateString(new Date())){chooseSocDate(chosen);}});const openDayPicker=()=>{try{if(typeof dayPicker.showPicker==='function'){dayPicker.showPicker();return;}}catch(_){}try{dayPicker.focus({preventScroll:true});dayPicker.click();}catch(_){dayPicker.focus();}};if(dayPickerButton){dayPickerButton.addEventListener('click',openDayPicker);dayPickerButton.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openDayPicker();}});}}
 
   infoPopoverController=setupInfoPopovers(); setupMenus(); startClock(); applyStatus(bootstrap);
   statusPoll.start(Math.floor(Math.random()*700)); livePoll.start(Math.floor(Math.random()*600)); miniPoll.start(Math.floor(Math.random()*1000)); refreshSocDay();
-  setInterval(()=>{if(dateString(selectedDate)===dateString(new Date()))refreshSocDay();},60000);
+  setInterval(()=>{if(followToday)refreshSocDay();},60000);
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){statusPoll.run();miniPoll.run();refreshSocDay();}});
 })();

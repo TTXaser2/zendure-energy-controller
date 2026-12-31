@@ -19,8 +19,23 @@ class V12112Rc5OperationsDashboardTests(unittest.TestCase):
         for token in ("Messdaten / Logging", "Systemressourcen", "Controller &amp; Schnittstellen", "Betriebsereignisse"):
             self.assertIn(token, html)
         self.assertIn("Systemlast (1/5/15 Min.)", html)
-        self.assertIn("Letzter ausgeführter Zendure-Kommandoabgleich", html)
-        self.assertIn("Wirkung anschließend bestätigt", html)
+        # Current P0 Command Truth contract: a requested reconciliation, local
+        # operation and event-bound historical observation are distinct.
+        for label in ("Letzter veranlasster Zendure-Kommandoabgleich",
+                      "Controllerbewertung des Abgleichs", "Letzte lokale Operation",
+                      "Gebundene historische Beobachtung"):
+            self.assertIn(label, html)
+        for field in ("resync_text", "effect_confirmation_text",
+                      "command_truth_dispatch_text", "command_truth_observation_text"):
+            self.assertIn(f'data-zec="diag.{field}"', html)
+        self.assertNotIn("Letzter ausgeführter Zendure-Kommandoabgleich", html)
+        self.assertNotIn("Wirkung anschließend bestätigt", html)
+        diag = build_status_view_payload(
+            {"INTERVAL_SECONDS": 2, "MEASUREMENT_DB_ENABLED": False}, snap, events=[]
+        )["diag"]
+        self.assertIsNone(diag["command_truth"]["issued_target_w"])
+        self.assertIsNone(diag["command_truth"]["observation"])
+        self.assertEqual("Nicht nachgewiesen", diag["command_truth_dispatch_text"])
         js = Path("static/status_v2.js").read_text(encoding="utf-8")
         self.assertIn("showPicker", js)
         self.assertIn("renderEvents", js)

@@ -75,6 +75,9 @@ class MqttBridge:
         self._pending_commands: list[_LocalPendingCommand] = []
         self._command_publish_inflight = False
         self._owner_shutdown = False
+        self._http_writer = None
+        self.evcc = None
+        self.evcc_generation = None
         self.command_write_preflight = None  # productive owner installs before control loop
         self._pending_completed_monotonic = None
         self.app_logger = app_logger or RotatingAppLogger()
@@ -89,6 +92,18 @@ class MqttBridge:
         if cfg.get("DEBUG", False):
             print(message)
         self.app_logger.log(cfg, message)
+
+    @property
+    def http_writer(self):
+        return self._http_writer
+
+    @http_writer.setter
+    def http_writer(self, writer):
+        # A selected writer is authoritative. Loss never selects MQTT.
+        with self.state.lock:
+            self._http_writer = writer
+            if writer is not None:
+                self.state.command_transport = "HTTP"
 
     def _build_client(self):
         try:
@@ -201,6 +216,11 @@ class MqttBridge:
         if cfg.get("MQTT_USER"):
             self.client.username_pw_set(cfg.get("MQTT_USER"), cfg.get("MQTT_PASSWORD", ""))
 
+        if self.http_writer is not None:
+            # on_connect subscribes when the optional broker becomes available.
+            self.client.connect_async(cfg["MQTT_BROKER"], int(cfg["MQTT_PORT"]), 60)
+            self.client.loop_start()
+            return
         self.client.connect(cfg["MQTT_BROKER"], int(cfg["MQTT_PORT"]), 60)
         self.client.loop_start()
         self.refresh_subscriptions()
@@ -702,26 +722,53 @@ class MqttBridge:
                     s.primary_storage_consecutive_failures = 0
                     s.primary_storage_last_error_code = ""
 
+    @property
+    def command_generation(self):
+        # Broker reconnects cannot invalidate a direct HTTP observation.
+        # Device generation, owner and exact configuration remain bound.
+        return -1 if self.http_writer is not None else self._connection_generation
+
     def command_context(self):
         """Ephemeral batch binding; never persist or log the config snapshot."""
         with self.state.lock:
             cfg = dict(self.config_getter())
             self._sync_observation_context_locked(cfg)
             self._reconcile_pending_locked()
-            return (self.client, self._connection_generation, self._headunit_generation, cfg)
+            return (self.client, self.command_generation, self._headunit_generation, cfg)
+
+    def permits_stop(self, cfg, writer, field):
+        """One rule for the controller and the final pre-POST recheck."""
+        if writer is not self.http_writer or not writer.stop_pending or writer.stop_field() != field:
+            return False
+        if not self.state.has_unresolved_write:
+            return bool(writer.owned_limit and not writer.unconfirmed_limit)
+        if not writer.unconfirmed_limit:
+            return False
+        guard = self.evcc
+        if guard is None:
+            return True
+        reason, generation, released = guard.status(cfg)
+        # During return EVCC has already reported stable normal. The normal
+        # power gate waits for zero: requiring it for zero itself deadlocks.
+        if reason == "READBACK":
+            return (released is not None and writer.last_worker_start is not None
+                    and writer.last_worker_start > released and self.state.evcc_readback_reason == "WRITE")
+        return reason == "NORMAL" and generation == self.evcc_generation
 
     def _publish_receipt(self, topic: str, value: Any, *, cfg: Dict[str, Any],
                          force: bool, numeric: bool, field: str,
-                         expected_context=None, dispatch_sequence_id=None, attempt_preflight=None) -> CommandPublishReceipt:
+                         expected_context=None, dispatch_sequence_id=None, attempt_preflight=None, soc_boundary=None) -> CommandPublishReceipt:
         started = time.monotonic_ns()
         min_change = int(cfg.get("MIN_COMMAND_CHANGE_W", 0))
         with self.state.lock:
             client = self.client
+            writer = self.http_writer
+            owned_at_entry = self.state.instance_owner_active
             real_paho = isinstance(client, mqtt.Client)
             if real_paho:
                 self._sync_observation_context_locked(dict(self.config_getter()))
                 self._reconcile_pending_locked()
-            generation = self._connection_generation
+            generation = self.command_generation
             headunit_generation = self._headunit_generation
             endpoint = self._broker_endpoint(cfg)
             old = self.last_published_values.get(topic)
@@ -734,10 +781,44 @@ class MqttBridge:
         def failed(status, *, attempted=False, rc=None):
             with self.state.lock:
                 self.state.last_mqtt_command_skipped = f"PUBLISH_FAILED:{topic.split('/')[-2]} -> {value}"
-            self.log(f"[MQTT] Publish nicht bestätigt: {field} ({status}, rc={rc})")
+            self.log(f"[{self.state.command_transport}] Senden nicht bestätigt: {field} ({status}, rc={rc})")
             return receipt(status, attempted=attempted, rc=rc)
 
-        if self._owner_shutdown:
+        guard = self.evcc
+        epoch = self.evcc_generation
+        def veto():
+            if guard is None:
+                return self.evcc is not None
+            if self.evcc is not guard or writer is None:
+                return True
+            if (field in {"input_limit", "output_limit"} and type(value) is int and value == 0
+                    and expected_context is not None and dispatch_sequence_id is not None
+                    and writer.stop_pending):
+                return not self.permits_stop(cfg, writer, field)
+            return not guard.permits(cfg, epoch)
+        if veto():
+            return failed(LOCAL_REJECTED)
+
+        zero = field in {"input_limit", "output_limit"} and type(value) is int and value == 0
+
+        def current_authority():
+            # No I/O. Use the same fence before reservation and after each
+            # blocking operation, including the HTTP preflight GET.
+            pending = self.state.command_unresolved_write
+            return (not self._owner_shutdown and not self.state.command_channel_pending
+                    and (not owned_at_entry or self.state.instance_owner_active)
+                    and self.http_writer is writer and client is self.client
+                    and generation == self.command_generation and headunit_generation == self._headunit_generation
+                    and dict(self.config_getter()) == cfg
+                    and (writer is None and self.state.command_transport != "HTTP"
+                         or writer is not None and self.state.instance_owner_active
+                         and self.state.command_transport == "HTTP" and not self._pending_commands
+                         and (zero or not self.state.http_device_issue))
+                    and (not self.state.has_unresolved_write or (zero and
+                         (pending is None or (not pending.multiple_bindings and
+                          pending.binding == (cfg.get("DEVICE_ID"), endpoint))))))
+
+        if self._owner_shutdown or self.state.command_channel_pending or (writer is None and self.state.command_transport == "HTTP"):
             return failed(LOCAL_REJECTED)
 
         # Never route a newly configured broker/device through an old session.
@@ -751,7 +832,7 @@ class MqttBridge:
         # A stale local dedupe cache must not mask known transport loss.
         # Even a new socket cannot clear this negative evidence without the
         # current client's successful connect callback.
-        if unavailable:
+        if writer is None and unavailable:
             return failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_NO_CONN))
         if not force and old is not None:
             suppression = None
@@ -775,21 +856,15 @@ class MqttBridge:
         # Do not infer this from a later RC: Paho's QoS0 send can enqueue a
         # packet, encounter a socket loss and return NO_CONN/CONN_LOST after
         # the attempt. A later socket observation cannot prove non-delivery.
-        if real_paho and (self.observe_local_command_transport() or client.socket() is None):
+        if writer is None and real_paho and (self.observe_local_command_transport() or client.socket() is None):
             return failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_NO_CONN))
-        if cfg.get("LOG_MQTT", False):
+        if writer is None and cfg.get("LOG_MQTT", False):
             self.log(f"[MQTT] {topic} -> {value}")
         result = None
-        zero = field in {"input_limit", "output_limit"} and type(value) is int and value == 0
         if real_paho:
             with self.state.lock:
                 self._reconcile_pending_locked()
-                context_current = (client is self.client and generation == self._connection_generation
-                    and headunit_generation == self._headunit_generation and dict(self.config_getter()) == cfg)
-                pending = self.state.command_unresolved_write
-                fence_allows = (not self.state.has_unresolved_write or (zero and (
-                    pending is None or (not pending.multiple_bindings
-                    and pending.binding == (cfg.get("DEVICE_ID"), endpoint)))))
+                current = current_authority()
                 cap = _COMMAND_PENDING_CAP if zero else _COMMAND_PENDING_CAP - _COMMAND_PENDING_ZERO_RESERVE
                 backpressure = self._command_publish_inflight or len(self._pending_commands) >= cap
                 # Final admission fence even if the controller's earlier
@@ -797,17 +872,17 @@ class MqttBridge:
                 # their independent admission and reserved capacity.
                 transition_pending = (not zero and self.pending_conflicts_with_active(
                     tuple(item.receipt for item in self._pending_commands), field))
-                admitted = (not self._owner_shutdown and context_current and fence_allows
+                admitted = (current
                             and not backpressure and not transition_pending)
                 if admitted:
                     self._command_publish_inflight = True
             if not admitted:
-                if context_current and fence_allows and transition_pending:
+                if current and transition_pending:
                     r = failed(LOCAL_REJECTED)
                     with self.state.lock:
                         self.state.last_mqtt_command_skipped = "LOCAL_PENDING_TRANSITION:" + field
                     return r
-                if context_current and fence_allows and backpressure:
+                if current and backpressure:
                     r = failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_QUEUE_SIZE))
                     with self.state.lock:
                         self.state.last_mqtt_command_skipped = "LOCAL_BACKPRESSURE:" + field
@@ -815,7 +890,7 @@ class MqttBridge:
                 return failed(LOCAL_REJECTED)
 
         def finish(r):
-            if real_paho and r.attempted:
+            if real_paho and self.http_writer is None and r.attempted:
                 with self.state.lock:
                     if not self._local_send_finished(result):
                         self._pending_commands.append(_LocalPendingCommand(
@@ -836,25 +911,72 @@ class MqttBridge:
                         with self.state.lock:
                             self.state.last_mqtt_command_skipped = "COMMAND_CONTINUITY_UNAVAILABLE"
                         return r
-            if attempt_preflight is not None and not attempt_preflight():
+            if field == "smart_mode" and real_paho and self.http_writer is None:
+                return failed(LOCAL_REJECTED)
+            if self.http_writer is None and attempt_preflight is not None and not attempt_preflight():
                 return failed(LOCAL_REJECTED)
             if self.command_write_preflight is not None or attempt_preflight is not None:
                 with self.state.lock:
-                    # Disk I/O may have delayed us. Revalidate the exact
-                    # transport and fence before the actual Paho invocation.
-                    pending = self.state.command_unresolved_write
-                    current = (not self._owner_shutdown and client is self.client
-                        and generation == self._connection_generation
-                        and headunit_generation == self._headunit_generation
-                        and dict(self.config_getter()) == cfg
-                        and (not self.state.has_unresolved_write or (zero and
-                             (pending is None or (not pending.multiple_bindings and
-                              pending.binding == (cfg.get("DEVICE_ID"), endpoint))))))
+                    current = current_authority()
                 if not current:
                     return failed(LOCAL_REJECTED)
-                if real_paho and (self.observe_local_command_transport() or client.socket() is None):
+                if writer is None and real_paho and (self.observe_local_command_transport() or client.socket() is None):
                     return failed(LOCAL_REJECTED, rc=int(mqtt.MQTT_ERR_NO_CONN))
+            if writer is not None:
+                if not zero and self.state.http_device_issue:
+                    return failed(LOCAL_REJECTED)
+                if (expected_context is None or dispatch_sequence_id is None or not real_paho
+                        or (field == "smart_mode" and attempt_preflight is None)
+                        or self.command_write_preflight is None or not self.state.instance_owner_active
+                        or self.http_writer is not writer or self._pending_commands):
+                    return failed(LOCAL_REJECTED)
+                try:
+                    if veto():
+                        return failed(LOCAL_REJECTED)
+                    if field == "smart_mode":
+                        expected_off = self.state.zendure_grid_off_mode
+                    payload = writer.prepare(cfg, field, value, soc_boundary=soc_boundary)
+                except Exception as exc:
+                    from zen_http_command import precheck_reason
+                    self.state.http_command_status = "PRECHECK_FAILED_" + precheck_reason(exc)
+                    return failed(LOCAL_REJECTED)
+                if field == "smart_mode" and getattr(writer, "_activation_off_mode", None) != expected_off:
+                    self.state.http_command_status = "PRECHECK_FAILED_GRID_OFF_CHANGED"
+                    return failed(LOCAL_REJECTED)
+                if veto():
+                    return failed(LOCAL_REJECTED)
+                if (self.command_context() != expected_context or not current_authority()
+                        or (attempt_preflight is not None and not attempt_preflight())):
+                    return failed(LOCAL_REJECTED)
+                with self.state.lock:
+                    current = current_authority()
+                if not current:
+                    return failed(LOCAL_REJECTED)
+                try:
+                    if veto():
+                        return failed(LOCAL_REJECTED)
+                    writer.write(payload)
+                    if self.command_context() != expected_context or self._owner_shutdown or self.http_writer is not writer:
+                        raise ValueError("changed transport")
+                except Exception as exc:
+                    from zen_http_command import precheck_reason, ReportRejected
+                    code = precheck_reason(exc) if isinstance(exc, ReportRejected) else type(exc).__name__
+                    self.state.http_command_status = "OUTCOME_UNKNOWN_" + code
+                    return failed(OUTCOME_UNKNOWN, attempted=True)
+                with self.state.lock:
+                    self.last_published_values[topic] = value
+                    self.last_published_epoch_by_topic[topic] = time.time()
+                    self.state.http_command_status = "READBACK_MATCHED"
+                    self.state.http_command_count += 1
+                return receipt(LOCAL_ACCEPTED, attempted=True, rc=0)
+            if real_paho:
+                with self.state.lock:
+                    current = current_authority()
+                if not current:
+                    return failed(LOCAL_REJECTED)
             try:
+                if veto():
+                    return failed(LOCAL_REJECTED)
                 result = client.publish(topic, str(value), retain=False)
                 rc = getattr(result, "rc", None)
             except Exception:
@@ -870,7 +992,7 @@ class MqttBridge:
             with self.state.lock:
                 current_cfg = self.config_getter()
                 context_changed = (client is not self.client
-                    or generation != self._connection_generation
+                    or generation != self.command_generation
                     or headunit_generation != self._headunit_generation
                     or dict(current_cfg) != cfg
                     or self._broker_endpoint(current_cfg) != endpoint)
@@ -891,7 +1013,7 @@ class MqttBridge:
                     self._command_publish_inflight = False
 
     def publish_command_receipt(self, field: str, value: Any, *, force: bool = False,
-                                expected_context=None, dispatch_sequence_id=None, attempt_preflight=None) -> CommandPublishReceipt:
+                                expected_context=None, dispatch_sequence_id=None, attempt_preflight=None, soc_boundary=None) -> CommandPublishReceipt:
         """Production command setter with explicit immutable local outcome."""
         cfg = dict(self.config_getter())
         if field == "smart_mode":
@@ -905,7 +1027,7 @@ class MqttBridge:
         return self._publish_receipt(self.topics(cfg)[field], value, cfg=cfg, force=force,
                                      numeric=field in ("input_limit", "output_limit"), field=field,
                                      expected_context=expected_context, dispatch_sequence_id=dispatch_sequence_id,
-                                     attempt_preflight=attempt_preflight)
+                                     attempt_preflight=attempt_preflight, soc_boundary=soc_boundary)
 
     def publish(self, topic: str, value: Any, force: bool = False, numeric: bool = True) -> bool:
         """Legacy bool contract: only explicit local acceptance is True."""

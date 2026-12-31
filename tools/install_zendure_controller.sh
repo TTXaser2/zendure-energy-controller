@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# ZEC V18.4.4 held release staging; not an installable release.
+# ZEC V19.0.2 development staging; external technical acceptance required.
 # Safety contract: no product mutation before preflight, build proof, manifest,
 # platform dependency checks and verified backup; on failure support+rollback.
 set -Eeuo pipefail
@@ -9,14 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=root_artifact_transaction.sh
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
-unset ZEC_STOPPED_OWNER_FD
+unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID
 
-EXPECTED_VERSION_ARG="v18_4_4"
-EXPECTED_SOURCE_VERSION="18.4.3"
-EXPECTED_SOURCE_BUILD_ID="v18.4.3-20261211"
-EXPECTED_TARGET_VERSION="18.4.4"
-EXPECTED_TARGET_BUILD_ID="v18.4.4-20261211"
-SOURCE_MANIFEST="V18_4_4_SOURCE_MANIFEST.sha256"
+EXPECTED_VERSION_ARG="v19_0_2"
+EXPECTED_SOURCE_VERSION="18.5.0"
+EXPECTED_SOURCE_BUILD_ID="v18.5.0-20261222"
+EXPECTED_TARGET_VERSION="19.0.2"
+EXPECTED_TARGET_BUILD_ID="v19.0.2-20261230"
+SOURCE_MANIFEST="V19_0_2_SOURCE_MANIFEST.sha256"
 TARGET="/opt/zendure-controller"
 BOOTSTRAP="$TARGET/.zec_first_install_bootstrap.json"
 DOWNLOAD_DIR="/home/pi/Downloads"
@@ -31,9 +31,9 @@ shift || true
 
 # Hard development hold: never infer authorization from a candidate version.
 # No bypass flag. Final release change requires actual gate evidence.
-ZEC_V18_4_4_RELEASE_HOLD=0
-if [ "$ZEC_V18_4_4_RELEASE_HOLD" -eq 1 ]; then
-  echo "RELEASE_HOLD: V18.4.4 is not installable without its final package gates." >&2
+ZEC_V19_0_2_RELEASE_HOLD=0
+if [ "$ZEC_V19_0_2_RELEASE_HOLD" -eq 1 ]; then
+  echo "RELEASE_HOLD: V19.0.2 is not installable without its final package gates." >&2
   exit 78
 fi
 
@@ -44,13 +44,25 @@ unset PYTHONPYCACHEPREFIX PYTHONHOME PYTHONPATH PYTHONOPTIMIZE
 export PYTHONDONTWRITEBYTECODE=1
 
 PREFLIGHT_ONLY=0
+RESTORE_PROGRAM=0
 ALLOW_DEGRADED_TELEMETRY=0
+PROTECTED_UPDATE=0
+REVIEW_RESTORED=""
+INSPECT_UPDATE=""
+RESUME_UPDATE=""
+REPLAY_TARGET=""
+HISTORY_BINDING=""
 INSTALL_READINESS="NOT_EVALUATED"
 FRESH_ASSERT=0
 WEB_PORT="$DEFAULT_WEB_PORT"
 WEB_PORT_EXPLICIT=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --resume-interrupted) RESUME_UPDATE="${2:?Transaktions-ID fehlt}"; REPLAY_TARGET="${3:?Replay active oder inactive fehlt}"; shift 3 ;;
+    --inspect-interrupted) INSPECT_UPDATE="${2:?Transaktions-ID fehlt}"; shift 2 ;;
+    --protected-update) PROTECTED_UPDATE=1; shift ;;
+    --review-restored) REVIEW_RESTORED="${2:?Transaktions-ID fehlt}"; shift 2 ;;
+    --restore-previous-program) RESTORE_PROGRAM=1; shift ;;
     --preflight-only) PREFLIGHT_ONLY=1; shift ;;
     --allow-degraded-telemetry) ALLOW_DEGRADED_TELEMETRY=1; shift ;;
     --fresh-install) FRESH_ASSERT=1; shift ;;
@@ -58,16 +70,24 @@ while [ "$#" -gt 0 ]; do
     -h|--help)
       cat <<EOF
 Usage: $0 ${EXPECTED_VERSION_ARG} [options]
+  --restore-previous-program   unterbrochenen Programmwechsel zurücknehmen, Dienste bleiben aus
   --preflight-only       vollständige Vorprüfung, keine Produktivmutation
   --fresh-install        bei CLEAN_FRESH_INSTALL zwingend; bestätigt absichtliche Neuinstallation
   --web-port PORT        nur Fresh Install; 1024..65535, Default 8080
-  --allow-degraded-telemetry  nur Update: stabiler neutraler HTTP-Zustand ohne MQTT-Live-Evidenz
+  --resume-interrupted TX active|inactive  Abschluss mit explizitem Replay-Ziel
+  --inspect-interrupted TX  mit --preflight-only eine abgebrochene Aktualisierung prüfen
+  --review-restored TX  wiederhergestellte Installation prüfen, alle Rückfallbäume behalten
+  --protected-update    nur Update bei bestehender dauerhafter Kommandosperre
+  --allow-degraded-telemetry  Update oder Wiederaufnahme: stabiler neutraler HTTP-Zustand
 EOF
       exit 0 ;;
     *) echo "FEHLER: Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
 
+zec_acquire_deployment_lock "$TARGET" || { echo "DEPLOYMENT_LOCK=BUSY_OR_UNAVAILABLE" >&2; exit 1; }
+ZEC_DEPLOYMENT_RECORD="$(dirname "$DOWNLOAD_DIR")/.zec-deployment-state.json"
+ZEC_DEPLOYMENT_OPERATION=INSTALL
 STAMP="$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$DOWNLOAD_DIR" 2>/dev/null || true
 INSTALL_LOG="$DOWNLOAD_DIR/zec_${VERSION}_installer_${STAMP}.log"
@@ -90,17 +110,19 @@ PACKAGE_SHA256=""
 INSTALLATION_STARTED=0
 BACKUP_CREATED=0
 UPDATE_TREE_MUTATED=0
+FRESH_TREE_RETAINED=0
 ROOT_ARTIFACTS_BACKED_UP=0
 ROLLBACK_STARTED=0
 SUPPORT_WORK=""
 SUPPORT_ZIP=""
 BACKUP="$DOWNLOAD_DIR/zendure-controller-backup-${STAMP}.tar.gz"
-CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v18.4.4.${STAMP}.json"
-ROOT_ARTIFACT_BACKUP="/var/backups/zec-v18.4.4-root-artifacts-${STAMP}"
+CONFIG_BACKUP="$DOWNLOAD_DIR/config.pre-v19.0.2.${STAMP}.json"
+ROOT_ARTIFACT_BACKUP="/var/backups/zec-v19.0.2-root-artifacts-${STAMP}"
 INSTALL_REPORT="$DOWNLOAD_DIR/zec_${VERSION}_install_report_${STAMP}.json"
 INSTALL_REPORT_COMPAT="/tmp/zec_${VERSION}_install_report.json"
 BACKUP_SHA256=""
 BACKUP_SIZE="0"
+BACKUP_FILE_SIGNATURES="null"
 CONTROLLER_WAS_ACTIVE=0
 REPLAY_WAS_ACTIVE=0
 PREVIEW_WAS_ACTIVE=0
@@ -121,7 +143,7 @@ start_support_capture() {
   local tool="$SCRIPT_DIR/zec_support_bundle.py"
   [ -f "$tool" ] || return 0
   SUPPORT_WORK="$(python3 "$tool" collect \
-    --label "v18.4.4-installer-failure" --output-dir "$DOWNLOAD_DIR" \
+    --label "v19.0.2-installer-failure" --output-dir "$DOWNLOAD_DIR" \
     --target "$TARGET" --config "$TARGET/config.json" --install-log "$INSTALL_LOG" \
     --manifest-report "$MANIFEST_FAILURE_REPORT" \
     --since-epoch "$INSTALL_START_EPOCH" --stage "$stage" --error-code "$code" \
@@ -232,7 +254,10 @@ rollback_fresh() {
     fi
   fi
   zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1
-  sudo rm -rf "$TARGET" || return 1
+  if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+    zec_retain_failed_fresh_tree "$TARGET" || return 1
+    FRESH_TREE_RETAINED=1
+  fi
   zec_release_stopped_owner_lock
   sudo systemctl daemon-reload || return 1
   return 0
@@ -253,12 +278,15 @@ on_error() {
   trap - ERR EXIT
   set +e
   echo
-  echo "FEHLER: V18.4.4 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
+  echo "FEHLER: V19.0.2 Installer abgebrochen (rc=$code, line=$line, mode=$INSTALL_MODE)."
   start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"
   local rollback_result="not_required_preflight" rollback_rc="" rollback_epoch
   ROLLBACK_VERIFICATION="NOT_APPLICABLE"
   rollback_epoch="$(date +%s)"
   if [ "$INSTALLATION_STARTED" -eq 1 ]; then
+    if [ -n "${ZEC_DEPLOYMENT_TXID:-}" ]; then
+      zec_deployment_record ROLLBACK_IN_PROGRESS || echo "WARNUNG: Deploymentjournal nicht fortschreibbar; Originale erhalten."
+    fi
     if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
       if rollback_update; then
         rollback_rc=0
@@ -282,6 +310,19 @@ on_error() {
     post_rollback_diagnostics "$rollback_rc" "$rollback_epoch" || echo "WARNUNG: Post-Rollback-Diagnostik unvollständig."
     # A failed restore can never be promoted by an endpoint observation.
     if [ "$rollback_rc" -ne 0 ]; then ROLLBACK_VERIFICATION="ROLLBACK_FAILED_OR_UNVERIFIED"; fi
+  fi
+  if [ -n "${ZEC_DEPLOYMENT_TXID:-}" ]; then
+    if [ "$INSTALLATION_STARTED" -eq 0 ]; then
+      zec_deployment_record ABORTED_BEFORE_MUTATION || true
+    elif [ "$rollback_rc" = 0 ] && [ "$ROLLBACK_VERIFICATION" = ROLLBACK_VERIFIED ]; then
+      if [ "$UPDATE_TREE_MUTATED" -eq 1 ] || [ "${FRESH_TREE_RETAINED:-0}" -eq 1 ]; then
+        zec_deployment_record ROLLBACK_RESTORED "" "$ROLLBACK_VERIFICATION" || true
+      else
+        zec_deployment_record ROLLBACK_VERIFIED_NO_TREE "" "$ROLLBACK_VERIFICATION" || true
+      fi
+    else
+      zec_deployment_record NEEDS_REVIEW "" "$ROLLBACK_VERIFICATION" || true
+    fi
   fi
   echo "Rollback-Ergebnis: $rollback_result"
   echo "ROLLBACK_VERIFICATION=$ROLLBACK_VERIFICATION"
@@ -346,10 +387,10 @@ verify_release_tree_hygiene_at() {
 verify_build_evidence_at() {
   local root="$1"
   PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/deployment_contract.py" verify-build-evidence \
-    --root "$root" --evidence "validation/V18_4_4_BUILD_EVIDENCE.json" \
-    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V18.4.4" \
+    --root "$root" --evidence "validation/V19_0_2_BUILD_EVIDENCE.json" \
+    --expected-version "$EXPECTED_TARGET_VERSION" --expected-label "V19.0.2" \
     --expected-build "$EXPECTED_TARGET_BUILD_ID" --json >/dev/null
-  echo "Build-Testevidenz für V18.4.4 verifiziert."
+  echo "Build-Testevidenz für V19.0.2 verifiziert."
 }
 
 verify_js_at() {
@@ -493,7 +534,7 @@ package_preflight() {
   verify_release_tree_hygiene_at "$STAGED_ROOT"
   verify_manifest_at "$STAGED_ROOT"
   PYTHONDONTWRITEBYTECODE=1 python3 "$STAGED_ROOT/tools/validate_release_datasheet.py" --root "$STAGED_ROOT"
-  compile_release_python_at "$STAGED_ROOT"
+  PYTHONPYCACHEPREFIX="$STAGE_BASE/compiled" compile_release_python_at "$STAGED_ROOT"
   verify_import_identity_at "$STAGED_ROOT"
   verify_js_at "$STAGED_ROOT"
   bash -n "$STAGED_ROOT/tools/install_zendure_controller.sh"
@@ -524,6 +565,36 @@ classify_mode() {
   local state_json="$STAGE_BASE/state.json"
   python3 "$STAGED_ROOT/tools/deployment_contract.py" classify \
     --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  if python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["identity"]; sys.exit(0 if (i["version"],i["build_id"])==("18.4.4","v18.4.4-20261211") else 1)' "$state_json"; then
+    EXPECTED_SOURCE_VERSION="18.4.4"
+    EXPECTED_SOURCE_BUILD_ID="v18.4.4-20261211"
+    python3 "$STAGED_ROOT/tools/deployment_contract.py" classify --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  fi
+  if python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["identity"]; sys.exit(0 if (i["version"],i["build_id"])==("18.4.5","v18.4.5-20261215") else 1)' "$state_json"; then
+    EXPECTED_SOURCE_VERSION="18.4.5"
+    EXPECTED_SOURCE_BUILD_ID="v18.4.5-20261215"
+    python3 "$STAGED_ROOT/tools/deployment_contract.py" classify --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  fi
+  if python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["identity"]; sys.exit(0 if (i["version"],i["build_id"])==("18.4.6","v18.4.6-20261218") else 1)' "$state_json"; then
+    EXPECTED_SOURCE_VERSION="18.4.6"
+    EXPECTED_SOURCE_BUILD_ID="v18.4.6-20261218"
+    python3 "$STAGED_ROOT/tools/deployment_contract.py" classify --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  fi
+  if python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["identity"]; sys.exit(0 if (i["version"],i["build_id"])==("18.4.7","v18.4.7-20261219") else 1)' "$state_json"; then
+    EXPECTED_SOURCE_VERSION="18.4.7"
+    EXPECTED_SOURCE_BUILD_ID="v18.4.7-20261219"
+    python3 "$STAGED_ROOT/tools/deployment_contract.py" classify --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  fi
+  if python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["identity"]; sys.exit(0 if (i["version"],i["build_id"])==("18.4.8","v18.4.8-20261220") else 1)' "$state_json"; then
+    EXPECTED_SOURCE_VERSION="18.4.8"
+    EXPECTED_SOURCE_BUILD_ID="v18.4.8-20261220"
+    python3 "$STAGED_ROOT/tools/deployment_contract.py" classify --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  fi
+  if python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["identity"]; sys.exit(0 if (i["version"],i["build_id"])==("18.4.9","v18.4.9-20261221") else 1)' "$state_json"; then
+    EXPECTED_SOURCE_VERSION="18.4.9"
+    EXPECTED_SOURCE_BUILD_ID="v18.4.9-20261221"
+    python3 "$STAGED_ROOT/tools/deployment_contract.py" classify --expected-version "$EXPECTED_SOURCE_VERSION" --expected-build "$EXPECTED_SOURCE_BUILD_ID" --json >"$state_json"
+  fi
   INSTALL_MODE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$state_json")"
   echo "INSTALL_MODE=$INSTALL_MODE"
   if [ "$INSTALL_MODE" = "AMBIGUOUS_OR_PARTIAL_INSTALL" ]; then
@@ -579,7 +650,57 @@ mode_specific_preflight() {
 
 package_preflight
 system_dependency_preflight
+ZEC_DEPLOYMENT_TOOL="$STAGED_ROOT/tools/deployment_contract.py"
+hotfix() (cd "$STAGED_ROOT" && python3 -B -m tools.hotfix_update "$@")
+# Both verified predecessors use the program-only transaction. Never
+# silently route a partial slot installation back to the full-tree updater.
+PROGRAMS="$(dirname "$TARGET")/zec-programs"
+PREDECESSOR_TAG="V${EXPECTED_SOURCE_VERSION//./_}"
+if [ -e "$PROGRAMS" ] || [ -L "$PROGRAMS" ] || [ -e "$TARGET/${PREDECESSOR_TAG}_SOURCE_MANIFEST.sha256" ] ||
+   grep -Eq '^APP_BUILD_ID[[:space:]]*=.*v18[.]5[.]0-' "$TARGET/version.py" 2>/dev/null; then
+  [ "$FRESH_ASSERT$WEB_PORT_EXPLICIT$PROTECTED_UPDATE" = 000 ] &&
+    [ -z "$REVIEW_RESTORED$RESUME_UPDATE$INSPECT_UPDATE" ] || { echo "SLOT_OPTION_CONFLICT"; exit 2; }
+  [ "$RESTORE_PROGRAM$PREFLIGHT_ONLY" != 11 ] || exit 2
+  INSTALL_MODE=SUPPORTED_UPDATE
+  (
+    cd "$STAGED_ROOT"
+    python3 -B tools/migrate_config_to_current.py --config "$TARGET/config.json" --check-only --json >"$STAGE_BASE/migration_preflight.json"
+    python3 -B tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_preflight.json"
+    python3 -B -m tools.slot_install "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$ZEC_DEPLOYMENT_FD" "$STAMP-$$" "$PACKAGE_SHA256" "$INSTALL_REPORT" "$INSTALL_LOG" "$PREFLIGHT_ONLY" "$RESTORE_PROGRAM"
+  )
+  trap - ERR EXIT
+  cleanup_stage
+  echo "Persistentes Installerlog: $INSTALL_LOG"
+  exit 0
+fi
+[ "$RESTORE_PROGRAM" = 0 ] || { echo "NO_PROGRAM_TRANSACTION"; exit 2; }
+if [ -n "$RESUME_UPDATE" ]; then
+  [ "$PREFLIGHT_ONLY" -eq 0 ] && [ -z "$INSPECT_UPDATE$REVIEW_RESTORED" ] && [ "$FRESH_ASSERT" -eq 0 ] && [ "$PROTECTED_UPDATE" -eq 0 ] || exit 2
+  hotfix inspect-update "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$RESUME_UPDATE" "$ZEC_DEPLOYMENT_FD"
+  zec_verify_root_artifacts "/var/backups/zec-v18.4.7-root-artifacts-${RESUME_UPDATE%-*}" snapshot "${ROOT_ARTIFACTS[@]}"
+  hotfix resume-update "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$RESUME_UPDATE" "$ZEC_DEPLOYMENT_FD" "$REPLAY_TARGET" "$ALLOW_DEGRADED_TELEMETRY"
+  trap - ERR EXIT
+  cleanup_stage
+  exit 0
+fi
+if [ -n "$INSPECT_UPDATE" ]; then
+  [ "$PREFLIGHT_ONLY" -eq 1 ] && [ -z "$REVIEW_RESTORED" ] && [ "$FRESH_ASSERT" -eq 0 ] || exit 2
+  hotfix inspect-update "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$INSPECT_UPDATE" "$ZEC_DEPLOYMENT_FD"
+  trap - ERR EXIT
+  cleanup_stage
+  exit 0
+fi
+if [ -n "$REVIEW_RESTORED" ]; then
+  hotfix review "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$REVIEW_RESTORED" "$ZEC_DEPLOYMENT_FD"
+fi
+[ -n "$REVIEW_RESTORED" ] || python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json
 classify_mode
+if [ "$PROTECTED_UPDATE" = 1 ] || [ -n "$REVIEW_RESTORED" ]; then
+  [ "$INSTALL_MODE" = SUPPORTED_UPDATE ] || { echo "Nur unterstützte Updates"; exit 2; }
+fi
+if [ "$PROTECTED_UPDATE" = 1 ]; then
+  HISTORY_BINDING="$(hotfix anchor "$TARGET")"
+fi
 mode_specific_preflight
 SPACE_ARGS=(space-preflight --phase transaction --stage "$STAGE_BASE" --staged-root "$STAGED_ROOT"
   --target "$TARGET" --download "$DOWNLOAD_DIR" --root-backup "$ROOT_ARTIFACT_BACKUP" --mode "$INSTALL_MODE")
@@ -609,6 +730,15 @@ if systemctl is-active --quiet zendure-status-preview.service; then PREVIEW_WAS_
 
 # Root artifacts are backed up for update and fresh install; clean fresh state
 # therefore records every path as absent and gives rollback an exact contract.
+ZEC_DEPLOYMENT_TXID="$STAMP-$$"
+if [ -n "$REVIEW_RESTORED" ]; then
+  hotfix commit "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$REVIEW_RESTORED" "$ZEC_DEPLOYMENT_FD"
+  python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json
+fi
+zec_deployment_record PREPARING
+if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
+  hotfix remember "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$ZEC_DEPLOYMENT_TXID" "$ZEC_DEPLOYMENT_FD" "$CONTROLLER_WAS_ACTIVE" "$REPLAY_WAS_ACTIVE" "$PREVIEW_WAS_ACTIVE"
+fi
 zec_backup_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}"
 ROOT_ARTIFACTS_BACKED_UP=1
 INSTALLATION_STARTED=1
@@ -616,6 +746,9 @@ INSTALLATION_STARTED=1
 if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   echo "Stoppe bestehende ZEC-Dienste..."
   stop_update_services
+  if [ "$PROTECTED_UPDATE" = 1 ]; then
+    [ "$(hotfix anchor "$TARGET")" = "$HISTORY_BINDING" ] || { echo "Kommandosperre verändert"; false; }
+  fi
   echo "Erstelle vollständiges Rollback-Backup..."
   (cd /opt && sudo tar -czf "$BACKUP" zendure-controller)
   sudo chown pi:pi "$BACKUP"; chmod 600 "$BACKUP"
@@ -623,6 +756,17 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   BACKUP_SHA256="$(sha256sum "$BACKUP" | awk '{print $1}')"; BACKUP_SIZE="$(stat -c %s "$BACKUP")"
   BACKUP_CREATED=1
   cp "$TARGET/config.json" "$CONFIG_BACKUP"; chmod 600 "$CONFIG_BACKUP"
+  BACKUP_FILE_SIGNATURES="$(python3 - "$STAGED_ROOT" "$BACKUP" "$CONFIG_BACKUP" <<'PY_SIGNATURE'
+import json,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from tools.deployment_contract import successful_backup_file_signature
+print(json.dumps({'archive':successful_backup_file_signature(Path(sys.argv[2])),
+                  'config':successful_backup_file_signature(Path(sys.argv[3]))}))
+PY_SIGNATURE
+)"
+  zec_deployment_record PREPARED
+  zec_deployment_record TREE_MUTATED
   UPDATE_TREE_MUTATED=1
   echo "Bereinige alle sicher regenerierbaren Python-Caches im Programmbaum..."
   if ! python3 "$STAGED_ROOT/tools/deployment_contract.py" cleanup-obsolete-caches \
@@ -631,7 +775,7 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
     cat "$STAGE_BASE/obsolete_cache_cleanup.json" >&2
     false
   fi
-  echo "Kopiere V18.4.4-Dateien; Benutzerdaten bleiben erhalten..."
+  echo "Kopiere V19.0.2-Dateien; Benutzerdaten bleiben erhalten..."
   # Reproducible ZIP timestamps plus equal lengths do not prove equal bytes.
   rsync -a --checksum --delete \
     --exclude 'config.json' --exclude 'config.json.last-good*' --exclude 'logs/' \
@@ -658,7 +802,9 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   (cd "$TARGET" && python3 tools/migrate_config_to_current.py --config config.json --json >"$STAGE_BASE/migration_result.json")
   (cd "$TARGET" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_verify_prestart.json")
 else
-  echo "Erzeuge saubere V18.4.4-Fresh-Installation ohne config.json..."
+  zec_deployment_record PREPARED
+  zec_deployment_record TREE_MUTATED
+  echo "Erzeuge saubere V19.0.2-Fresh-Installation ohne config.json..."
   sudo install -d -o pi -g pi -m 0750 "$TARGET"
   rsync -a --exclude '__pycache__/' --exclude '.pytest_cache/' "$STAGED_ROOT/" "$TARGET/"
   sudo chown -R pi:pi "$TARGET"
@@ -710,11 +856,14 @@ if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
   (cd "$TARGET" && python3 tools/v14_cutover.py verify --config "$TARGET/config.json" --runtime-root "$TARGET" --json >"$STAGE_BASE/graph_verify_local.json")
 fi
 
+if [ "$PROTECTED_UPDATE" = 1 ]; then
+  [ "$(hotfix anchor "$TARGET")" = "$HISTORY_BINDING" ] || { echo "Kommandosperre verloren"; false; }
+fi
 zec_release_stopped_owner_lock
 sudo systemctl start zendure-controller.service
 if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
-  [ "$REPLAY_WAS_ACTIVE" -eq 1 ] && sudo systemctl start zendure-replay.service || true
-  [ "$PREVIEW_WAS_ACTIVE" -eq 1 ] && sudo systemctl start zendure-status-preview.service || true
+  if [ "$REPLAY_WAS_ACTIVE" -eq 1 ]; then sudo systemctl start zendure-replay.service; fi
+  if [ "$PREVIEW_WAS_ACTIVE" -eq 1 ]; then sudo systemctl start zendure-status-preview.service; fi
 fi
 
 BASE_URL="http://127.0.0.1:${EFFECTIVE_WEB_PORT}"
@@ -757,22 +906,82 @@ else
   DEGRADED_STREAK=0
   DEGRADED_KEY=""
   DEGRADED_ACCEPTED=0
-  READY_STARTED=$SECONDS
+  WAIT_SEQ=0
+  REPORT_SEQ=0
+  DISTINCT_REPORTS=0
+  NEUTRAL_STARTED=0
+  PROTECTED_ACCEPTED=0
+  PRIOR_OWNER=""
   while [ "$SECONDS" -lt "$READY_DEADLINE" ]; do
+    if [ "${PROTECTED_UPDATE:-0}" = 1 ]; then
+      if curl -fsS --max-time 4 "$BASE_URL/health" >"$STAGE_BASE/health.json" &&
+         curl -fsS --max-time 4 "$BASE_URL/ready" >"$STAGE_BASE/ready.json" &&
+         curl -fsS --max-time 5 "$BASE_URL/status" >"$STAGE_BASE/status.json" &&
+         systemctl is-active --quiet zendure-controller.service &&
+         PID="$(systemctl show zendure-controller.service -p MainPID --value)" &&
+         OBS="$(hotfix observe "$TARGET" "$STAGE_BASE" "$PID" "$HISTORY_BINDING")"; then
+        read -r OBS_PID OBS_ID OBS_LOOP <<<"$OBS"
+        if [ "$PRIOR_OWNER" != "$OBS_PID-$OBS_ID" ]; then
+          PRIOR_OWNER="$OBS_PID-$OBS_ID"; FIRST_LOOP="$OBS_LOOP"; FIRST_SEEN=$SECONDS
+        elif [ $((SECONDS-FIRST_SEEN)) -ge 15 ] && [ "$OBS_LOOP" -gt "$FIRST_LOOP" ]; then
+          PROTECTED_ACCEPTED=1; break
+        fi
+      else
+        PRIOR_OWNER=""
+      fi
+      sleep 2
+      continue
+    fi
     if curl -fsS --connect-timeout 1 --max-time 2 "$BASE_URL/ready" >"$READY_BODY" 2>/dev/null \
        && python3 -m json.tool <"$READY_BODY" >"$READY_JSON" 2>/dev/null; then
-      RESULT="$(cd "$TARGET" && python3 tools/evaluate_installation_readiness.py "$READY_BODY" 2>/dev/null || true)"
-      if [ "$ALLOW_DEGRADED_TELEMETRY" -eq 1 ] && [[ "$RESULT" == REJECT:UNSAFE_COMMAND_LIFECYCLE || "$RESULT" == REJECT:CRITICAL_CHECK_CROSS_CHARGE_SECOND_BATTERY ]] \
+      # Classification belongs to the evaluator, including all rejection reasons.
+      OBS_ARGS=()
+      if [ "$ALLOW_DEGRADED_TELEMETRY" -eq 1 ] \
         && curl -fsS --connect-timeout 1 --max-time 2 "$BASE_URL/status" >"$STAGE_BASE/status_for_readiness.json" 2>/dev/null; then
-        RESULT="$(cd "$TARGET" && python3 tools/evaluate_installation_readiness.py "$READY_BODY" --allow-degraded-telemetry --status-json "$STAGE_BASE/status_for_readiness.json" 2>/dev/null || true)"
+        OBS_ARGS=(--allow-degraded-telemetry --status-json "$STAGE_BASE/status_for_readiness.json")
       fi
+      RESULT="$(cd "$TARGET" && python3 tools/evaluate_installation_readiness.py "$READY_BODY" "${OBS_ARGS[@]}" 2>/dev/null || true)"
       case "$RESULT" in
         READY:*) READY_OK=1; break ;;
-        DEGRADED_TELEMETRY:*)
+        WAIT_REPORT:POLL_GAP:*)
+          # An ageing report can never count. Keep the streak only for
+          # the same proof and wait for a strictly newer device report.
           TRANSITIONAL_STREAK=0
-          if [ "$RESULT" != "$DEGRADED_KEY" ]; then DEGRADED_STREAK=0; DEGRADED_KEY="$RESULT"; fi
+          GAP_KEY="${RESULT%:*}"
+          GAP_KEY="NEUTRAL_STANDBY:STOP_HOLD_SMART_MODE_OFF:${GAP_KEY##*:}"
+          if [[ "$DEGRADED_KEY" != "$GAP_KEY" || "${RESULT##*:}" -lt "$REPORT_SEQ" || "${RESULT##*:}" -lt "$WAIT_SEQ" ]]; then
+            DEGRADED_STREAK=0
+          fi
+          WAIT_SEQ="${RESULT##*:}"
+          ;;
+        DEGRADED_TELEMETRY:*|NEUTRAL_STANDBY:*)
+          TRANSITIONAL_STREAK=0
+          KEY="$RESULT"
+          SEQ=0
+          if [[ "$RESULT" == NEUTRAL_STANDBY:* ]]; then
+            KEY="${RESULT%:*}"
+            SEQ="${RESULT##*:}"
+            if [[ "$KEY" == "$DEGRADED_KEY" && "$WAIT_SEQ" -gt 0 && "$SEQ" -le "$WAIT_SEQ" ]]; then
+              DEGRADED_STREAK=0
+              sleep 1
+              continue
+            fi
+          fi
+          WAIT_SEQ=0
+          if [[ "$KEY" != "$DEGRADED_KEY" || "$DEGRADED_STREAK" -eq 0 || "$SEQ" -lt "$REPORT_SEQ" ]]; then
+            DEGRADED_STREAK=0
+            DEGRADED_KEY="$KEY"
+            NEUTRAL_STARTED=$SECONDS
+            DISTINCT_REPORTS=0
+            REPORT_SEQ=0
+          fi
+          if [ "$SEQ" -gt "$REPORT_SEQ" ]; then
+            DISTINCT_REPORTS=$((DISTINCT_REPORTS + 1))
+            REPORT_SEQ=$SEQ
+          fi
           DEGRADED_STREAK=$((DEGRADED_STREAK + 1))
-          if [ "$DEGRADED_STREAK" -ge 15 ] && [ $((SECONDS - READY_STARTED)) -ge 30 ]; then
+          if [ "$DEGRADED_STREAK" -ge 15 ] && [ $((SECONDS - NEUTRAL_STARTED)) -ge 30 ] \
+            && { [ "$SEQ" -eq 0 ] || [ "$DISTINCT_REPORTS" -ge 3 ]; }; then
             DEGRADED_ACCEPTED=1; break
           fi
           ;;
@@ -791,11 +1000,18 @@ else
     fi
     sleep 1
   done
-  if [ "$READY_OK" -eq 1 ]; then
+  if [ "$PROTECTED_ACCEPTED" = 1 ]; then
+    INSTALL_READINESS="PROTECTED_UNRESOLVED_WRITE"
+    echo "Technischer Start bestätigt. Regelung gesperrt. Kein Wirkungsnachweis."
+  elif [ "$READY_OK" -eq 1 ]; then
     INSTALL_READINESS="FULL_READY"
     echo "Controller vollständig ready=true."
   elif [ "$DEGRADED_ACCEPTED" -eq 1 ]; then
     INSTALL_READINESS="DEGRADED_TELEMETRY_ACCEPTED"
+    if [[ "$DEGRADED_KEY" == NEUTRAL_STANDBY:* ]]; then
+      INSTALL_READINESS="NEUTRAL_STANDBY"
+      echo "STOP/HOLD mit SmartMode 0 bestätigt. Keine Freigabe zur Leistungsabgabe."
+    fi
     echo "WARNUNG: Explizit erlaubter, stabiler neutraler HTTP-Zustand; Runtime bleibt degraded."
     echo "COMMAND_EFFECT_VERIFICATION=NOT_EVALUABLE"
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
@@ -804,12 +1020,12 @@ else
     echo "WARNUNG: Controller ist noch nicht global ready=true, aber der Produktivstart ist sicher bestätigt."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
   else
-    echo "FEHLER: V18.4.4 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
+    echo "FEHLER: V19.0.2 erreichte weder ready=true noch einen stabilen sicheren Übergangszustand."
     [ -s "$READY_JSON" ] && cat "$READY_JSON"
     false
   fi
-  curl -fsS --connect-timeout 1 --max-time 10 "$BASE_URL/api/graph/v1/runtime" >"$STAGE_BASE/graph_runtime.json"
-  curl -fsS --connect-timeout 1 --max-time 10 "$BASE_URL/api/graph/v1/workspace" >"$STAGE_BASE/graph_workspace.json"
+  curl -fsS --connect-timeout 1 --max-time 20 "$BASE_URL/api/graph/v1/runtime" >"$STAGE_BASE/graph_runtime.json"
+  curl -fsS --connect-timeout 1 --max-time 20 "$BASE_URL/api/graph/v1/workspace" >"$STAGE_BASE/graph_workspace.json"
   python3 - "$STAGE_BASE/graph_runtime.json" "$STAGE_BASE/graph_workspace.json" <<'PY'
 import json,sys
 runtime=json.load(open(sys.argv[1])); workspace=json.load(open(sys.argv[2])); wr=workspace.get('runtime') or {}
@@ -819,6 +1035,9 @@ assert wr.get('read_mode') == 'V3_NATIVE' and wr.get('workspace_ready') is True
 PY
 fi
 
+if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ]; then
+  hotfix verify-services "$TARGET" "$ZEC_DEPLOYMENT_RECORD" "$ZEC_DEPLOYMENT_TXID" "$ZEC_DEPLOYMENT_FD"
+fi
 python3 - "$INSTALL_REPORT" "$INSTALL_REPORT_COMPAT" <<PY
 import json,os,sys,time
 from pathlib import Path
@@ -828,13 +1047,15 @@ payload={
  'allow_degraded_telemetry':bool($ALLOW_DEGRADED_TELEMETRY),
  'readiness_acceptance':'$INSTALL_READINESS',
  'command_effect_verification':'NOT_EVALUABLE',
- 'installation_result':'PASS_WITH_WARNINGS' if '$INSTALL_READINESS' in ('DEGRADED_TELEMETRY_ACCEPTED','LIMIT_READBACK_CONVERGENCE') else 'PASS',
+ 'protected_update':bool($PROTECTED_UPDATE),
+ 'installation_result':'PASS_WITH_WARNINGS' if '$INSTALL_READINESS' in ('PROTECTED_UNRESOLVED_WRITE','DEGRADED_TELEMETRY_ACCEPTED','NEUTRAL_STANDBY','LIMIT_READBACK_CONVERGENCE') else 'PASS',
  'source':{'version':'$EXPECTED_SOURCE_VERSION','build_id':'$EXPECTED_SOURCE_BUILD_ID'} if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
  'target':{'version':'$EXPECTED_TARGET_VERSION','build_id':'$EXPECTED_TARGET_BUILD_ID'},
  'package_sha256':'$PACKAGE_SHA256',
  'web_endpoint':{'host':'127.0.0.1','port':int('$EFFECTIVE_WEB_PORT')},
  'release_backup':{'path':'$BACKUP','sha256':'$BACKUP_SHA256','size':int('$BACKUP_SIZE')} if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
  'config_backup':'$CONFIG_BACKUP' if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
+ 'backup_file_signatures':json.loads('$BACKUP_FILE_SIGNATURES'),
  'root_artifact_backup':'$ROOT_ARTIFACT_BACKUP',
  'first_install_bootstrap':'$BOOTSTRAP' if '$INSTALL_MODE'=='CLEAN_FRESH_INSTALL' else None,
  'graph_core_v3_rebuilt': False if '$INSTALL_MODE'=='SUPPORTED_UPDATE' else None,
@@ -865,10 +1086,24 @@ except OSError as exc:
 PY
 
 trap - ERR EXIT
+if ! zec_deployment_record COMMITTED "" "$INSTALL_READINESS"; then
+  echo "DEPLOYMENT_LIFECYCLE=NEEDS_REVIEW: Installationsabnahme beendet, Journalabschluss fehlgeschlagen; nicht erneut installieren." >&2
+  cleanup_stage
+  exit 1
+fi
+# Retention starts only after successful acceptance, persistent report and
+# durable COMMITTED. No failure here may trigger rollback of a healthy install.
+if [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ] && [ "$PROTECTED_UPDATE" = 0 ] && [ -z "$REVIEW_RESTORED" ]; then
+  if ! python3 "$ZEC_DEPLOYMENT_TOOL" retain-successful-update-backups --target "$TARGET" \
+    --record "$ZEC_DEPLOYMENT_RECORD" --report "$INSTALL_REPORT" --download "$DOWNLOAD_DIR" \
+    --lock-fd "$ZEC_DEPLOYMENT_FD" --json; then
+    echo "WARNUNG: Erfolgreiche Installation; Backup-Retention benötigt Prüfung. Unklare Sicherungen bleiben erhalten." >&2
+  fi
+fi
 cleanup_stage
 echo "V${EXPECTED_TARGET_VERSION} erfolgreich installiert."
 echo "READINESS_ACCEPTANCE=$INSTALL_READINESS"
-if [ "$INSTALL_READINESS" = "DEGRADED_TELEMETRY_ACCEPTED" ]; then echo "INSTALLATION_RESULT=PASS_WITH_WARNINGS"; fi
+if [[ "$INSTALL_READINESS" = "NEUTRAL_STANDBY" || "$INSTALL_READINESS" = "DEGRADED_TELEMETRY_ACCEPTED" || "$INSTALL_READINESS" = "PROTECTED_UNRESOLVED_WRITE" ]]; then echo "INSTALLATION_RESULT=PASS_WITH_WARNINGS"; fi
 echo "Installationsmodus: $INSTALL_MODE"
 [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ] && echo "Backup: $BACKUP" || true
 [ "$INSTALL_MODE" = "SUPPORTED_UPDATE" ] && echo "Backup-SHA256: $BACKUP_SHA256" || true

@@ -151,6 +151,8 @@ def test_field_opt_in_bound_to_exact_successful_install_report(tmp_path,fault):
 
 
 @pytest.mark.parametrize('scenario,allowed,expected', [
+    ('standby_gap',1,'NEUTRAL_STANDBY'),
+    ('standby_frozen',1,None),
     ('stable',1,'DEGRADED_TELEMETRY_ACCEPTED'),
     ('stable',0,None),
     ('interrupted',1,None),
@@ -162,8 +164,11 @@ def test_actual_installer_observation_loop(tmp_path,scenario,allowed,expected):
     import os
     script=(ROOT/'tools/install_zendure_controller.sh').read_text()
     start=script.index('  echo "Update-Abnahme ')
-    end=script.index('  curl -fsS --connect-timeout 1 --max-time 10 "$BASE_URL/api/graph/v1/runtime"',start)
+    end=script.index('  curl -fsS --connect-timeout 1 --max-time 20 "$BASE_URL/api/graph/v1/runtime"',start)
     r,s=observations()
+    if scenario.startswith('standby_'):
+        from tests.test_v1849_stabilization import standby
+        r,s=standby()
     if scenario=='full_ready':
         r['ready']=True; r['status']='ready'; r['failed_checks']=[]
         r['checks']['command_guards'].update(ok=True,lifecycle_state='IDLE',effect_category='NONE')
@@ -173,7 +178,7 @@ def test_actual_installer_observation_loop(tmp_path,scenario,allowed,expected):
     s['command_desired_sequence_id']=3
     (tmp_path/'ready2.json').write_text(json.dumps(r))
     (tmp_path/'status2.json').write_text(json.dumps(s))
-    prefix='''set -euo pipefail
+    prefix=r'''set -euo pipefail
 BASE_URL=http://fixture.invalid
 SECONDS=0
 N=0
@@ -186,6 +191,13 @@ curl() {
       if [ "$SCENARIO" = changing_sequence ] && [ $((N % 2)) -eq 0 ]; then cat "$STAGE_BASE/ready2.json"; else cat "$STAGE_BASE/ready.json"; fi ;;
     */status)
       echo status >> "$STAGE_BASE/calls"
+      if [ "$SCENARIO" = standby_gap ]; then
+        age=3
+        if [ $((N % 5)) -eq 0 ]; then age=5.5; fi
+        sed -e "s/\"zendure_local_api_success_sequence\": 7/\"zendure_local_api_success_sequence\": $((7 + (N + 4) / 5))/" \
+            -e "s/\"zendure_local_api_last_success_age_s\": 4.27/\"zendure_local_api_last_success_age_s\": $age/" "$STAGE_BASE/status.json"
+        return
+      fi
       if [ "$SCENARIO" = interrupted ] && [ $((N % 8)) -eq 0 ]; then return 22; fi
       if [ "$SCENARIO" = changing_sequence ] && [ $((N % 2)) -eq 0 ]; then cat "$STAGE_BASE/status2.json"; else cat "$STAGE_BASE/status.json"; fi ;;
     *) return 99 ;;

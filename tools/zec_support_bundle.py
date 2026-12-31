@@ -508,7 +508,7 @@ def collect(args: argparse.Namespace) -> Path:
     run_capture(work,'system_warnings_previous',['journalctl','-p','warning..alert','-b','-1','-n','900','--no-pager','-l'],timeout=25)
     run_capture(work,'controller_journal_previous',['journalctl','-u','zendure-controller.service','-b','-1','-n','500','--no-pager','-l'],timeout=25)
     run_capture(work,'dmesg_storage_filtered',['bash','-lc',"dmesg -T | egrep -i 'mmc|blk|sda|usb|ext4|vfat|fat|i/o|timeout|blocked|hung|reset|under-voltage|voltage|error|fail|throttled' || true"],timeout=25)
-    run_capture(work,'runtime_log_tail',['bash','-lc',f"tail -n 600 {str(Path(args.target)/'logs/zendure_runtime.log')} || true"],timeout=15)
+    run_capture(work,'runtime_log_tail',['tail','-n','600','--',str(Path(args.target)/'logs/zendure_runtime.log')],timeout=15)
     run_capture(work,'fstab',['bash','-lc','cat /etc/fstab || true'])
     run_capture(work,'boot_cmdline',['bash','-lc','cat /boot/cmdline.txt 2>/dev/null || cat /boot/firmware/cmdline.txt 2>/dev/null || true'])
     run_capture(work,'boot_config',['bash','-lc','cat /boot/config.txt 2>/dev/null || cat /boot/firmware/config.txt 2>/dev/null || true'])

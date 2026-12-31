@@ -23,6 +23,9 @@ import zipfile
 REPO = 'TTXaser2/zendure-energy-controller'
 REPO_ID = 1259816435
 OWNER_ID = 111155318
+OWNER_LOGIN = 'TTXaser2'
+COMMIT_NAME = OWNER_LOGIN
+COMMIT_EMAIL = '111155318+TTXaser2@users.noreply.github.com'
 URL = 'https://github.com/' + REPO
 API = 'repos/' + REPO
 SHA = re.compile(r'[0-9a-f]{64}\Z')
@@ -97,6 +100,13 @@ def call(*args, cwd=None):
     # Do not let a caller's worktree/index override the isolated clone.
     for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'):
         env.pop(key, None)
+    if args[0] == 'git':
+        # Author/committer environment beats inherited configuration and mailmap.
+        env.update(GIT_AUTHOR_NAME=COMMIT_NAME, GIT_AUTHOR_EMAIL=COMMIT_EMAIL,
+                   GIT_COMMITTER_NAME=COMMIT_NAME, GIT_COMMITTER_EMAIL=COMMIT_EMAIL,
+                   GIT_NO_REPLACE_OBJECTS='1')
+        for key in ('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE'):
+            env.pop(key, None)
     result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', errors='replace', timeout=600)
     require(result.returncode == 0, f'{args[0]} {args[1]} failed (exit {result.returncode}); check native tool and current remote state')
     return result.stdout.strip()
@@ -119,6 +129,105 @@ def check_owner_policy():
             'Existing main protection not confirmed')
 
 
+def verify_commit_identity(repo, commit):
+    """Check actual Git headers, without mailmap or global user configuration."""
+    require(isinstance(commit, str) and OID.fullmatch(commit), 'Invalid publication commit')
+    actual = call('git', 'show', '-s', '--format=%an%x00%ae%x00%cn%x00%ce', commit, cwd=repo)
+    require(actual.split('\0') == [COMMIT_NAME, COMMIT_EMAIL, COMMIT_NAME, COMMIT_EMAIL],
+            'Unexpected publication commit identity')
+
+
+def create_prepared_commit(repo, tree, parent, message):
+    """Create one local commit object for approved bundle/reparent preparation.
+
+    No ref update, push, history rewrite, or publication authorization.
+    Caller must independently review the exact tree and final package.
+    """
+    require(all(isinstance(x, str) and OID.fullmatch(x) for x in (tree, parent)), 'Invalid commit tree/parent')
+    require(isinstance(message, str) and message.strip(), 'Missing commit message')
+    commit = call('git', '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', parent, '-m', message, cwd=repo)
+    verify_commit_identity(repo, commit)
+    require(call('git', 'show', '-s', '--format=%T', commit, cwd=repo) == tree
+            and call('git', 'show', '-s', '--format=%P', commit, cwd=repo) == parent,
+            'Prepared Git parent/tree mismatch')
+    return commit
+
+
+def verify_remote_commit_identity(commit):
+    """Remote account mapping is distinct from local raw headers and owner auth."""
+    data = api(API + '/commits/' + commit)
+    require(data.get('sha') == commit, 'Remote publication commit mismatch')
+    for role in ('author', 'committer'):
+        raw = data.get('commit', {}).get(role) or {}
+        account = data.get(role) or {}
+        require(raw.get('name') == COMMIT_NAME and raw.get('email') == COMMIT_EMAIL
+                and account.get('login') == OWNER_LOGIN and account.get('id') == OWNER_ID,
+                'Unexpected remote publication commit identity: ' + role)
+
+
+def git_tree_inventory(repo, tree):
+    """Read exact Git paths and modes, including binary blobs, without checkout."""
+    require(isinstance(tree, str) and OID.fullmatch(tree), 'Invalid publication tree')
+    raw = call('git', 'ls-tree', '-r', '-z', tree, cwd=repo)
+    result = {}
+    require(not raw or raw.endswith('\0'), 'Incomplete Git tree inventory')
+    for record in raw.split('\0')[:-1]:
+        meta, sep, path = record.partition('\t')
+        fields = meta.split(' ')
+        require(sep and len(fields) == 3, 'Malformed Git tree entry')
+        mode, kind, oid = fields
+        parts = PurePosixPath(path).parts
+        require(path and path not in result and '\ufffd' not in path and '\\' not in path
+                and not PurePosixPath(path).is_absolute() and PurePosixPath(path).as_posix() == path
+                and '..' not in parts and kind == 'blob' and mode in ('100644', '100755')
+                and OID.fullmatch(oid), 'Unsupported or duplicate Git tree entry')
+        result[path] = {'oid': oid, 'mode': mode}
+    return result
+
+
+def verify_public_tree_review(repo, plan):
+    """Bind the existing plan_delta result and approved deletion set to actual Git.
+
+    This checks consistency, not authenticity of human approval or the security
+    audit. Both remain independently required by the release process.
+    """
+    review = plan.get('public_tree_review')
+    require(isinstance(review, dict), 'Explicit public tree review required')
+    delta = review.get('delta')
+    require(isinstance(delta, dict) and delta.get('schema') == 1
+            and delta.get('status') == 'LOCAL_PLAN_ONLY'
+            and delta.get('remote_write_authorized') is False
+            and delta.get('expected_parent') == plan['remote_parent']
+            and delta.get('expected_base_tree') == plan['remote_base_tree']
+            and delta.get('desired_tree') == plan['local_prepared_tree'], 'Public tree plan identity mismatch')
+    before = git_tree_inventory(repo, plan['remote_base_tree'])
+    after = git_tree_inventory(repo, plan['local_prepared_tree'])
+    require({'LICENSE', 'README.md'} <= set(after), 'Required public metadata missing')
+    rows = delta.get('changes')
+    require(isinstance(rows, list), 'Missing public tree dispositions')
+    seen = set()
+    for row in rows:
+        require(isinstance(row, dict), 'Invalid public tree disposition')
+        path = row.get('path')
+        require(isinstance(path, str) and path not in seen and path in set(before) | set(after)
+                and isinstance(row.get('disposition'), str) and row['disposition'].strip(),
+                'Unreviewed or duplicate public path')
+        seen.add(path)
+        old, new = before.get(path), after.get(path)
+        action = 'ADD' if old is None else 'DELETE' if new is None else 'UNCHANGED' if old == new else 'CHANGE'
+        reviewed_new = row.get('after')
+        require(row.get('action') == action and row.get('before') == old
+                and (reviewed_new is None if new is None else isinstance(reviewed_new, dict)
+                     and all(reviewed_new.get(k) == v for k, v in new.items())),
+                'Public tree disposition mismatch: ' + path)
+    require(seen == set(before) | set(after), 'Incomplete public tree dispositions')
+    removed = {path: before[path] for path in set(before) - set(after)}
+    require(review.get('approved_removals') == removed, 'Exact approved deletion inventory required')
+    require(review.get('no_drop_gate') in ('PASS', 'NOT_APPLICABLE')
+            and (not removed or review.get('no_drop_gate') == 'PASS'), 'No-Drop gate required for public deletions')
+    return {'paths': len(after), 'removed': len(removed), 'tree': plan['local_prepared_tree']}
+
+
 def git_import(repo, bundle, plan):
     def git(*args): return call('git', *args, cwd=repo)
     git('bundle', 'verify', str(bundle))
@@ -129,6 +238,8 @@ def git_import(repo, bundle, plan):
             and git('show', '-s', '--format=%P', 'FETCH_HEAD') == plan['remote_parent']
             and git('show', '-s', '--format=%T', 'FETCH_HEAD') == plan['local_prepared_tree']
             and git('show', '-s', '--format=%T', plan['remote_parent']) == plan['remote_base_tree'], 'Prepared Git parent/tree mismatch')
+    verify_commit_identity(repo, plan['local_prepared_commit'])
+    verify_public_tree_review(repo, plan)
     return ref
 
 
@@ -191,6 +302,7 @@ def publish(plan, bundle, assets, notes_name, work, report):
     report.update(tag=tag, prepared_commit=prepared, tree=tree, stage='source_sync')
     repo = work / 'git'; call('git', 'clone', '--no-checkout', URL + '.git', str(repo))
     git_import(repo, bundle, plan)
+    report['public_tree_review'] = 'PASS'
     def git(*args): return call('git', *args, cwd=repo)
     def gh(*args): return call('gh', *args, '--repo', REPO, cwd=repo)
     def remote(ref):
@@ -217,6 +329,7 @@ def publish(plan, bundle, assets, notes_name, work, report):
         require(remote(ref) in (None, prepared), 'Publication branch conflict')
         if remote(ref) is None:
             git('push', 'origin', prepared + ':' + ref)
+        verify_remote_commit_identity(prepared)
         rows = prs()
         if not rows:
             gh('pr', 'create', '--base', 'main', '--head', branch, '--title', 'ZEC ' + tag, '--body', 'Regular approved ZEC release')
@@ -225,6 +338,8 @@ def publish(plan, bundle, assets, notes_name, work, report):
         gh('pr', 'merge', str(rows[0]['number']), '--merge', '--match-head-commit', prepared)
         current = main()
     require(current is not None and merge_match(current), 'Actual main merge/tree differs from approved source')
+    verify_remote_commit_identity(prepared)  # Also on resume; GitHub's merge identity is independent.
+    report['publication_commit_identity'] = 'PASS'
     rows = prs(); require(len(rows) == 1, 'Expected one merged PR')
     pr = api(API + '/pulls/' + str(rows[0]['number']))
     require(pr['merged'] is True and pr['merge_commit_sha'] == current and pr['base']['sha'] == base, 'Merged PR identity mismatch')

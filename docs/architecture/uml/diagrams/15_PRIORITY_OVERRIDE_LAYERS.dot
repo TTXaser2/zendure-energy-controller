@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="15 — V18.4.4: lokale Prioritäten und Overrides", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="15 — V19.0.2: lokale Prioritäten und Overrides", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -7,13 +7,13 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  mode [label="Manual vor fixer Nachtentladung\nSTOP bleibt absolut; M-A: CC nur Diagnose im Festmodus\nNachtreserve erlaubt AUTO"];
  sources [label="AUTO: frische SOC-/Grid-Messung\nCare-Policy und PV-Proposal nach Quellenfreigabe"];
  grid [label="Care Grid/Notladung: persistierte Entscheidung\nPV-Extra hat Vorrang; alte Entladung neutralisieren\nGerätecap; normale Netzpflege mit Cross-Charge\nNotladung: nur ausdrücklich erlaubte ökonomische Ausnahme"];
- local [label="Wenn nicht übernommen: Nacht-MIN / Care-R\nHarvest-State, Cross-Charge gegen altes Target\nFast-/Care-Rückkehr vor Richtungswechsel"];
+ local [label="Wenn nicht übernommen: Fensterende ggf. Wait\nNacht-MIN / Care-R sperrt Entladung; Exportladung möglich\nQualifiziertes Lade-Recheck ist keine neue Autorisierung\nHarvest-State, Cross-Charge gegen altes Target\nFast-/Care-Rückkehr vor Richtungswechsel"];
  split [label="Grid-Handler: Import / Export / Deadband\nSOC-Grenzen und Übergänge im jeweiligen Pfad"];
  base [label="Lade-Baseline B: inkrementell oder Harvest\nS3 nur strategische Verteilung\nCapture-Untergrenze kann Strategie überstimmen"];
  pv [label="Care-PV absolutes Ziel > B?",shape=diamond]; care [label="max(B, Care-Kandidat), begrenzt\nFast O=0 (keine doppelte Allokation)"]; fast [label="Fast: Shadow Diagnose; Active B+O\nEigene Guards; B bleibt isoliert"];
  cc [label="Symmetrische Cross-Charge-Korrektur\nBei aktivem Konflikt O entfernen und B neu prüfen\nKein Richtungswechsel durch Guard; Care-Veto beachten"];
  cmd [label="Ein Command-Owner\nDevice-/BMS-Cap, Gerätebindung, Readback, Flash-/Late-Guard\nVorbereitung, Write-Fence und tatsächliche MQTT-Steuerbarkeit\nAnforderung kann blockiert/neutralisiert werden"];
- effect [label="Publish ≠ Readback ≠ physische Wirkung\nRichtung / Tracking / Systemziel separat\nOffener Schutzbedarf: Diagnose und Eskalation",fillcolor="#e9f4eb"];
+ effect [label="Publish ≠ Readback ≠ physische Wirkung\nRichtung / Tracking / Systemziel separat\nOffener Schutzbedarf: Diagnose und Eskalation\nFestauftrag: qualifiziert zu niedriges Limit + kohärente Unterausführung\n= AWAITING_EFFECT",fillcolor="#e9f4eb"];
  config->mode->sources; sources->grid[label="Care eligible"];sources->local[label="nicht übernommen"];grid->local[label="keine Übernahme / PV-Priorität"];grid->cmd[label="Dispatch / Neutralisierung"];local->split;split->base[label="Ladepfad"];split->cmd[label="andere Handler"];base->pv;pv->care[label="ja"];pv->fast[label="nein"];care->cc;fast->cc;cc->cmd;cmd->effect;
  note [shape=note,fillcolor="#fff4dc",label="Lokale Vorrangbeziehungen, keine globale lineare Rangliste.\nMIN/MAX bei gesunden Daten ≠ SAFE_STATE.\nCare-Stage und Betriebsmodus sind keine Feldwirkungsbelege."];effect->note[style=dashed,arrowhead=none];
 }

@@ -9,14 +9,17 @@ import json
 import math
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import Any, Deque, Dict, List, Optional
 
 from command_readback_evidence import CORE, PROPERTIES, CommandReadbackEvidence, evidence_value
 from cross_charge import primary_mqtt_context
-from measurement import derive_zendure_actual_power, signed_zendure_target_w, telemetry_int
+from measurement import (derive_zendure_actual_power, grid_power_or_none, parse_grid_power,
+                         signed_zendure_target_w, telemetry_int)
 from zendure_power_observation import derive_zendure_power_observation
 from freshness import DataStatus, MqttRecoveryEvidence, boolean_status, timestamp_status
 from manufacturer_soc_status import ManufacturerSocStatus
@@ -79,6 +82,16 @@ def primary_usable_soc_percent(raw_soc: Optional[float], discharge_floor_soc: Op
     return max(0.0, min(100.0, usable))
 
 
+class SafeStateCause(str, Enum):
+    """Current fault identity, never an authority reconstructed from display text."""
+
+    NONE = "NONE"
+    UNKNOWN = "UNKNOWN"
+    NIGHT_SOC_STALE = "NIGHT_SOC_STALE"
+    HTTP_SEQUENCE = "HTTP_SEQUENCE"
+    GRID_STALE = "GRID_STALE"
+
+
 @dataclass
 class ControllerState:
     startup_epoch: float = field(default_factory=time.time)
@@ -103,6 +116,7 @@ class ControllerState:
     grid_rejected_count_since_start: int = 0
     grid_last_rejected_time: str = "-"
     grid_last_rejected_reason: str = ""
+    grid_last_rejected_code: str = ""
     grid_last_rejected_value_w: Optional[float] = None
     last_input_power: int = 0
     last_output_power: int = 0
@@ -272,8 +286,11 @@ class ControllerState:
 
     # Modus / Diagnose
     current_mode: str = "STARTUP"
+    safe_state_cause: SafeStateCause = SafeStateCause.NONE
+    safe_state_entered_monotonic: Optional[float] = None
     previous_mode: str = "STARTUP"
     mode_change_epoch: float = field(default_factory=time.time)
+    mode_change_monotonic: float = field(default_factory=lambda: time.monotonic())
     last_mode_change_time: str = "-"
     last_mode_duration_seconds: int = 0
     control_reason: str = "Systemstart"
@@ -285,6 +302,20 @@ class ControllerState:
     charge_acceptance_reason: str = "Keine relevante Ladeanforderung."
 
     # Kommunikation
+    command_transport: str = "MQTT"
+    command_channel_pending: str = ""
+    channel_result: str = ""
+    evcc_pair_result: str = ""
+    evcc_interlock: str = "OFF"
+    evcc_readback_reason: str = ""
+    http_command_status: str = "IDLE"
+    http_report_issue: str = ""
+    http_stop_pending: bool = False
+    smart_observed_after_unknown: bool = False
+    http_device_issue: str = ""
+    http_command_count: int = 0
+    command_reset_status: str = ""
+    smart_activation_pending: bool = False
     mqtt_connected: bool = False
     last_mqtt_command: str = "-"
     last_mqtt_command_skipped: str = "-"
@@ -326,8 +357,15 @@ class ControllerState:
     command_continuity_arm_failed: bool = False
     command_last_dispatch_record: Optional[BatchDispatchRecord] = None
     command_last_accepted_dispatch: Optional[BatchDispatchRecord] = None
+    # Bounded observation buffer since the last graph sample. This is not a
+    # command queue and never participates in dispatch authorization.
+    _command_dispatch_since_sample: List[BatchDispatchRecord] = field(default_factory=list, repr=False)
+    _command_dispatch_sample_overflow: bool = False
+    _command_dispatch_session_id: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     # Historical single-event observation; never a current permit or device ACK.
     command_issued_http_observation: Optional[dict] = None
+    _command_issued_observations_since_sample: List[dict] = field(default_factory=list, repr=False)
+    _command_issued_observation_overflow: bool = False
     command_publish_event: str = ""
     command_publish_last_time: str = "-"
     command_publish_fields: str = ""
@@ -718,6 +756,7 @@ class ControllerState:
     measurement_db_write_stale: bool = False
     measurement_db_rows_written: int = 0
     measurement_db_rows_dropped: int = 0
+    measurement_db_rows_rejected_invalid_timestamp: int = 0
     measurement_db_size_bytes: int = 0
 
     # Interner Controller-Snapshot: Istleistungs-Freshness.
@@ -725,19 +764,73 @@ class ControllerState:
     actual_zendure_power_age_s: Optional[int] = None
     actual_zendure_power_validity_reason: str = "ZENDURE_POWER_MISSING"
 
-    def set_mode(self, new_mode: str) -> None:
+    def set_mode(self, new_mode: str, *, safe_state_cause: SafeStateCause = SafeStateCause.UNKNOWN) -> None:
         with self.lock:
+            if new_mode == "SAFE_STATE":
+                # A subsequent fault can replace the cause even while the mode
+                # is unchanged. No historical text or persisted permit survives.
+                self.safe_state_cause = (safe_state_cause if isinstance(safe_state_cause, SafeStateCause)
+                                         and safe_state_cause != SafeStateCause.NONE else SafeStateCause.UNKNOWN)
+                self.safe_state_entered_monotonic = time.monotonic()
+            else:
+                self.safe_state_cause = SafeStateCause.NONE
+                self.safe_state_entered_monotonic = None
             if new_mode != self.current_mode:
                 self.previous_mode = self.current_mode
                 self.current_mode = new_mode
                 self.mode_change_epoch = time.time()
+                self.mode_change_monotonic = time.monotonic()
                 self.last_mode_change_time = datetime.now().strftime("%H:%M:%S")
                 self.add_event(f"Moduswechsel: {self.previous_mode} -> {new_mode}")
-            self.last_mode_duration_seconds = int(time.time() - self.mode_change_epoch)
+            self.last_mode_duration_seconds = int(max(0.0, time.monotonic() - self.mode_change_monotonic))
+
+    def stale_recovery_measurements_current(self, cfg: Dict[str, Any], *, primary_required: bool) -> bool:
+        """Fresh independent observations for the narrow night/Care HOLD exit.
+
+        Use admitted receipts, not legacy epoch-only fixtures or overall /ready.
+        The fault receipt is a fence, not a new delay or freshness threshold.
+        Caller holds the state lock through the final mode transition.
+        """
+        with self.lock:
+            now, mono = time.time(), time.monotonic()
+            fence = self.safe_state_entered_monotonic
+            if fence is None or not math.isfinite(fence) or fence > mono:
+                return False
+            grid_timeout = cfg.get("SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS",
+                                   cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15)) if (
+                cfg.get("GRID_METER_SOURCE") == "sma_energy_meter_udp") else cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15)
+            grid_age = self.grid_observation_age(now_epoch=now, now_monotonic=mono)
+            soc = self._soc_status_locked(cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90), now, mono)
+            try:
+                grid_ok = (self._grid_live_admission_seen and self.grid_power_valid
+                           and self.grid_power_used_for_control and grid_age is not None
+                           and grid_age <= float(grid_timeout or 15)
+                           and math.isfinite(self.raw_grid_power) and math.isfinite(self.grid_power))
+                soc_ok = (soc.valid and self._selected_soc_source_locked() != "UNKNOWN"
+                          and 0 <= self.battery_soc <= 100)
+                if not grid_ok or not soc_ok:
+                    return False
+                if (self.safe_state_cause == SafeStateCause.GRID_STALE
+                        and not self.grid_power_sample_monotonic > fence):
+                    return False
+                if (self.safe_state_cause == SafeStateCause.NIGHT_SOC_STALE
+                        and not self._soc_received_monotonic > fence):
+                    return False
+                if primary_required:
+                    self.sync_primary_mqtt_context(cfg)
+                    primary = self._primary_observation_status_locked(
+                        cfg.get("SECOND_BATTERY_STALE_TIMEOUT_SECONDS", cfg.get("EVCC_STALE_TIMEOUT_SECONDS", 30)),
+                        now, mono)
+                    if (not primary.valid or self.last_sma_battery_update_monotonic is None
+                            or not math.isfinite(self.sma_battery_power)):
+                        return False
+            except (TypeError, ValueError, OverflowError):
+                return False
+            return True
 
     def update_mode_duration(self) -> None:
         with self.lock:
-            self.last_mode_duration_seconds = int(time.time() - self.mode_change_epoch)
+            self.last_mode_duration_seconds = int(max(0.0, time.monotonic() - self.mode_change_monotonic))
 
     def add_event(self, text: str) -> None:
         with self.lock:
@@ -814,7 +907,7 @@ class ControllerState:
             self.zendure_mqtt_after_broker_restart_no_live_updates = False
             self._invalidate_selected_headunit_telemetry_locked("MQTT")
             self._invalidate_pack_metrics_locked("MQTT", now_epoch=now)
-            self.invalidate_zendure_command_state("MQTT-Verbindung neu aufgebaut")
+            self._invalidate_broker_readback("MQTT-Verbindung neu aufgebaut")
 
     def mark_zendure_mqtt_disconnect(self, now: Optional[float] = None) -> None:
         with self.lock:
@@ -824,7 +917,7 @@ class ControllerState:
             self._zendure_mqtt_connect_monotonic = None
             self._invalidate_selected_headunit_telemetry_locked("MQTT")
             self._invalidate_pack_metrics_locked("MQTT", now_epoch=now)
-            self.invalidate_zendure_command_state("MQTT-Verbindung getrennt")
+            self._invalidate_broker_readback("MQTT-Verbindung getrennt")
 
     def _mqtt_topic_reserved_locked(self, topic: str) -> bool:
         parts = topic.split("/")
@@ -1217,6 +1310,7 @@ class ControllerState:
                 pass
             try:
                 self.measurement_db_rows_dropped = int(status.get("measurement_db_rows_dropped", self.measurement_db_rows_dropped) or 0)
+                self.measurement_db_rows_rejected_invalid_timestamp = int(status.get("measurement_db_rows_rejected_invalid_timestamp", self.measurement_db_rows_rejected_invalid_timestamp) or 0)
             except Exception:
                 pass
             try:
@@ -2119,7 +2213,7 @@ class ControllerState:
             return core, derive_zendure_power_observation(
                 grid_input=power["gridInputPower"], output_home=power["outputHomePower"])
 
-    def qualified_neutral_receipt_group(self, cfg, max_age_s, tolerance_w, *, now_monotonic=None):
+    def qualified_neutral_receipt_group(self, cfg, max_age_s, tolerance_w, *, now_monotonic=None, local_reset=False):
         """Atomic current-state receipt group; not proof of command causality.
 
         Use exactly the existing selected core and AC evidence. Each group
@@ -2132,7 +2226,8 @@ class ControllerState:
                     or not self._command_bound_device or self._command_bound_device != cfg.get("DEVICE_ID")):
                 return None
             self._refresh_zendure_command_state_locked(max_age_s=max_age_s, now_monotonic=mono)
-            if not (self.zendure_command_state_complete and self.zendure_command_smart_mode == 1
+            if not (self.zendure_command_state_complete and (self.zendure_command_smart_mode == 1
+                    or (local_reset and self.zendure_command_smart_mode == 0))
                     and self.zendure_command_input_limit_w == 0 and self.zendure_command_output_limit_w == 0):
                 return None
             receipts, core_context, ac_context = [], [], []
@@ -2198,6 +2293,12 @@ class ControllerState:
             return NeutralPreparationEvidence(
                 self._qualified_command_core_value_locked("acMode"), tuple(group[1]),
                 group[0][1][0] == "HTTP", group[0][2][0] == "Lokale API", group[0])
+
+    def _invalidate_broker_readback(self, reason):
+        if self.command_transport == "HTTP" and self._command_core_source == "Lokale API":
+            self._command_readback_evidence.invalidate("MQTT")
+        else:
+            self.invalidate_zendure_command_state(reason)
 
     def invalidate_zendure_command_state(self, reason: str = "MQTT reconnect") -> None:
         """Require fresh read-back before incremental dynamic control resumes."""
@@ -3237,10 +3338,17 @@ class ControllerState:
             grid_age = self.grid_observation_age(now_epoch=now_epoch)
             grid_available = self.last_shelly_update_epoch is not None
             grid_current = bool(grid_available and grid_age is not None and grid_age <= float(grid_timeout or 15))
-            grid_status = DataStatus("grid", grid_available, grid_current, grid_current,
+            grid_numeric = all(
+                isinstance(value, (int, float)) and grid_power_or_none(value) is not None
+                for value in (self.raw_grid_power, self.grid_power))
+            grid_valid = grid_current and grid_numeric
+            if not grid_valid:
+                self.grid_power_used_for_control = False
+            grid_status = DataStatus("grid", grid_available, grid_current, grid_valid,
                                      self.grid_power_used_for_control,
                                      int(grid_age) if grid_age is not None else None,
-                                     "OK" if grid_current else "GRID_STALE" if grid_available else "GRID_MISSING")
+                                     "OK" if grid_valid else "GRID_INVALID_NUMERIC" if grid_current
+                                     else "GRID_STALE" if grid_available else "GRID_MISSING")
             self._soc_timeout_seconds = cfg.get("SOC_STALE_TIMEOUT_SECONDS", 90)
             soc_status = self._soc_status_locked(self._soc_timeout_seconds, now_epoch, time.monotonic())
             mqtt_status = boolean_status(
@@ -3354,6 +3462,7 @@ class ControllerState:
         path keeps its append semantics. Context changes must not blend samples
         from different grid sources or selected SMA devices.
         """
+        value = parse_grid_power(value)
         with self.lock:
             if samples <= 0:
                 raise ValueError("MOVING_AVERAGE_SAMPLES must be positive")
@@ -3370,19 +3479,22 @@ class ControllerState:
                     duplicate = received_monotonic == self._grid_filter_last_receipt
                     if duplicate and value != self._grid_filter_last_value:
                         raise ValueError("SMA-Netzfilter: widersprüchliche Beobachtung")
+            # Validate the prospective mean before committing any change. An
+            # overflow or invalid candidate must not poison the existing window.
+            candidate = deque(self.power_history if same_context else (), maxlen=samples)
+            append = not duplicate or not candidate
+            if append:
+                candidate.append(value)
+            smoothed = parse_grid_power(sum(candidate) / len(candidate))
+            self.power_history = candidate
             if not same_context:
-                self.power_history.clear()
                 self._grid_filter_last_receipt = None
                 self._grid_filter_last_value = None
                 self._grid_filter_context = context
-            if self.power_history.maxlen != samples:
-                self.power_history = deque(self.power_history, maxlen=samples)
-            if not duplicate or not self.power_history:
-                self.power_history.append(value)
-                if is_sma:
-                    self._grid_filter_last_receipt = received_monotonic
-                    self._grid_filter_last_value = value
-            return sum(self.power_history) / len(self.power_history)
+            if is_sma and append:
+                self._grid_filter_last_receipt = received_monotonic
+                self._grid_filter_last_value = value
+            return smoothed
 
     def ensure_graph_limit(self, limit: int) -> None:
         with self.lock:
@@ -3402,6 +3514,61 @@ class ControllerState:
                    and not self.zendure_local_api_snapshot_stale
                    and age is not None and math.isfinite(limit) and 0 <= age <= limit)
         return (round(age, 3) if age is not None else None, not current)
+
+    def capture_command_dispatch(self, record: BatchDispatchRecord) -> None:
+        """Keep exact immutable receipt records until the next sample."""
+        with self.lock:
+            if len(self._command_dispatch_since_sample) >= 32:
+                self._command_dispatch_sample_overflow = True
+            else:
+                self._command_dispatch_since_sample.append(record)
+
+    def record_command_issued_observation(self, observation: dict) -> None:
+        """Preserve event transitions before a later dispatch replaces status.
+
+        Observation only; flat scalar evidence, not a command/recovery queue.
+        """
+        with self.lock:
+            if observation == self.command_issued_http_observation:
+                return
+            self.command_issued_http_observation = dict(observation)
+            if len(self._command_issued_observations_since_sample) >= 32:
+                self._command_issued_observation_overflow = True
+            else:
+                self._command_issued_observations_since_sample.append(dict(observation))
+
+    def _command_dispatch_sample_locked(self, accepted_count: int) -> Dict[str, Any]:
+        records = tuple(self._command_dispatch_since_sample)
+        overflow = self._command_dispatch_sample_overflow
+        accepted = sum(len(rec.accepted_fields) for rec in records)
+        attempted = [rec for rec in records if any(r.attempted for r in rec.receipts)]
+        issued = None
+        if overflow:
+            disposition = "TRUNCATED"
+        elif accepted != accepted_count:
+            disposition = "UNBOUND_LOCAL_COUNT"
+        elif any(r.failed for rec in records for r in rec.receipts):
+            disposition = "LOCAL_FAILURE_OR_UNKNOWN"
+        elif len(attempted) > 1:
+            disposition = "MULTIPLE_OPERATIONS"
+        elif not attempted:
+            disposition = "SUPPRESSED" if records else "NO_OPERATION"
+        else:
+            issued = attempted[0].signed_issued_w
+            disposition = "LOCAL_POWER_ACCEPTED" if issued is not None else "NO_UNAMBIGUOUS_POWER_OPERATION"
+        return {
+            "command_dispatch_session_id": self._command_dispatch_session_id,
+            "command_dispatch_truth": disposition,
+            "command_dispatch_records": [rec.as_dict() for rec in records],
+            "command_issued_observations": [dict(o) for o in self._command_issued_observations_since_sample],
+            "command_issued_observation_overflow": self._command_issued_observation_overflow,
+            "command_sent_w": issued,
+            # Local acceptance is never current physical effectiveness. The
+            # event-bound observation is exposed separately, not carried as W.
+            "command_effective_w": None,
+            "command_issued_http_observation": (dict(self.command_issued_http_observation)
+                if self.command_issued_http_observation is not None else None),
+        }
 
     def record_graph_point(self, graph_limit: int) -> None:
         with self.lock:
@@ -3766,8 +3933,6 @@ class ControllerState:
                 "fast_capture_effective_zendure_limit_w": self.fast_capture_effective_zendure_limit_w,
                 "fast_capture_primary_max_charge_w": self.fast_capture_primary_max_charge_w,
                 "target_before_smoothing_w": self.last_target_before_smoothing,
-                "target_after_smoothing_w": self.last_target_after_smoothing,
-                "target_after_ramp_w": self.last_target_after_ramp,
                 "target_before_smoothing": self.last_target_before_smoothing,
                 "target_after_smoothing": self.last_target_after_smoothing,
                 "target_after_ramp": self.last_target_after_ramp,
@@ -3946,6 +4111,7 @@ class ControllerState:
                 "measurement_db_write_stale": self.measurement_db_write_stale,
                 "measurement_db_rows_written": self.measurement_db_rows_written,
                 "measurement_db_rows_dropped": self.measurement_db_rows_dropped,
+                "measurement_db_rows_rejected_invalid_timestamp": self.measurement_db_rows_rejected_invalid_timestamp,
                 "measurement_db_size_bytes": self.measurement_db_size_bytes,
                 "zendure_unit_count": 1,
                 "zendure_aggregate_target_w": target_signed,
@@ -3969,7 +4135,12 @@ class ControllerState:
                 row["_primary_limit_capture"] = primary_limit_capture
             row.update(protection_measurement_values(self.protection_demand_observation,
                 self.protection_execution_observation, self.loop_counter, self.protection_incident_persistence))
+            row.update(self._command_dispatch_sample_locked(mqtt_commands_in_cycle))
             self.graph_history.append(row)
+            self._command_dispatch_since_sample.clear()
+            self._command_dispatch_sample_overflow = False
+            self._command_issued_observations_since_sample.clear()
+            self._command_issued_observation_overflow = False
 
     def readiness_snapshot(self, command_state_max_age_s: float = 30.0) -> Dict[str, Any]:
         """Return the bounded subset required by /ready and config recovery.
@@ -4000,7 +4171,23 @@ class ControllerState:
             # Qualify against the same monotone observation clock.
             self._refresh_zendure_command_state_locked(now_epoch, max_age_s=command_state_max_age_s, now_monotonic=now_monotonic)
             return {
+                "completed_cycle": self.care_completed_cycle_id,
+                "completed_epoch": self.last_cycle_completed_epoch,
                 "uptime_seconds": int(now_epoch - self.startup_epoch),
+                "command_channel_pending": self.command_channel_pending,
+                "channel_result": self.channel_result,
+                "evcc_pair_result": self.evcc_pair_result,
+                "evcc_interlock": self.evcc_interlock,
+                "evcc_readback_reason": self.evcc_readback_reason,
+                "command_transport": self.command_transport,
+                "http_command_status": self.http_command_status,
+                "http_report_issue": self.http_report_issue,
+                "http_stop_pending": self.http_stop_pending,
+                "smart_observed_after_unknown": self.smart_observed_after_unknown,
+                "http_device_issue": self.http_device_issue,
+                "http_command_count": self.http_command_count,
+                "command_reset_status": self.command_reset_status,
+                "smart_activation_pending": self.smart_activation_pending,
                 "instance_owner_active": self.instance_owner_active,
                 "instance_owner_pid": self.instance_owner_pid,
                 "instance_owner_build_id": self.instance_owner_build_id,
@@ -4128,6 +4315,20 @@ class ControllerState:
 
             return {
                 "uptime_seconds": int(now_epoch - self.startup_epoch),
+                "command_channel_pending": self.command_channel_pending,
+                "channel_result": self.channel_result,
+                "evcc_pair_result": self.evcc_pair_result,
+                "evcc_interlock": self.evcc_interlock,
+                "evcc_readback_reason": self.evcc_readback_reason,
+                "command_transport": self.command_transport,
+                "http_command_status": self.http_command_status,
+                "http_report_issue": self.http_report_issue,
+                "http_stop_pending": self.http_stop_pending,
+                "smart_observed_after_unknown": self.smart_observed_after_unknown,
+                "http_device_issue": self.http_device_issue,
+                "http_command_count": self.http_command_count,
+                "command_reset_status": self.command_reset_status,
+                "smart_activation_pending": self.smart_activation_pending,
                 "instance_owner_active": self.instance_owner_active,
                 "instance_owner_pid": self.instance_owner_pid,
                 "instance_owner_build_id": self.instance_owner_build_id,
@@ -4150,6 +4351,7 @@ class ControllerState:
                 "grid_rejected_count_since_start": self.grid_rejected_count_since_start,
                 "grid_last_rejected_time": self.grid_last_rejected_time,
                 "grid_last_rejected_reason": self.grid_last_rejected_reason,
+                "grid_last_rejected_code": self.grid_last_rejected_code,
                 "grid_last_rejected_value_w": self.grid_last_rejected_value_w,
                 "last_input_power": self.last_input_power,
                 "last_output_power": self.last_output_power,
@@ -4303,6 +4505,7 @@ class ControllerState:
                     if self.command_unresolved_write_history is not None else None)),
                 "command_unresolved_persistence": self.command_unresolved_persistence,
                 "command_continuity_arm_failed": self.command_continuity_arm_failed,
+                "command_dispatch_session_id": self._command_dispatch_session_id,
                 "command_last_dispatch_record": (self.command_last_dispatch_record.as_dict()
                     if self.command_last_dispatch_record is not None else None),
                 "command_last_accepted_dispatch": (self.command_last_accepted_dispatch.as_dict()
@@ -4408,6 +4611,7 @@ class ControllerState:
                 "measurement_db_write_stale": self.measurement_db_write_stale,
                 "measurement_db_rows_written": self.measurement_db_rows_written,
                 "measurement_db_rows_dropped": self.measurement_db_rows_dropped,
+                "measurement_db_rows_rejected_invalid_timestamp": self.measurement_db_rows_rejected_invalid_timestamp,
                 "measurement_db_size_bytes": self.measurement_db_size_bytes,
                 "safe_state_counter": self.safe_state_counter,
                 "controller_started_epoch": self.controller_started_epoch,
@@ -4418,7 +4622,6 @@ class ControllerState:
                 "last_cycle_slowest_step_ms": self.last_cycle_slowest_step_ms,
                 "last_cycle_timing_json": self.last_cycle_timing_json,
                 "last_cycle_timing_stats_json": self.last_cycle_timing_stats_json,
-                "loop_counter": self.loop_counter,
                 "last_shelly_update_time": self.last_shelly_update_time,
                 "last_shelly_update_age_seconds": int(grid_age) if (grid_age := self.grid_observation_age(now_epoch=now_epoch, now_monotonic=now_monotonic)) is not None else None,
                 "last_soc_update_time": self.last_soc_update_time,

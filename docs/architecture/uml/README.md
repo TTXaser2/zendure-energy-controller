@@ -1,6 +1,16 @@
+# ZEC V19.0.2 – UML-Atlas
+
+**UML-Atlas V19.0.2** · 26 Diagramme mit kanalgebundener Vorprüfung und evidenzgebundenem Wiederanlauf. Die fachliche Prüfung gilt dem Delta der Regelung. Vorherige Reviewverweise dokumentieren die Herkunft. Keine unabhängige menschliche Abnahme.
+
+[Aktuelle Änderungsmatrix](CHANGE_IMPACT.md) · [Quellbindung](RELEASE_TRACEABILITY.md) · [Offline-Atlas](INDEX.md)
+
+## Historischer Vorgängertext (nicht aktuelle Freigabe)
+
 # ZEC V18.4.4 – UML-Atlas
 
-**AS_BUILT_RELEASE_APPROVED / MANUAL_SOURCE_REVIEW_PASS (nur UML-Atlas) / RELEASE_HOLD.** 26 Blätter im aktuellen Delta gegen CP398 fachlich und visuell durch den Assistenten geprüft (CP404). Kein unabhängiger menschlicher Review, kein Installations-, Produkt-Safety-, Release- oder Feld-PASS. Historische V18.3.0-Reviews bleiben als solche erhalten.
+Historischer Arbeitsstand vor CP491; aktueller UML-Review CP491/517 siehe oben.
+
+**UML-Atlas V19.0.2** · 26 Diagramme mit kanalgebundener Vorprüfung und evidenzgebundenem Wiederanlauf. Die fachliche Prüfung gilt dem Delta der Regelung. Vorherige Reviewverweise dokumentieren die Herkunft. Keine unabhängige menschliche Abnahme.
 
 [Offline-Atlas](INDEX.md) · [Änderungsmatrix](CHANGE_IMPACT.md) · [Quellbindung](RELEASE_TRACEABILITY.md)
 

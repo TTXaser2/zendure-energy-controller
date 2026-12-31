@@ -149,14 +149,72 @@ def test_real_worker_uses_own_fixtures_complete_collection_and_warning_modes(tmp
     with pytest.raises(ValueError): q.run_suite(regular,out,'regular',expected_source='b'*64)
 
 
-def test_real_worker_resource_warning_is_failure_in_strict_mode(tmp_path):
-    root = miniature(tmp_path/'source','import warnings\ndef test_sample():\n    warnings.warn("fixture", ResourceWarning)\n')
+@pytest.mark.parametrize('warning', ['ResourceWarning', 'pytest.PytestUnraisableExceptionWarning'])
+def test_real_worker_warning_is_failure_in_strict_mode(tmp_path, warning):
+    root = miniature(tmp_path/'source',f'import warnings, pytest\ndef test_sample():\n    warnings.warn("fixture", {warning})\n')
     src = q.source_sha(root); out = tmp_path/'reports'
     result = q.run_suite(root,out,'strict',expected_source=src,timeout=20)
     assert result['exit_code'] != 0
-    assert 'ResourceWarning' in (out/'strict.log').read_text()
+    assert warning.split('.')[-1] in (out/'strict.log').read_text()
     assert verify(out,expected_source=src,expected_collection=NODES[:1])['gate'] == 'FAIL'
 
 
 def test_real_worker_invalid_root_never_starts(tmp_path):
     with pytest.raises(ValueError): q.run_suite(tmp_path,tmp_path.parent/'out','regular',expected_source=SOURCE)
+
+
+def quality_reports():
+    profile = {'tool': 'fixture-tool', 'version': '1', 'config_sha256': 'c'*64, 'scope_sha256': 'd'*64}
+    finding = {'path': 'state.py', 'rule': 'R1', 'context_sha256': 'e'*64, 'critical': False}
+    base = {'status': 'COMPLETE', 'reviewed': True, 'profile': profile.copy(), 'source_sha256': 'a'*64,
+            'raw_sha256': 'f'*64, 'findings': [dict(finding, exception={'owner':'maintainer','reason':'reviewed fixture debt','review_until':'2026-12-31'})]}
+    current = {'status': 'COMPLETE', 'profile': profile.copy(), 'source_sha256': 'b'*64,
+               'raw_sha256': '1'*64, 'findings': [finding.copy()]}
+    return base,current
+
+
+def compare_quality(base, current):
+    from datetime import date
+    return q.compare_quality_findings(base,current,expected_source='b'*64,review_date=date(2026,12,13))
+
+
+def test_quality_reviewed_stable_context_ignores_line_shift_but_not_new_occurrences():
+    base,current=quality_reports(); current['findings'][0]['line']=1000
+    report=compare_quality(base,current)
+    assert report['status']=='PASS' and not report['release_approved']
+    current['findings'].append(current['findings'][0].copy())
+    assert compare_quality(base,current)['new_or_unaccepted'][0]['count']==1
+    assert compare_quality(base,current)['status']=='FAIL'
+
+
+@pytest.mark.parametrize('fault', ['new_context','new_rule','critical','expired','unapproved'])
+def test_quality_new_critical_or_unaccepted_debt_fails(fault):
+    base,current=quality_reports()
+    if fault=='new_context': current['findings'][0]['context_sha256']='2'*64
+    elif fault=='new_rule': current['findings'][0]['rule']='R2'
+    elif fault=='critical': current['findings'][0]['critical']=True
+    elif fault=='expired': base['findings'][0]['exception']['review_until']='2026-12-12'
+    else: del base['findings'][0]['exception']
+    assert compare_quality(base,current)['status']=='FAIL'
+
+
+@pytest.mark.parametrize('fault',['incomplete','unreviewed','version','config','scope','source','malformed','path','raw_hash'])
+def test_quality_missing_or_incomparable_evidence_blocks(fault):
+    base,current=quality_reports()
+    if fault=='incomplete': current['status']='BLOCKED'
+    elif fault=='unreviewed': base['reviewed']=False
+    elif fault=='version': current['profile']['version']='2'
+    elif fault=='config': current['profile']['config_sha256']='3'*64
+    elif fault=='scope': current['profile']['scope_sha256']='3'*64
+    elif fault=='source': current['source_sha256']='3'*64
+    elif fault=='malformed': del current['findings'][0]['critical']
+    elif fault=='path': current['findings'][0]['path']='../state.py'
+    else: current['raw_sha256']='missing'
+    assert compare_quality(base,current)['status']=='BLOCKED'
+
+
+def test_quality_resolved_debt_is_reported_without_rebaselining():
+    base,current=quality_reports(); current['findings']=[]
+    report=compare_quality(base,current)
+    assert report['status']=='PASS' and report['resolved'][0]['count']==1
+    assert len(base['findings'])==1

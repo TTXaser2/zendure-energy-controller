@@ -94,6 +94,7 @@ def test_trace_preserves_demand_and_assessment_but_not_receipt():
 def test_rendered_settings_help_preserves_read_only_hybrid_contract():
     from settings_registry import SETTINGS_BY_KEY
     text = SETTINGS_BY_KEY['ZENDURE_LOCAL_API_USE_FOR_TELEMETRY'].help.extended_help
-    assert 'MQTT-Steuerpfad' in text and 'keine HTTP-Schreibbefehle' in text
+    assert 'Der Schreibkanal wird beim Start festgelegt' in text and 'vor dem Senden' in text
+    assert 'MQTT bleibt erforderlich, wenn andere genutzte Messquellen' in text
     freshness = SETTINGS_BY_KEY['ZENDURE_COMMAND_STATE_FRESH_SECONDS'].help.extended_help
     assert 'unklaren früheren Schreibversuch nicht frei' in freshness

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from measurement_db import resolve_measurement_db_path
-from freshness import mqtt_current_diagnostic_evidence
+from freshness import mqtt_current_diagnostic_evidence, standalone_http_telemetry, broker_required as needs_broker
 from manufacturer_soc_status import diagnostic_view as manufacturer_soc_diagnostic_view
 from battery_care_stage_events import observed_care_stage, stage_label
 from battery_care_fullsoc_observation import FullSocObservationStore
@@ -689,6 +689,77 @@ class OperationalEventJournal:
                                  (encoded, values["count"], row[0]))
                 else:
                     raise ValueError("Unresolved incident ID was already closed")
+        finally:
+            conn.close()
+
+    def http_stop_incident(self, device: str, pending: Optional[bool] = None) -> bool:
+        """Only alarm state survives restart. A report counter is never restored."""
+        import hashlib
+        key = "http_stop:" + hashlib.sha256(device.encode()).hexdigest()
+        if pending is None and not Path(self.path()).exists():
+            return False
+        conn = self._connect(urgent=True)
+        try:
+            with conn:
+                existing = conn.execute(
+                    "SELECT 1 FROM operational_events WHERE event_type='http_stop' "
+                    "AND dedupe_key=? AND status='open' LIMIT 1", (key,)).fetchone()
+                if pending is None or bool(existing) == pending:
+                    return bool(existing)
+                if pending:
+                    conn.execute("""INSERT INTO operational_events
+                        (event_type,severity,title,detail,started_at,status,dedupe_key,detail_json)
+                        VALUES('http_stop','error','Stopp nicht bestätigt',
+                        'Messfolge unterbrochen. Speicher und tatsächliche Leistung prüfen.',?,'open',?,'{}')""",
+                        (time.time(), key))
+                else:
+                    conn.execute("""UPDATE operational_events SET status='resolved',ended_at=?,
+                        detail='Neue Messfolge zeigt beide Limits und Leistung bei null. Keine Gerätequittung.'
+                        WHERE event_type='http_stop' AND dedupe_key=? AND status='open'""", (time.time(), key))
+                return pending
+        finally:
+            conn.close()
+
+    def resolve_auto_incident(self, incident_id, retire):
+        """End only this live alarm. Keep original receipts and all other history."""
+        conn = self._connect(urgent=True)
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                key = "command_write_unresolved:" + incident_id
+                rows = conn.execute("SELECT dedupe_key FROM operational_events "
+                                    "WHERE event_type='command_write_unresolved' AND status='open'").fetchall()
+                if len(rows) != 1 or rows[0][0] != key:
+                    raise ValueError("Incident changed")
+                retire()
+                conn.execute("""UPDATE operational_events SET status='resolved',ended_at=?,
+                    detail='Stillstand mehrfach gemessen. AUTO bewertet neu. Frühere Wirkung ungeklärt.'
+                    WHERE event_type='command_write_unresolved' AND dedupe_key=? AND status='open'""",
+                    (time.time(), key))
+        finally:
+            conn.close()
+
+    def record_command_reset(self, key, *, complete=False):
+        """Open a crash fence before moving any markers. Never rewrite original evidence."""
+        conn = self._connect(urgent=True)
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                if not complete:
+                    conn.execute("""INSERT INTO operational_events
+                        (event_type,severity,title,detail,started_at,status,dedupe_key,detail_json)
+                        VALUES('command_write_unresolved','warning','Lokaler Reset begonnen',
+                        'Vorgang bis zum Abschluss gesperrt.',?,'open',?,'{}')""", (now, key))
+                else:
+                    if not conn.execute("SELECT id FROM operational_events WHERE dedupe_key=? AND status='open'",
+                                        (key,)).fetchone():
+                        raise RuntimeError("Missing reset transaction")
+                    conn.execute("""UPDATE operational_events SET status='resolved',ended_at=?,
+                        detail='Lokal durch Benutzer zurückgesetzt. Frühere Gerätewirkung bleibt ungeklärt.'
+                        WHERE event_type='command_write_unresolved' AND status='open'""", (now,))
+                    conn.execute("""UPDATE operational_events SET event_type='command_reset',
+                        title='Lokale Befehlshistorie zurückgesetzt' WHERE dedupe_key=?""", (key,))
         finally:
             conn.close()
 
@@ -1373,9 +1444,14 @@ class OperationalEventJournal:
             self._add(conn, "mode", "info", "Betriebsmodus geändert", f"{old_mode} → {mode}")
 
         mqtt = bool(s.get("mqtt_connected"))
-        old_mqtt = self._previous.get("mqtt_connected")
+        cfg = self.config_getter()
+        required = needs_broker(cfg, s)
+        old_mqtt = self._previous.get("mqtt_connected") if required == self._previous.get("broker_required") else None
+        self._previous["broker_required"] = required
         self._previous["mqtt_connected"] = mqtt
-        if old_mqtt is None:
+        if not required and not mqtt:
+            pass  # Keep open incidents until actual recovery.
+        elif old_mqtt is None:
             if mqtt:
                 self._resolve(
                     conn, "mqtt", "MQTT-Verbindung wiederhergestellt",
@@ -1409,7 +1485,6 @@ class OperationalEventJournal:
 
         # A frozen control-loop grid sample is an operational incident even if
         # the SMA receiver remains healthy. Never depend on run_once to report it.
-        cfg = self.config_getter()
         meter_source = str(cfg.get("GRID_METER_SOURCE") or "shelly_http")
         timeout_s = float(cfg.get("SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS", 15) if meter_source == "sma_energy_meter_udp" else cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15) or 15)
         age_s = s.get("grid_power_age_seconds")
@@ -1465,7 +1540,7 @@ class OperationalEventJournal:
         context = self._mqtt_recovery_context(s)
         previous_context = self._previous.get("zendure_telemetry_context")
         current = mqtt_current_diagnostic_evidence(s)
-        if current is None:
+        if current is None or (current is not True and standalone_http_telemetry(s)):
             # Missing or contradictory evidence cannot complete either debounce.
             self._stable_candidates.pop("zendure_telemetry", None)
         else:

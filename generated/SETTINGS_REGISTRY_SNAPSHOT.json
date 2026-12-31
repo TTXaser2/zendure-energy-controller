@@ -7327,7 +7327,7 @@
     },
     {
       "apply_class": "live_next_cycle",
-      "apply_text": "Wirksam beim nächsten Flash-Schutz-Retry",
+      "apply_text": "Gilt beim nächsten sicheren SmartMode-Wechsel",
       "bootstrap_value": 30,
       "category": "Kommandowirkung & Resync",
       "codec_id": "int",
@@ -7342,7 +7342,7 @@
       ],
       "editability": "editable",
       "help": {
-        "extended": "SmartMode ist Teil des erwarteten vollständigen Zendure-Gerätezustands. Bleibt der gewünschte Modus trotz zulässiger Anforderung unbestätigt, kann ZEC erst nach dieser Wartezeit im vorgesehenen Recoveryverfahren erneut handeln. Die Zeit beeinflusst nicht, wie schnell AUTO auf die Netzleistung reagiert, und umgeht weder die Command-State-Prüfung noch die allgemeine Drosselung von Wiederabgleichen.",
+        "extended": "Über HTTP darf ZEC bei bestätigter 0 und sicherer Neutralität einmal ausschließlich SmartMode 1 anfordern. Bei unklarem Ausgang bleibt der Versuch gesperrt. Eine neue Situation erfordert erst eine stabil bestätigte 1 und danach erneut eine sichere 0. Bei MQTT den Modus am Gerät prüfen.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 11,
@@ -7351,7 +7351,7 @@
         },
         "level": "rich",
         "search_terms": [
-          "Wiederholintervall Flash-Schutz",
+          "SmartMode – Mindestabstand",
           "ZENDURE_SMART_MODE_RETRY_SECONDS",
           "Kommandowirkung & Resync",
           "Command-State & Flash-Schutz",
@@ -7361,11 +7361,11 @@
           "RETRY",
           "SECONDS"
         ],
-        "short": "Mindestabstand für erneutes smartMode=ON, wenn der volatile Flash-Schutz noch nicht rückgelesen wurde.",
-        "when": "Das Intervall wird relevant, wenn der erforderliche smartMode noch nicht bestätigt ist. Wiederholungen bleiben auf den Recoverypfad beschränkt und sollen keine dauerhafte Schreibschleife erzeugen."
+        "short": "Mindestabstand zwischen getrennten, sicher bestätigten SmartMode-Situationen.",
+        "when": "Eine abgelaufene Wartezeit erlaubt keinen weiteren Schreibversuch in derselben Situation."
       },
       "key": "ZENDURE_SMART_MODE_RETRY_SECONDS",
-      "label": "Wiederholintervall Flash-Schutz",
+      "label": "SmartMode – Mindestabstand",
       "lifecycle": "active",
       "maximum": 600,
       "minimum": 5,
@@ -10782,7 +10782,7 @@
       "dependency_keys": [],
       "editability": "editable",
       "help": {
-        "extended": "Brokeradresse und Port gehören zusammen und bestimmen den erreichbaren MQTT-Dienst, über den ZEC Zendure-Telemetrie und Kommandos austauscht. Ein nicht passender Port unterbricht möglicherweise die Verbindung, obwohl die gewählte SMA-/Shelly-Netzmessung weiterhin funktioniert. Der Port legt weder Ladeleistung noch Controller-Regeltakt fest.",
+        "extended": "Brokeradresse und Port gehören zusammen und bestimmen den erreichbaren MQTT-Dienst, über den ZEC MQTT-Messwerte und bei ausgewähltem MQTT-Schreibkanal auch Befehle austauscht. Ein nicht passender Port unterbricht möglicherweise die Verbindung, obwohl die gewählte SMA-/Shelly-Netzmessung weiterhin funktioniert. Der Port legt weder Ladeleistung noch Controller-Regeltakt fest.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 12,
@@ -11850,7 +11850,7 @@
       "dependency_keys": [],
       "editability": "editable",
       "help": {
-        "extended": "Dieser Schalter macht die lokale Zendure-Gerätediagnose über die Weboberfläche zugänglich. Er erlaubt für sich allein nicht, lokale Messwerte anstelle von MQTT für die normale Regelung zu verwenden. Dafür sind der getrennte Telemetrie-Schalter, die Fallback-Regel und die lokale Geräte-IP erforderlich; die Kommandosteuerung bleibt weiterhin dem bestehenden autorisierten Pfad vorbehalten.",
+        "extended": "Die lokale API öffnet die Gerätediagnose. Bei HTTP-Steuerung muss sie zusammen mit der Telemetrie eingeschaltet bleiben. Die Gerätebindung wird beim Start geprüft. Aktivieren allein schaltet den Schreibkanal nicht um.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 12,
@@ -11859,7 +11859,7 @@
         },
         "level": "base",
         "search_terms": [
-          "HTTP-API Diagnoseseite aktiv",
+          "Lokale HTTP-API und Gerätediagnose aktivieren",
           "ZENDURE_LOCAL_API_ENABLED",
           "Schnittstellen & Datenquellen",
           "Zendure Local API",
@@ -11868,8 +11868,8 @@
           "API",
           "ENABLED"
         ],
-        "short": "Aktiviert den Diagnose-Endpunkt /zendure-properties. Diese Option steuert die Web-Diagnoseseite; die Telemetrie-Fallback-Nutzung wird separat über die folgenden Optionen gesteuert.",
-        "when": "Nur für die lokale Zendure-Diagnoseseite. Einschalten allein ersetzt weder die MQTT-Anbindung noch aktiviert es eine zusätzliche Leistungssteuerung."
+        "short": "Aktiviert die Gerätediagnose. Ein bereits eingerichteter HTTP-Schreibkanal benötigt diese Option, HTTP-Telemetrie und die gebundene Geräte-IP.",
+        "when": "Für die lokale Gerätediagnose und einen eingerichteten HTTP-Schreibkanal. Einschalten allein ersetzt weder die MQTT-Anbindung noch aktiviert es eine zusätzliche Leistungssteuerung."
       },
       "key": "ZENDURE_LOCAL_API_ENABLED",
       "label": "Zendure lokale API Diagnose aktiv",
@@ -12172,7 +12172,7 @@
       ],
       "editability": "editable",
       "help": {
-        "extended": "Damit darf ZEC die lesende lokale Zendure-API zusätzlich für SOC, Istleistung, gegebenenfalls Temperatur und qualifizierte Rückmeldungen zum Gerätezustand heranziehen. Die Quellenwahl erfolgt nach der getrennten Fallback-Regel und den jeweiligen Aktualitäts- und Gültigkeitsprüfungen. Auch bei frischen lokalen Daten benötigt ZEC weiterhin einen nutzbaren MQTT-Steuerpfad. Die Einstellung erlaubt keine HTTP-Schreibbefehle und bestätigt weder die Wirkung eines Befehls noch die Erreichung eines Schutzziels.",
+        "extended": "ZEC prüft die Aktualität der lokalen Messwerte und Geräterückmeldungen. Die Priorität regelt, welche Messquelle zuerst genutzt wird. Der Schreibkanal wird beim Start festgelegt. Für HTTP-Befehle wird vor dem Senden ein aktueller Gerätebericht geprüft. MQTT bleibt erforderlich, wenn andere genutzte Messquellen darüber angebunden sind.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 12,
@@ -12192,7 +12192,7 @@
           "FOR",
           "TELEMETRY"
         ],
-        "short": "Aus: nur MQTT-Telemetrie. Ein: gültige HTTP-Telemetrie kann verwendet werden. Die Auswahl MQTT bevorzugt (HTTP als Fallback) oder HTTP bevorzugt erfolgt über den nächsten Schalter. Lokale Geräte-IP erforderlich; unabhängig von der Diagnoseseite. Kommandos bleiben MQTT.",
+        "short": "Erlaubt Messwerte und Rückmeldungen über die lokale HTTP-API. Die Auswahl der Messquelle ändert den aktiven Schreibkanal nicht.",
         "when": "Nur bei gültiger lokaler Geräteverbindung. Ergänzende Werte werden auf Aktualität geprüft; diese Einstellung sendet keine zusätzlichen Leistungskommandos."
       },
       "key": "ZENDURE_LOCAL_API_USE_FOR_TELEMETRY",
@@ -12238,7 +12238,7 @@
       ],
       "editability": "editable",
       "help": {
-        "extended": "Diese IP bezeichnet die echte Zendure-Headunit für lesende lokale API-Anfragen und Gerätediagnose. Sie wirkt zusammen mit Diagnose-/Telemetrie-Aktivierung, Pollintervall und Timeout. Eine falsche Adresse darf keine alten MQTT-Werte als neue API-Proben erscheinen lassen; die Adresse gibt keine neue Gerätelschreibberechtigung frei.",
+        "extended": "Diese IP bezeichnet die echte Zendure-Headunit für lokale Messwerte, Gerätediagnose und den separat eingerichteten HTTP-Schreibkanal. Sie wirkt zusammen mit Diagnose-/Telemetrie-Aktivierung, Pollintervall und Timeout. Eine falsche Adresse darf keine alten MQTT-Werte als neue API-Proben erscheinen lassen; die Adresse gibt keine neue Gerätelschreibberechtigung frei.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 12,
@@ -12255,7 +12255,7 @@
           "LOCAL"
         ],
         "short": "IP-Adresse der Zendure-Headunit für lokale Abfragen wie /properties/report. Wird sowohl für die Diagnose-Webseite als auch für den optionalen Telemetrie-Fallback verwendet.",
-        "when": "Nur für aktivierte lokale Zendure-Diagnose beziehungsweise zugelassene zusätzliche Telemetrie. Die IP muss zur Headunit gehören; das ist nicht die Broker-Adresse."
+        "when": "Für die lokale Gerätediagnose, HTTP-Telemetrie und den an diese Adresse gebundenen HTTP-Schreibkanal. Die IP muss zur Headunit gehören; das ist nicht die Broker-Adresse."
       },
       "key": "ZENDURE_LOCAL_IP",
       "label": "Zendure lokale IP",
@@ -14155,7 +14155,7 @@
       "dependency_keys": [],
       "editability": "editable",
       "help": {
-        "extended": "Bei erkannter MQTT-Verbindungsunterbrechung ist eine sichere aktuelle Geräteansteuerung nicht mehr gewährleistet. Mit aktivem Schalter versucht ZEC konservativ auf Neutralität zu gehen; ohne Verbindung kann ein 0-W-Kommando aber nicht garantiert physisch ankommen. Bei Aus wird nicht pauschal neutralisiert, sodass alte zuletzt bestätigte Gerätezustände fortbestehen können. Das ist eine echte Sicherheitsabwägung, kein bloßer Warnschalter.",
+        "extended": "Bei aktivierter Option fordert ZEC auch im HTTP-Betrieb einen Halt an, sobald die Verbindung zum Broker ausfällt. Ohne diese Option kann der lokale HTTP-Betrieb weiterlaufen, wenn alle benötigten Messwerte gültig sind. Ein angeforderter Halt ist erst nach Prüfung der tatsächlichen Gerätewirkung bestätigt.",
         "guidance_rule_ids": [],
         "handbook": {
           "page": 14,
@@ -14173,7 +14173,7 @@
           "SAFE",
           "STATE"
         ],
-        "short": "Wenn aktiv, setzt der Controller bei erkannter MQTT-Trennung Lade- und Entladeleistung auf 0 W. Das ist die konservativste Variante, weil ohne MQTT keine zuverlässigen neuen Befehle und teilweise keine aktuellen Rückmeldungen möglich sind. Wenn diese Option nicht aktiv ist, läuft die Logik weiter und zeigt den MQTT-Fehler an; bereits zuletzt an Zendure gesendete Werte können dort aber weiter gültig bleiben, weil der Controller sie während der Trennung nicht sicher ändern kann. Nicht aktiv ist daher toleranter bei kurzen Broker-Aussetzern, aber weniger sicher bei längeren MQTT-Problemen.",
+        "short": "Fordert bei Brokerverlust einen sicheren Halt an, auch bei HTTP-Steuerung. Die tatsächliche Neutralisierung muss am Gerät bestätigt werden.",
         "when": "Nur wenn die produktive MQTT-Verbindung ausfällt. Der Schutz soll eine unsichere weitere Leistungsanforderung verhindern; er prüft nicht den normalen Export-Sollwert."
       },
       "key": "MQTT_DISCONNECTED_SAFE_STATE",

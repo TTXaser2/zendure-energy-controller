@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/root_artifact_transaction.sh"
-unset ZEC_STOPPED_OWNER_FD
+unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID
 TARGET="/opt/zendure-controller"
 DOWNLOAD_DIR="/home/pi/Downloads"
 MODE=""
@@ -40,11 +40,16 @@ EOF
 done
 [ -n "$MODE" ] || { echo "FEHLER: --uninstall oder --fresh-install-reset erforderlich." >&2; exit 2; }
 
+zec_acquire_deployment_lock "$TARGET" || { echo "DEPLOYMENT_LOCK=BUSY_OR_UNAVAILABLE" >&2; exit 1; }
+ZEC_DEPLOYMENT_RECORD="$(dirname "$DOWNLOAD_DIR")/.zec-deployment-state.json"
+ZEC_DEPLOYMENT_OPERATION=UNINSTALL
+ZEC_DEPLOYMENT_TOOL="$SCRIPT_DIR/deployment_contract.py"
 STAMP="$(date +%Y%m%d_%H%M%S)"; mkdir -p "$DOWNLOAD_DIR" 2>/dev/null || true
 LOG="$DOWNLOAD_DIR/zec_uninstall_${STAMP}.log"; touch "$LOG" 2>/dev/null || LOG="/tmp/zec_uninstall_${STAMP}.log"
 exec > >(tee -a "$LOG") 2>&1
 START_EPOCH="$(date +%s)"
 SUPPORT_WORK=""; USER_BACKUP_ARCHIVE=""; USER_BACKUP_MANIFEST=""; MUTATION_STARTED=0
+BACKUP=""; BACKUP_SHA256=""; BACKUP_SIZE=0
 ROOT_ARTIFACTS=(
   "/usr/local/sbin/zendure-controller-restart"
   "/etc/sudoers.d/zendure-controller"
@@ -70,6 +75,9 @@ on_error() {
   [ "$rc" -eq 0 ] && return
   trap - ERR EXIT; set +e
   echo "FEHLER: Uninstaller abgebrochen (rc=$rc, line=$line)."
+  if [ -n "${ZEC_DEPLOYMENT_TXID:-}" ]; then
+    zec_deployment_record NEEDS_REVIEW || true
+  fi
   support_begin "RC_${rc}_LINE_${line}"
   bundle="$(support_finalize "uninstall_failed_no_automatic_restore" "$rc")"
   [ -n "$bundle" ] && echo "Diagnosepaket: $bundle"
@@ -82,18 +90,18 @@ trap 'on_error $? $LINENO' EXIT
 [ "$(id -un)" = "pi" ] || { echo "FEHLER: als Benutzer pi ausführen; sudo wird intern verwendet."; false; }
 [ -d /home/pi ] || { echo "FEHLER: /home/pi fehlt."; false; }
 
+python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json
+
 # Exact current release and directly supported predecessor; retain the explicitly
 # supported legacy identities rather than accepting arbitrary installations.
-IDENTITY_JSON="$(python3 - "$TARGET/version.py" <<'PY'
+IDENTITY_JSON="$(python3 -I -B - "$SCRIPT_DIR" "$TARGET" <<'PYCODE'
 import json,sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parent) if '__file__' in globals() else '.')
-p=Path(sys.argv[1]); text=p.read_text(encoding='utf-8') if p.is_file() else ''
-import re
-def v(n):
- m=re.search(rf'^{n}\s*=\s*["\']([^"\']+)["\']',text,re.M); return m.group(1) if m else ''
-print(json.dumps({'version':v('APP_VERSION'),'build_id':v('APP_BUILD_ID')}))
-PY
+sys.path.insert(0,sys.argv[1])
+import deployment_contract as dc
+program = dc.active_program_root(Path(sys.argv[2]))
+print(json.dumps(dc.read_identity(program / "version.py")))
+PYCODE
 )"
 INSTALLED_VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("version",""))' "$IDENTITY_JSON")"
 INSTALLED_BUILD="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("build_id",""))' "$IDENTITY_JSON")"
@@ -105,7 +113,7 @@ if [ ! -e "$TARGET" ]; then
   fi
 fi
 case "$INSTALLED_VERSION/$INSTALLED_BUILD" in
-  "18.4.4/v18.4.4-20261211"|"18.4.3/v18.4.3-20261211"|"18.4.2/v18.4.2-20261210"|"18.4.1/v18.4.1-20261210"|"18.4.0/v18.4.0-20261210"|"18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
+  "19.0.2/v19.0.2-20261230"|"19.0.1/v19.0.1-20261230"|"19.0.0/v19.0.0-20261229"|"18.5.0/v18.5.0-20261222"|"18.4.9/v18.4.9-20261221"|"18.4.8/v18.4.8-20261220"|"18.4.7/v18.4.7-20261219"|"18.4.6/v18.4.6-20261218"|"18.4.5/v18.4.5-20261215"|"18.4.4/v18.4.4-20261211"|"18.4.3/v18.4.3-20261211"|"18.4.2/v18.4.2-20261210"|"18.4.1/v18.4.1-20261210"|"18.4.0/v18.4.0-20261210"|"18.3.0/v18.3.0-20261201"|"18.3.0/v18.3.0-20261127"|"18.2.0/v18.2.0-20261112"|"15.0.3/v15.0.3-20260911"|"16.0.0/v16.0.0-20260913"|"16.0.1/v16.0.1-20260915"|"16.0.2/v16.0.2-20260917"|"16.1.0/v16.1.0-20260919") ;;
   *) echo "FEHLER: Uninstaller verweigert unbekannte/partielle Installation: $INSTALLED_VERSION / $INSTALLED_BUILD"; false ;;
 esac
 STATE="$(python3 "$SCRIPT_DIR/deployment_contract.py" classify --expected-version "$INSTALLED_VERSION" --expected-build "$INSTALLED_BUILD" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
@@ -163,6 +171,8 @@ fi
 
 # The final restore archive must include incidents created during shutdown.
 # Do not hide stop failures; the controller owner may otherwise still write.
+ZEC_DEPLOYMENT_TXID="$STAMP-$$"
+zec_deployment_record PREPARING
 MUTATION_STARTED=1
 for unit in zendure-controller.service zendure-replay.service zendure-status-preview.service; do
   load="$(systemctl show "$unit" --property=LoadState --value)"
@@ -184,6 +194,9 @@ if [ "$BACKUP_USER_DATA" -eq 1 ]; then
   BACKUP_JSON="$(python3 "$SCRIPT_DIR/backup_zec_user_data.py" "${args[@]}")"
   USER_BACKUP_ARCHIVE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$BACKUP_JSON")"
   USER_BACKUP_MANIFEST="${USER_BACKUP_ARCHIVE%.tar.gz}.manifest.json"
+  BACKUP="$USER_BACKUP_ARCHIVE"
+  BACKUP_SHA256="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive_sha256"])' "$BACKUP_JSON")"
+  BACKUP_SIZE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive_size"])' "$BACKUP_JSON")"
   echo "Benutzerdatenbackup: $USER_BACKUP_ARCHIVE"
 else
   echo "WARNUNG: Benutzerdatenbackup wurde explizit deaktiviert."
@@ -195,6 +208,33 @@ if ! zec_command_history_absent "$TARGET"; then
   echo "UNINSTALL_SAFETY_HOLD: Ungeklärte oder nicht prüfbare Command-Historie. ZEC bleibt beendet; Originalbaum und Backup erhalten. Anlage vor Ort prüfen, Herstellerverfahren nur mit exklusiver Steuerungsautorität und bestätigten Schutzgrenzen. Nicht erneut installieren oder Marker löschen."
   false
 fi
+zec_deployment_record PREPARED
+zec_deployment_record TREE_MUTATED
+# Retain the verified program slots together, separate from the user-data backup.
+# The historical program in the data tree must never be treated as the active slot.
+python3 -I -B - "$SCRIPT_DIR" "$TARGET" "$INSTALLED_BUILD" "$ZEC_DEPLOYMENT_TXID" <<'PYCODE'
+import sys,os,subprocess,re
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import deployment_contract as dc
+data=Path(sys.argv[2])
+slots=data.parent/"zec-programs"
+if os.path.lexists(slots):
+    program=dc.active_program_root(data)
+    if dc.read_identity(program/"version.py")["build_id"] != sys.argv[3]:
+        raise SystemExit("SLOT_IDENTITY_CHANGED")
+    retained=slots.with_name(".zec-retained-programs-"+sys.argv[4])
+    if retained.parent!=slots.parent or os.path.lexists(retained):
+        raise SystemExit("SLOT_RETENTION_CONFLICT")
+    if os.path.ismount(slots) or not re.fullmatch(r"[0-9]{8}_[0-9]{6}-[0-9]+",sys.argv[4]):
+        raise SystemExit("SLOT_RETENTION_UNSAFE")
+    ident=slots.stat()
+    subprocess.run(["sudo","mv","-nT","--",str(slots),str(retained)],check=True)
+    if os.path.lexists(slots) or not os.path.samestat(ident,retained.lstat()):
+        raise SystemExit("SLOT_RETENTION_UNCONFIRMED")
+    dc._sync_recovery_directories(data.parent)
+    print("SLOT_RETAINED",retained)
+PYCODE
 sudo rm -rf "$TARGET"
 for path in "${ROOT_ARTIFACTS[@]}"; do sudo rm -f "$path"; done
 sudo systemctl daemon-reload
@@ -205,6 +245,7 @@ STATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["state"])' "
 [ "$STATE" = "CLEAN_FRESH_INSTALL" ] || { echo "FEHLER: Entfernung unvollständig; Zustand=$STATE"; false; }
 
 trap - ERR EXIT
+zec_deployment_record UNINSTALL_COMMITTED || exit 1
 echo "ACTIVE_ZEC_RUNTIME_REMOVED=yes"
 echo "ACTIVE_CONFIG_REMOVED=yes"
 echo "SYSTEMD_ARTIFACTS_REMOVED=yes"

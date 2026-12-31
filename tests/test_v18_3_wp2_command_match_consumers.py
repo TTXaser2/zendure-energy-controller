@@ -5,7 +5,10 @@ from unittest.mock import patch
 import pytest
 from tests.test_v18_3_wp2_core_readback_qualification import bound,emit,CORE,DEVICE
 from tests import test_v12_11_2_rc12_command_contract as rc12
-from tests import test_v18_0_1_night_care_stale_recovery as night
+from tests.test_night_care_grid_stale_recovery import Scenario, no_network
+from tests.test_p0_neutral_observation_span import clock
+from tests.test_p0_issued_http_observation import matching, report_at
+from tests.test_v18_3_wp2_integrated_command_transport import send
 from tests.test_operation_priority import base_cfg
 
 
@@ -48,17 +51,32 @@ def test_expiry_at_consumer_clears_match_even_without_callback():
 
 @pytest.mark.parametrize('fault',['none','expired','mismatch','conflict'])
 def test_night_reserve_recovery_requires_current_bound_zero_readback(fault):
-    c,cfg,s,m=night.NightCareStaleRecoveryTests().prepare()
-    cfg['DEVICE_ID']=DEVICE
-    s.bind_command_readback_context(DEVICE,1)
-    batch=c._new_command_batch(0,reason='TEST',explicit_neutralize=True,safety_relevant=True)
-    c._record_desired_command_batch(batch,(),forced=False)
-    mono=time.monotonic()-(31 if fault=='expired' else 0)
-    emit(s,dict(smartMode=1,acMode=batch.ac_mode,inputLimit=100 if fault=='mismatch' else 0,outputLimit=0),mono=mono)
-    if fault=='conflict':emit(s,dict(outputLimit=100),'Lokale API')
-    with s.lock:
-        s.command_neutralization_active=False
-        s.command_readback_matches_desired=True  # deliberately obsolete cached assertion
-    c.run_once(cfg)
-    assert s.current_mode==('HOLD' if fault=='none' else 'SAFE_STATE')
-    assert m.commands==[]
+    # The old fixture admitted core registers but fabricated neutral flags.
+    # Use real bound worker receipts and the actual confirmed neutral episode.
+    # Keep the deliberately stale assertion and all original fault variants.
+    a=Scenario();a.healthy();a.stale();a.cycle(198,1190);row=a.cycle(205,1190)
+    assert row['mode']=='SAFE_STATE' and row['guard']=='NEUTRALIZATION_CONFIRMED'
+    assert a.s.command_effect_confirmed and a.s.command_readback_matches_desired
+    t=237 if fault=='expired' else 206
+    matching(a.r,100 if fault=='mismatch' else 0,0)
+    if fault=='expired':
+        # New SOC/AC receipt without new core: old core really expires.
+        for prop in ('smartMode','acMode','inputLimit','outputLimit'):
+            a.r['properties'].pop(prop)
+    a.seq+=1
+    report_at(a.c,a.cfg,a.r,t,a.seq,started=t-.1)
+    with clock(t):
+        if fault=='conflict':send(a.b,'output_limit_state',100)
+        snapshot=a.c.sma_energy_meter._snapshot
+        snapshot.last_power_w=1190
+        snapshot.last_received_epoch=1000+t-.3
+        snapshot.last_received_monotonic=t-.3
+        a.s.last_sma_battery_update_epoch=1000+t
+        a.s.last_sma_battery_update_monotonic=t
+        a.s.primary_storage_last_success_monotonic=t
+        a.s.command_readback_matches_desired=True  # deliberately obsolete cached assertion
+        before=list(a.b.client.publish.call_args_list)
+        a.c.run_once(a.cfg)
+        assert a.s.current_mode==('HOLD' if fault=='none' else 'SAFE_STATE')
+        assert a.s.command_readback_matches_desired is (fault=='none')
+        assert a.b.client.publish.call_args_list==before

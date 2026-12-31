@@ -43,6 +43,25 @@ class GridCareDispatchTests(unittest.TestCase):
         # and durable-latch gate have separate integration tests.
         ctrl._care_grid_persistence_ready = True
 
+    def test_no_phantom_care_grant_during_external_veto(self):
+        for continuation in (False, True):
+            for emergency in (False, True):
+                ctrl, cfg, state, mqtt = self.make()
+                stage = CareStage.EMERGENCY_REQUESTED if emergency else CareStage.GRID_REQUESTED
+                self.direct(ctrl, stage, exception=emergency)
+                ctrl._care_grid_http_continuation = continuation
+                state.last_input_power = state.care_dispatched_target_w = 250
+                state.care_dispatched_stage = stage.value
+                with patch.object(ctrl, "_external_veto", return_value=True), \
+                     patch.object(ctrl, "_apply_symmetric_cross_charge_limit", return_value={"target":250}):
+                    self.assertTrue(ctrl._battery_care_grid_dispatch(cfg))
+                self.assertEqual([], mqtt.commands)
+                self.assertFalse(ctrl._care_grid_live_active)
+                self.assertEqual(0, state.care_dispatched_target_w)
+                self.assertEqual("", state.care_dispatched_stage)
+                self.assertEqual("HOLD", state.current_mode)
+                self.assertIn("Notladebedarf" if emergency else "Netzpflege", state.control_reason)
+
     def test_emergency_uses_existing_command_owner_not_cross_charge(self):
         ctrl, cfg, state, mqtt = self.make()
         self.direct(ctrl, CareStage.EMERGENCY_REQUESTED, exception=True)

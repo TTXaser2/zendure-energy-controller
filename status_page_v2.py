@@ -201,6 +201,7 @@ def render_global_topbar(
         <div id="systemStatusMenu" class="zec-system-menu" hidden>
           <div class="zec-system-menu-title">Systemstatus</div>
           <ul id="systemWarningList">{warnings_html}</ul>
+          <a href="/settings#kommunikation">Geräte und Kommunikation · Befehlsweg prüfen</a>
           <div class="zec-system-menu-stand">Stand: <span data-zec="server_time">{_e(server_time)}</span></div>
         </div>
       </div>
@@ -364,6 +365,7 @@ def render_status_page_v2(
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Zendure Energy Controller – Status</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/status_v2.css?v={_e(APP_VERSION_LABEL)}">
 </head>
 <body class="{body_class}">
@@ -374,6 +376,7 @@ def render_status_page_v2(
     <strong>Schutzmodus aktiv.</strong> <span data-zec="system.critical_text">{_e(payload['system'].get('critical_text') or 'Regelung ist eingeschränkt.')}</span>
   </div>
 
+  <div id="evccCareAlert" class="zec-care-alert" role="alert" aria-atomic="true" {'hidden' if not payload['system'].get('evcc_care_alert') else ''}>{_e(payload['system'].get('evcc_care_alert') or '')}</div>
   <main class="zec-page-shell">
     <section class="zec-main-grid{' is-no-primary' if not primary_present else ''}" aria-label="Aktueller Systemstatus" data-primary-storage-present="{'true' if primary_present else 'false'}">
       <article class="zec-card zec-grid-card" data-card="grid">
@@ -505,8 +508,10 @@ def render_status_page_v2(
         <div class="zec-health-rows compact">
           <div><span>Analyse / Replay</span><strong data-zec="diag.analysis">{_e(payload['diag'].get('analysis'))}</strong></div>
           <div><span>Controller-Laufzeit</span><strong data-zec="diag.uptime_text">—</strong></div>
-          <div class="zec-full-row"><span>Letzter ausgeführter Zendure-Kommandoabgleich</span><strong data-zec="diag.resync_text">{_e(payload['diag'].get('resync_text'))}</strong></div>
-          <div class="zec-full-row"><span>Wirkung anschließend bestätigt</span><strong data-zec="diag.effect_confirmation_text">{_e(payload['diag'].get('effect_confirmation_text'))}</strong></div>
+          <div class="zec-full-row"><span>Letzter veranlasster Zendure-Kommandoabgleich</span><strong data-zec="diag.resync_text">{_e(payload['diag'].get('resync_text'))}</strong></div>
+          <div class="zec-full-row"><span>Controllerbewertung des Abgleichs</span><strong data-zec="diag.effect_confirmation_text">{_e(payload['diag'].get('effect_confirmation_text'))}</strong></div>
+          <div class="zec-full-row"><span>Letzte lokale Operation</span><strong data-zec="diag.command_truth_dispatch_text">{_e(payload['diag'].get('command_truth_dispatch_text') or 'Nicht nachgewiesen')}</strong></div>
+          <div class="zec-full-row"><span>Gebundene historische Beobachtung</span><strong data-zec="diag.command_truth_observation_text">{_e(payload['diag'].get('command_truth_observation_text') or 'Nicht nachgewiesen')}</strong></div>
           <div class="zec-full-row"><span>Letzter unterdrückter Abgleichversuch</span><strong data-zec="diag.resync_suppressed_text">{_e(payload['diag'].get('resync_suppressed_text'))}</strong></div>
         </div>
         <footer class="zec-card-footer"><span class="zec-status-dot {_e((payload['diag'].get('diagnostic_summary') or {}).get('tone','unknown'))}"></span><span data-zec="diag.footer">{_e((payload['diag'].get('diagnostic_summary') or {}).get('text','Diagnose nicht vollständig belegt'))}</span></footer>

@@ -10,24 +10,128 @@ zec_root_run() {
     fi
 }
 
+# Cooperating deployment processes lock the stable parent, not the movable
+# application inode. Linux flock on the directory descriptor needs no lockfile.
+zec_acquire_deployment_lock() {
+    local parent
+    parent="$(dirname "$1")" || return 1
+    [ -d "$parent" ] && [ ! -L "$parent" ] || return 1
+    [ -z "${ZEC_DEPLOYMENT_FD:-}" ] || return 1
+    command -v flock >/dev/null || return 1
+    exec {ZEC_DEPLOYMENT_FD}<"$parent" || return 1
+    if ! flock -n -x "$ZEC_DEPLOYMENT_FD" || [ ! "$parent" -ef "/proc/$$/fd/$ZEC_DEPLOYMENT_FD" ]; then
+        exec {ZEC_DEPLOYMENT_FD}<&-
+        unset ZEC_DEPLOYMENT_FD
+        return 1
+    fi
+}
+
+zec_deployment_record() {
+    # Standalone low-level restore fixtures have no installer transaction.
+    [ -n "${ZEC_DEPLOYMENT_TXID:-}" ] || return 0
+    python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --json --target "$TARGET" \
+        --record "$ZEC_DEPLOYMENT_RECORD" --transaction-id "$ZEC_DEPLOYMENT_TXID" \
+        --operation "$ZEC_DEPLOYMENT_OPERATION" --phase "$1" --stage "${2:-}" \
+        --verification "${3:-}" --restore-identity "${4:-}" --package-sha256 "${PACKAGE_SHA256:-}" \
+        --source-build "${EXPECTED_SOURCE_BUILD_ID:-${INSTALLED_BUILD:-}}" \
+        --target-build "${EXPECTED_TARGET_BUILD_ID:-}" --backup "${BACKUP:-}" \
+        --backup-sha256 "${BACKUP_SHA256:-}" --backup-size "${BACKUP_SIZE:-0}" \
+        --root-backup "${ROOT_ARTIFACT_BACKUP:-}" --install-log "${INSTALL_LOG:-${LOG:-}}" \
+        --install-report "${INSTALL_REPORT:-}"
+}
+
+zec_sync_rollback_directories() {
+    zec_root_run python3 - "$@" <<'PY_SYNC'
+import os, sys
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+PY_SYNC
+}
+
 zec_root_key() {
     printf '%s' "$1" | sed 's#^/##; s#/#__#g'
 }
 
+# Inspect the exact fixed artifact set, not just successful shell exit codes.
+# lstat/readlink preserve dangling links; regular contents are compared by a
+# streaming hash. Deployment/administrator exclusion is still required: this
+# is readback of a trusted local snapshot, not an external authenticity proof.
+zec_verify_root_artifacts() {
+    zec_root_run python3 - "$@" <<'PY_ROOT_READBACK'
+import hashlib
+import os
+import stat
+import sys
+
+backup, phase, *paths = sys.argv[1:]
+
+def signature(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    identity = (info.st_mode, info.st_uid, info.st_gid)
+    if stat.S_ISLNK(info.st_mode):
+        return identity + (os.readlink(path),)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("unsupported artifact type: " + path)
+    digest = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid, opened.st_gid) != (
+                info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid):
+            raise ValueError("artifact replaced: " + path)
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return identity + (digest.hexdigest(),)
+
+try:
+    if phase not in ("snapshot", "compare"):
+        raise ValueError("invalid verification phase")
+    for path in paths:
+        key = path.lstrip("/").replace("/", "__")
+        marker = os.path.join(backup, "state", key)
+        if not stat.S_ISREG(os.lstat(marker).st_mode):
+            raise ValueError("invalid state marker: " + path)
+        with open(marker, "rb") as stream:
+            status = stream.read(9)
+        saved = signature(backup + "/files" + path)
+        if (status == b"present\n" and saved is None or
+                status == b"absent\n" and saved is not None or
+                status not in (b"present\n", b"absent\n")):
+            raise ValueError("inconsistent backup state: " + path)
+        if phase == "compare" and signature(path) != saved:
+            raise ValueError("restored artifact mismatch: " + path)
+except (OSError, ValueError) as exc:
+    print("FEHLER: Root-Artefakt-Prüfung fehlgeschlagen: " + str(exc), file=sys.stderr)
+    sys.exit(1)
+PY_ROOT_READBACK
+}
+
 zec_backup_root_artifacts() {
     local backup_dir="$1"; shift
-    zec_root_run rm -rf "$backup_dir"
-    zec_root_run mkdir -p "$backup_dir/files" "$backup_dir/state"
+    zec_root_run rm -rf "$backup_dir" || return 1
+    zec_root_run mkdir -p "$backup_dir/files" "$backup_dir/state" || return 1
     local path key
     for path in "$@"; do
-        key="$(zec_root_key "$path")"
+        key="$(zec_root_key "$path")" || return 1
         if zec_root_run test -e "$path" || zec_root_run test -L "$path"; then
-            printf 'present\n' | zec_root_run tee "$backup_dir/state/$key" >/dev/null
-            zec_root_run cp -a --parents "$path" "$backup_dir/files"
+            if ! zec_root_run test -L "$path" && ! zec_root_run test -f "$path"; then
+                echo "FEHLER: Nicht unterstützter Root-Artefakt-Typ: $path" >&2
+                return 1
+            fi
+            printf 'present\n' | zec_root_run tee "$backup_dir/state/$key" >/dev/null || return 1
+            zec_root_run cp -a --parents "$path" "$backup_dir/files" || return 1
         else
-            printf 'absent\n' | zec_root_run tee "$backup_dir/state/$key" >/dev/null
+            printf 'absent\n' | zec_root_run tee "$backup_dir/state/$key" >/dev/null || return 1
         fi
     done
+    zec_verify_root_artifacts "$backup_dir" compare "$@" || return 1
 }
 
 # Validate every saved artifact before changing any live path. Stage each
@@ -35,6 +139,7 @@ zec_backup_root_artifacts() {
 zec_restore_root_artifacts() {
     local backup_dir="$1"; shift
     local path key state saved stage
+    zec_verify_root_artifacts "$backup_dir" snapshot "$@" || return 1
     local -a states=()
     for path in "$@"; do
         key="$(zec_root_key "$path")" || return 1
@@ -68,6 +173,8 @@ zec_restore_root_artifacts() {
             zec_root_run rm -f "$path" || return 1
         fi
     done
+    # Read back every destination before the caller can reload or start a unit.
+    zec_verify_root_artifacts "$backup_dir" compare "$@" || return 1
     return 0
 }
 
@@ -76,7 +183,7 @@ zec_restore_root_artifacts() {
 # Calls use explicit status checks because installer error handling disables -e.
 zec_restore_installation_tree() {
     local target="$1" backup="$2" expected_sha="$3" expected_size="$4"
-    local digest size stage restored rescued
+    local digest size stage restored rescued restore_identity
     [ -d "$target" ] && [ ! -L "$target" ] && [ -f "$backup" ] && [ ! -L "$backup" ] || return 1
     [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] && [[ "$expected_size" =~ ^[1-9][0-9]*$ ]] || return 1
     digest="$(sha256sum "$backup")" || return 1
@@ -84,6 +191,7 @@ zec_restore_installation_tree() {
     size="$(stat -c %s "$backup")" || return 1
     [ "$size" = "$expected_size" ] || return 1
     stage="$(zec_root_run mktemp -d "$(dirname "$target")/.zec-rollback.XXXXXXXX")" || return 1
+    zec_deployment_record ROLLBACK_EXTRACTING "$stage" || return 1
     restored="$stage/$(basename "$target")"
     rescued="$stage/failed-tree"
     if ! zec_root_run tar -xzf "$backup" -C "$stage" ||        ! zec_root_run test -d "$restored" || zec_root_run test -L "$restored" ||        ! zec_root_run test -f "$restored/version.py" || ! zec_root_run test -f "$restored/config.json"; then
@@ -96,8 +204,14 @@ zec_restore_installation_tree() {
         echo "ROLLBACK_SAFETY_HOLD: Command-Historie vorhanden oder nicht prüfbar; beide Bestände bleiben erhalten: $stage" >&2
         return 79
     fi
+    restore_identity="$(zec_root_run stat -c '%d:%i' "$restored")" || return 1
+    zec_deployment_record ROLLBACK_RENAME_INTENT "$stage" "" "$restore_identity" || return 1
     if ! zec_root_run mv -T "$target" "$rescued"; then
         echo "FEHLER: Zielbaum konnte nicht gesichert werden; Staging: $stage" >&2
+        return 1
+    fi
+    if ! zec_sync_rollback_directories "$(dirname "$target")" "$stage" || ! zec_deployment_record ROLLBACK_TARGET_RESCUED "$stage"; then
+        zec_root_run mv -T "$rescued" "$target" || true
         return 1
     fi
     if ! zec_root_run mv -T "$restored" "$target"; then
@@ -106,8 +220,24 @@ zec_restore_installation_tree() {
         fi
         return 1
     fi
+    zec_sync_rollback_directories "$(dirname "$target")" "$stage" || return 1
+    zec_deployment_record ROLLBACK_TREE_RESTORED "$stage" || return 1
     echo "Vorheriger fehlgeschlagener Installationsbaum privat gesichert: $rescued"
     return 0
+}
+
+# Fresh rollback has no previous tree to restore. Move, never copy or delete,
+# any failed fresh tree containing newly created data; disposition is explicit.
+zec_retain_failed_fresh_tree() {
+    local target="$1" stage
+    [ -d "$target" ] && [ ! -L "$target" ] || return 1
+    zec_command_history_absent "$target" || return 79
+    stage="$(zec_root_run mktemp -d "$(dirname "$target")/.zec-rollback.XXXXXXXX")" || return 1
+    zec_deployment_record ROLLBACK_FRESH_RETAIN_INTENT "$stage" || return 1
+    zec_root_run mv -T "$target" "$stage/failed-tree" || return 1
+    zec_sync_rollback_directories "$(dirname "$target")" "$stage" || return 1
+    zec_deployment_record ROLLBACK_FRESH_TREE_RETAINED "$stage" || return 1
+    echo "Fehlgeschlagener Fresh-Install-Baum privat erhalten: $stage/failed-tree"
 }
 
 # Negative evidence must not disappear during a destructive tree transition.

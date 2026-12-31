@@ -11,7 +11,7 @@ from typing import Optional
 
 import uvicorn
 from fastapi import FastAPI, Query
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +62,10 @@ def create_preview_app(*, dark_mode: bool = False) -> FastAPI:
         scenario: str = Query(DEFAULT_SCENARIO),
     ):
         return build_preview_soc_payload(normalize_scenario(scenario), date=date)
+
+    @app.get("/apple-touch-icon.png")
+    def apple_touch_icon():
+        return FileResponse(static_dir / "apple-touch-icon.png", media_type="image/png")
 
     @app.get("/favicon.svg")
     def favicon_svg():

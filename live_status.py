@@ -12,6 +12,7 @@ import math
 from typing import Any, Dict, Mapping, Optional
 
 from cross_charge import primary_mqtt_context
+from measurement import grid_power_or_none
 
 
 def _number(value: Any) -> Optional[float]:
@@ -57,7 +58,7 @@ def build_live_status(cfg: Mapping[str, Any], state: Any, *, sma_energy_meter_cl
             or (state._primary_mqtt_context is not None
                 and state._primary_mqtt_context == primary_mqtt_context(cfg))
         )
-        grid_controller = _number(state.raw_grid_power)
+        grid_controller = grid_power_or_none(state.raw_grid_power)
         grid_controller_epoch = state.grid_power_sample_epoch
         primary_raw = _number(state.sma_battery_power)
         primary_source_profile = str(getattr(state, "primary_storage_source_profile", "") or "")
@@ -101,7 +102,7 @@ def build_live_status(cfg: Mapping[str, Any], state: Any, *, sma_energy_meter_cl
     # Do not bypass the existing 30-kW physical plausibility protection when
     # reading the receiver directly (the old Speedwire parser is still pending).
     max_plausible = float(cfg.get("GRID_POWER_PLAUSIBILITY_MAX_ABS_W", 30000) or 30000)
-    grid_power = _number(grid_power)
+    grid_power = grid_power_or_none(grid_power) if grid_epoch is not None else None
     grid_plausible = grid_power is not None and abs(grid_power) <= max_plausible
     grid_timeout = float(cfg.get("SMA_ENERGY_METER_STALE_TIMEOUT_SECONDS", 15) if meter_source == "sma_energy_meter_udp" else cfg.get("SHELLY_STALE_TIMEOUT_SECONDS", 15))
     grid_fresh = bool(grid_plausible and grid_age is not None and grid_age <= grid_timeout)

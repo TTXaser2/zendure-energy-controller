@@ -46,7 +46,10 @@ def _parse_int(spec: SettingSpec, raw: Any, optional: bool = False, zero_none: b
     if isinstance(raw, int):
         value = raw
     elif isinstance(raw, str) and _INT_RE.fullmatch(raw):
-        value = int(raw, 10)
+        try:
+            value = int(raw, 10)
+        except ValueError:
+            return _issue(spec, "PARSE_INT_INVALID")
     else:
         return _issue(spec, "PARSE_INT_INVALID")
     if zero_none and value == 0:
@@ -61,11 +64,14 @@ def _parse_int(spec: SettingSpec, raw: Any, optional: bool = False, zero_none: b
 def _parse_float(spec: SettingSpec, raw: Any) -> ParseResult:
     if isinstance(raw, bool):
         return _issue(spec, "PARSE_FLOAT_BOOL_NOT_ALLOWED")
-    if isinstance(raw, (int, float)):
+    if not (isinstance(raw, (int, float)) or
+            (isinstance(raw, str) and _FLOAT_RE.fullmatch(raw))):
+        return _issue(spec, "PARSE_FLOAT_INVALID")
+    try:
         value = float(raw)
-    elif isinstance(raw, str) and _FLOAT_RE.fullmatch(raw):
-        value = float(raw)
-    else:
+    except OverflowError:
+        return _issue(spec, "PARSE_FLOAT_NON_FINITE")
+    except ValueError:
         return _issue(spec, "PARSE_FLOAT_INVALID")
     if not math.isfinite(value):
         return _issue(spec, "PARSE_FLOAT_NON_FINITE")
@@ -139,3 +145,31 @@ def format_value(spec: SettingSpec, value: Any) -> str:
     if spec.value_type is ValueType.FLOAT:
         return format(value, ".15g")
     return str(value)
+
+
+def diagnostic_json_value(value: Any, *, _depth: int = 0) -> Any:
+    """JSON/JavaScript-safe display projection, never a persisted candidate.
+
+    Invalid numeric values are represented explicitly as text, not zero or null.
+    Large integers are text to avoid overflow or precision loss in the browser.
+    The primary bytes and typed candidate are deliberately not modified.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > 2**53 - 1:
+        try:
+            return str(value)
+        except ValueError:
+            return "Integer außerhalb des darstellbaren Bereichs"
+    if isinstance(value, (dict, list, tuple)):
+        # Diagnostic output must remain serializable even for a rejected,
+        # deeply nested primary object. Raw bytes remain available separately.
+        if _depth >= 64:
+            return "Verschachtelter Rohwert (siehe config.json)"
+        if isinstance(value, dict):
+            return {diagnostic_json_value(key): diagnostic_json_value(child, _depth=_depth + 1)
+                    for key, child in value.items()}
+        return [diagnostic_json_value(child, _depth=_depth + 1) for child in value]
+    return value

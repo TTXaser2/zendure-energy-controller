@@ -45,6 +45,7 @@ class GraphCoreV3LiveSession:
         self._last_ts_ms: Optional[int] = None
         self._last_config_hash = ""
         self._run_registered = False
+        self.last_batch_timestamp_rejected = 0
 
     def reset_for_path(self, path: str, conn: sqlite3.Connection) -> None:
         self._path = os.path.abspath(path)
@@ -54,6 +55,7 @@ class GraphCoreV3LiveSession:
         self._last_ts_ms = None
         self._last_config_hash = ""
         self._run_registered = False
+        self.last_batch_timestamp_rejected = 0
 
     def _bind(self, path: str, conn: sqlite3.Connection) -> None:
         if self._path != os.path.abspath(path) or self._sparse is None or self._commands is None or self._entities is None:
@@ -138,6 +140,7 @@ class GraphCoreV3LiveSession:
         builder.conn = conn
 
     def write_batch(self, conn: sqlite3.Connection, path: str, rows: Sequence[Mapping[str, Any]]) -> int:
+        self.last_batch_timestamp_rejected = 0
         if not rows:
             return 0
         self._bind(path, conn)
@@ -147,15 +150,20 @@ class GraphCoreV3LiveSession:
         entity_state = self._snapshot_builder(self._entities)
         session_state = (self._last_ts_ms, self._last_config_hash, self._run_registered)
         written = 0
+        rejected = 0
+        last_valid_row = None
         try:
             for row in rows:
                 sample = extract_system_sample(row)
                 if sample is None:
+                    rejected += 1
                     continue
+                last_valid_row = row
                 ts_ms = int(sample["ts_ms"])
                 sample["run_id"] = self.run_id
                 self._ensure_run(conn, sample)
-                if insert_system_sample(conn, sample):
+                inserted = insert_system_sample(conn, sample)
+                if inserted:
                     written += 1
                     # A5: only accepted live samples can advance history.
                     # Duplicates/backfill never supply new observations.
@@ -174,10 +182,11 @@ class GraphCoreV3LiveSession:
                     ts_ms, row, self.run_id,
                     controlled_entity_id=entity_context.get("controlled_entity_id"),
                     primary_entity_id=entity_context.get("primary_entity_id"),
+                    sample=sample,
                 )
                 self._commands.observe(
                     ts_ms, self.run_id, row, None,
-                    entity_id=entity_context.get("controlled_entity_id"),
+                    entity_id=entity_context.get("controlled_entity_id"), persist_receipts=inserted,
                 )
 
                 config_hash = str(row.get("_graph_config_hash") or row.get("config_control_hash") or "").strip()
@@ -191,24 +200,26 @@ class GraphCoreV3LiveSession:
                     self._last_config_hash = config_hash
 
             self._entities.flush_seen()
-            if self._last_ts_ms is not None:
-                last_cycle = safe_int(rows[-1].get("cycle_id") if rows else None)
-                if last_cycle is None and rows:
-                    last_cycle = safe_int(rows[-1].get("cycle_index"))
+            if last_valid_row is not None and self._last_ts_ms is not None:
+                last_cycle = safe_int(last_valid_row.get("cycle_id"))
+                if last_cycle is None:
+                    last_cycle = safe_int(last_valid_row.get("cycle_index"))
                 conn.execute(
                     "UPDATE graph_runs SET end_ms=?,last_cycle_index=COALESCE(?,last_cycle_index) WHERE run_id=?",
                     (self._last_ts_ms, last_cycle, self.run_id),
                 )
-            conn.execute(
-                "INSERT OR REPLACE INTO measurement_meta(key,value) VALUES('last_write_epoch_s',?)",
-                (str(time.time()),),
-            )
+            if last_valid_row is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO measurement_meta(key,value) VALUES('last_write_epoch_s',?)",
+                    (str(time.time()),),
+                )
             # WP5 compact evidence belongs to the same transaction as the
             # measurements it describes, so evidence can never get ahead of
             # a rolled-back measurement batch.
             from graph_evidence import record_live_batch_evidence
             record_live_batch_evidence(conn, rows, run_id=self.run_id)
             conn.commit()
+            self.last_batch_timestamp_rejected = rejected
             return written
         except Exception:
             try:

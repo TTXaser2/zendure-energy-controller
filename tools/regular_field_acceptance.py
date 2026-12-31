@@ -31,7 +31,7 @@ if str(ROOT) not in sys.path:
 from version import APP_BUILD_ID, APP_VERSION, APP_VERSION_LABEL  # noqa: E402
 from tools.validate_release_datasheet import validate as validate_release_datasheet  # noqa: E402
 from tools.deployment_contract import effective_local_web_endpoint, load_bootstrap  # noqa: E402
-from tools.evaluate_installation_readiness import classify as classify_installation_readiness  # noqa: E402
+from tools.evaluate_installation_readiness import classify as classify_installation_readiness, observe_neutral  # noqa: E402
 
 @dataclass(frozen=True)
 class ReleaseExpectation:
@@ -66,17 +66,29 @@ def package_report_matches(report, readiness):
 INSTALL_REPORT_FORMAT = "ZEC_V16_2_0_INSTALL_REPORT_V1"
 
 
-def degraded_telemetry_authorized(report_path, readiness, expect):
+def _supported_update_source(source):
+    """Match the exact version/build pairs accepted by the update installer."""
+    from tools.hotfix_update import SOURCES
+    if isinstance(source, dict) and isinstance(source.get("version"), str):
+        version = source["version"]
+        if version in SOURCES:
+            return {"version": version, "build_id": SOURCES[version][0]}
+    return None
+
+
+def degraded_telemetry_authorized(report_path, readiness, expect, acceptance="DEGRADED_TELEMETRY_ACCEPTED"):
     try:
         report = json.loads(Path(report_path).read_text(encoding="utf-8"))
         return (report.get("format") == INSTALL_REPORT_FORMAT
                 and report.get("status") == "ok"
                 and report.get("install_mode") == "SUPPORTED_UPDATE"
                 and report.get("target") == {"version": expect.version, "build_id": expect.build_id}
-                and report.get("source") == _expected_update_source()
+                and _supported_update_source(report.get("source")) is not None
+                and report["source"] == _supported_update_source(report["source"])
                 and package_report_matches(report, readiness)
                 and report.get("allow_degraded_telemetry") is True
-                and report.get("readiness_acceptance") == "DEGRADED_TELEMETRY_ACCEPTED"
+                and acceptance in ("DEGRADED_TELEMETRY_ACCEPTED", "NEUTRAL_STANDBY")
+                and report.get("readiness_acceptance") == acceptance
                 and report.get("command_effect_verification") == "NOT_EVALUABLE"
                 and report.get("installation_result") == "PASS_WITH_WARNINGS")
     except (OSError, ValueError, TypeError, AttributeError):
@@ -323,6 +335,24 @@ def _db_quick_check(path: Path) -> str:
         conn.close()
 
 
+def _check_previous_program(report, program):
+    """Match the live slot, service plan and complete predecessor against the shipped pin."""
+    from tools import deployment_contract as dc, program_slots as slots
+    from tools.hotfix_update import SOURCES
+    source = report.get("source")
+    slots.require(isinstance(source, dict) and source.get("version") in ("18.5.0", "19.0.0", "19.0.1"), "UNKNOWN_BUILD")
+    previous, digest = SOURCES[source["version"]]
+    data = program.parent.parent / "zendure-controller"
+    expected = program.parent / previous
+    slots.require(program.parent.name == "zec-programs" and program.name == APP_BUILD_ID
+                  and report.get("source") == {"version": source["version"], "build_id": previous}
+                  and report.get("previous_program") == str(expected)
+                  and report.get("operational_release") is False
+                  and report.get("readiness_acceptance") == "TECHNICAL_STOP_HOLD"
+                  and dc.active_program_root(data) == program, "SLOT_REPORT_MISMATCH")
+    return len(slots.verify_slot(expected, previous, digest))
+
+
 def _verify_rollback_backup(report: Mapping[str, Any]) -> Dict[str, Any]:
     backup_dir_raw = str(report.get("backup_dir") or "")
     if not backup_dir_raw:
@@ -402,19 +432,29 @@ def run_acceptance(base_url: str, install_report: Path, expect_primary_profile: 
         ready, ms = _json(base_url, "/ready", timeout=5)
         metrics["ready_ms"] = round(ms, 3)
         readiness_class, readiness_reason = classify_installation_readiness(ready)
-        if readiness_class == "REJECT" and degraded_telemetry_authorized(install_report, readiness, expect):
-            status, _ = _json(base_url, "/status", timeout=5)
-            readiness_class, readiness_reason = classify_installation_readiness(ready, allow_degraded_telemetry=True, status_payload=status)
+        if readiness_class == "REJECT" and install_report:
+            initial = [ready]
+
+            def read_pair():
+                current = initial.pop() if initial else _json(base_url, "/ready", timeout=5)[0]
+                return current, _json(base_url, "/status", timeout=5)[0]
+
+            kind, why, ready, status = observe_neutral(
+                read_pair, identity=(expect.version, expect.build_id), allow=True)
+            report_kind = {"DEGRADED_TELEMETRY": "DEGRADED_TELEMETRY_ACCEPTED",
+                           "NEUTRAL_STANDBY": "NEUTRAL_STANDBY"}.get(kind)
+            if report_kind and degraded_telemetry_authorized(install_report, readiness, expect, report_kind):
+                readiness_class, readiness_reason = kind, why
         if readiness_class == "READY":
             _check(checks, "controller_ready", True, detail=readiness_reason, failed_checks=[])
-        elif readiness_class in {"TRANSITIONAL", "DEGRADED_TELEMETRY"}:
+        elif readiness_class in {"TRANSITIONAL", "DEGRADED_TELEMETRY", "NEUTRAL_STANDBY"}:
             _warn(checks, "controller_ready", readiness_reason, runtime_ready=False, failed_checks=ready.get("failed_checks") or [])
         else:
             _check(checks, "controller_ready", False, detail=readiness_reason, failed_checks=ready.get("failed_checks") or [])
-        if readiness_class == "DEGRADED_TELEMETRY":
+        if readiness_class in {"DEGRADED_TELEMETRY", "NEUTRAL_STANDBY"}:
             _warn(checks, "command_effect_verification", "NOT_EVALUABLE: explicit neutral HTTP/MQTT-degraded installation acceptance")
         _check(
-            checks, "controller_readiness_acceptance", readiness_class in {"READY", "TRANSITIONAL", "DEGRADED_TELEMETRY"},
+            checks, "controller_readiness_acceptance", readiness_class in {"READY", "TRANSITIONAL", "DEGRADED_TELEMETRY", "NEUTRAL_STANDBY"},
             detail=f"{readiness_class}:{readiness_reason}", runtime_ready=ready.get("ready") is True,
             readiness_scope="RUNTIME_PREREQUISITES_ONLY", protection_goal_verification="NOT_EVALUABLE",
         )
@@ -730,11 +770,15 @@ def run_acceptance(base_url: str, install_report: Path, expect_primary_profile: 
                 and target.get("build_id") == expect.build_id
                 and mode in {"SUPPORTED_UPDATE", "CLEAN_FRESH_INSTALL"}
             )
-            expected_source = _expected_update_source() if mode == "SUPPORTED_UPDATE" else None
+            expected_source = _supported_update_source(report.get("source")) if mode == "SUPPORTED_UPDATE" else None
             if mode == "SUPPORTED_UPDATE":
-                install_ok = install_ok and source == expected_source
+                install_ok = install_ok and expected_source is not None and source == expected_source
             _check(checks, "install_report", install_ok, install_mode=mode, source=source or None, expected_source=expected_source, target=target)
-            if mode == "SUPPORTED_UPDATE":
+            if mode == "SUPPORTED_UPDATE" and ("previous_program" in report or ROOT.parent.name == "zec-programs"):
+                files = _check_previous_program(report, ROOT)
+                _check(checks, "rollback_backup_integrity", True, detail="PREVIOUS_PROGRAM_VERIFIED",
+                       files=files, path=report["previous_program"])
+            elif mode == "SUPPORTED_UPDATE":
                 backup = dict(report.get("release_backup") or {})
                 backup_path = Path(str(backup.get("path") or ""))
                 expected_size = int(backup.get("size") or 0)

@@ -1,5 +1,5 @@
 digraph G {
- graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.28,ranksep=0.5,labelloc=t,label="24 — Gerätegebundene Readback-Qualifizierung (V18.4.4 Kandidat)",fontname="DejaVu Sans",fontsize=17];
+ graph [rankdir=TB,bgcolor="white",pad=0.25,nodesep=0.28,ranksep=0.5,labelloc=t,label="24 — Gerätegebundene Readback-Qualifizierung (V19.0.2 – Arbeitsstand)",fontname="DejaVu Sans",fontsize=17];
  node [shape=box,style="rounded,filled",fillcolor="#e8f0f7",color="#38546e",fontname="DejaVu Sans",fontsize=11,margin="0.15,0.10"];
  edge [color="#49657b",fontname="DejaVu Sans",fontsize=9];
  receipt [label="MQTT / HTTP: Gerät, Generation, Original-Receipt\nIdentität, Reihenfolge, endliche Zeitbasis, Wertprüfung"];
@@ -9,16 +9,19 @@ digraph G {
  raw [label="Raw snapshot / Quality\nnur Diagnose, nicht Command-Freigabe"];
  flash [shape=diamond,label="smartMode CURRENT\nund Wert = 1?"];
  complete [shape=diamond,label="Alle 4 Core-Felder CURRENT?\nsmartMode / acMode / inputLimit / outputLimit"];
- blocked [label="Aktive Leistungsbefehle gesperrt\nWAIT_SMART_MODE_READBACK (Retry)"];
+ blocked [label="Aktive Leistungsbefehle gesperrt\nWAIT_SMART_MODE_READBACK (kein Zeit-Retry)"];
  active [label="Flashschutz bestätigt\nGestufte Vorbereitung / READY (Blatt 07)"];
+ isolated [shape=diamond,label="Nur dynamisches aktives Limit konfliktär / gebunden stale,\nSmartMode, AC-Modus, Gegenlimit CURRENT,\nzulässige unabhängige gleichgerichtete AC-Leistung\nund keine echte Vorbereitung / Safety-Fence?"];
+ fallback [label="Reguläre Schutz-/Vorbereitungsgates (07)\nKein aktiver Write aus unvollständigem State",fillcolor="#ffe9e5"];
+ wait [label="No-write-Halten, kein künstlicher Prep-Latch\nKeine Freigabe für neuen aktiven Write\nNeue vollständige Evidenz erforderlich",fillcolor="#fff4dc"];
  noeval [label="Readback-Match = NOT_EVALUABLE\nfalse ist hier kein bestätigter Mismatch"];
  desired [shape=diamond,label="Desired-Sequenz > 0\nund Intent != IDLE?"];
  cmp [label="Atomarer Vergleich aller 4 Core-Felder\nNONE / Feld / MULTIPLE"];
- safe [shape=note,fillcolor="#fff4dc",label="Safety-Neutralisierung bleibt separat.\nReadback-Match ist weder Publish-ACK\nnoch unabhängiger physischer Wirkungsnachweis.\nHTTP nur Lesen. Optionaler Richtungs-Cap: positive Grenze,\nglaubwürdige Null oder Konflikt blockieren; unbekannt ≠ null."];
+ safe [shape=note,fillcolor="#fff4dc",label="SmartMode nach unklarem Versand nur beobachten.\nExplizite Klärung in STOP/HOLD mit frischer Neutralität.\nSafety-Neutralisierung bleibt separat.\nReadback-Match ist weder Publish-ACK\nnoch unabhängiger physischer Wirkungsnachweis.\nHTTP mit Readback, Nichtnull-Retry nur vollständige post-Operation-Evidenz,\nenger Festmodus-Vertrag (08), nie aus unvollständigem Core.\nOptionaler Richtungs-Cap: positive Grenze,\nglaubwürdige Null oder Konflikt blockieren; unbekannt ≠ null."];
  receipt -> records; records -> raw; records -> qual; owner -> qual;
  qual -> flash; qual -> complete;
  flash -> blocked [label="nein"]; flash -> active [label="ja"];
- complete -> noeval [label="nein"]; complete -> desired [label="ja"];
+ complete -> noeval [label="nein"]; complete -> isolated [label="nein (07)"]; isolated -> wait [label="ja"]; isolated -> fallback [label="nein"]; complete -> desired [label="ja"];
  desired -> noeval [label="nein"]; desired -> cmp [label="ja"];
  blocked -> safe [style=dashed]; active -> safe [style=dashed]; cmp -> safe [style=dashed]; noeval -> safe [style=dashed];
 }

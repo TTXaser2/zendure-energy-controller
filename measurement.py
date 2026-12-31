@@ -8,6 +8,46 @@ import math
 from typing import Any, Dict, Optional
 
 
+class GridPowerRejected(RuntimeError):
+    """A grid measurement failed admission; the code is independent of UI text."""
+
+    def __init__(self, code: str, message: str, value_w: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.value_w = value_w
+
+
+def parse_grid_power(value: Any, *, maximum_abs_w: Optional[float] = None) -> float:
+    """Preserve real zero and signed fractional readings, never coerce bool/NaN.
+
+    The optional physical limit is the existing configured admission boundary;
+    callers must not use a rejection as a new sample or a new receipt.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise GridPowerRejected("GRID_INVALID_NUMERIC", "Ungültiger numerischer Netzleistungswert")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GridPowerRejected("GRID_INVALID_NUMERIC", "Ungültiger numerischer Netzleistungswert") from exc
+    if not math.isfinite(numeric):
+        raise GridPowerRejected("GRID_INVALID_NUMERIC", "Ungültiger numerischer Netzleistungswert")
+    if maximum_abs_w is not None and maximum_abs_w > 0 and abs(numeric) > maximum_abs_w:
+        raise GridPowerRejected(
+            "GRID_OUT_OF_RANGE",
+            f"Netzleistungswert unplausibel: {numeric:.1f} W überschreitet absolute Grenze {maximum_abs_w:.0f} W",
+            numeric,
+        )
+    return numeric
+
+
+def grid_power_or_none(value: Any) -> Optional[float]:
+    """Read-only numeric projection: invalid or unknown is not a real zero."""
+    try:
+        return parse_grid_power(value)
+    except GridPowerRejected:
+        return None
+
+
 def to_int_or_none(value: Any) -> Optional[int]:
     if value is None:
         return None

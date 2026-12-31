@@ -268,6 +268,7 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
               </section>
               <details class="gf-inspector-section gf-inspector-details"><summary>Historische Config</summary><div id="gfInspectorConfig" class="gf-kv-list"></div></details>
               <details class="gf-inspector-section gf-inspector-details"><summary>Entities / Topologie</summary><div id="gfInspectorEntities" class="gf-kv-list"></div></details>
+              <details class="gf-inspector-section gf-inspector-details"><summary>Historische Command-Evidenz</summary><div id="gfInspectorCommandTruth" class="gf-kv-list"></div></details>
               <div id="gfInspectorCommandLink"></div>
             </div>
           </section>
@@ -282,6 +283,7 @@ def render_graph_page(shell_html: str, *, version_label: str) -> str:
                 <button type="button" id="gfCommandNext" class="gf-button" aria-label="Nächstes persistiertes Publish" disabled>Nächstes Publish →</button>
               </div>
               <div id="gfCommandSummary" class="gf-kv-list"></div>
+              <details class="gf-inspector-section gf-inspector-details" open><summary>Tatsächliche Command-Evidenz</summary><div id="gfCommandTruth" class="gf-kv-list"></div></details>
               <div id="gfCommandLegend" class="gf-inline-legend gf-command-legend" aria-label="Command-Legende"></div>
               <div class="gf-chart-wrap gf-chart-context"><canvas id="gfCommandChart"></canvas></div>
               <div id="gfCommandCursorCard" class="gf-command-values" aria-live="polite"></div>

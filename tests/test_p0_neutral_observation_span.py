@@ -173,7 +173,7 @@ def test_new_zero_write_requires_new_observation_window():
         # New actual neutral write (independent existing retry rules govern when
         # the controller may call this); force the retry gate open in fixture.
         c._command_state_verification_signature=''
-        c._command_state_verification_epoch=0.0
+        c._command_state_verification_monotonic=None
         c._resend_late_effect_guard_neutralization('TEST')
     assert c._late_effect_guard_neutral_observation_count==0
     samples(b,109);evaluate(c,cfg,109)

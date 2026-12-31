@@ -12,7 +12,9 @@ def test_current_datasheet_semantic_limits():
                  'Funktionsgrenzen und Datenqualität', 'PHYSICAL_POWER_OBSERVED'):
         assert term in text, term
     if EXPECTED['stage'] == 'HELD':
-        assert 'nicht zur Installation freigegeben' in text
+        # Current held datasheet explicitly identifies HOLD and requires a separately approved package.
+        assert 'RELEASE_HOLD' in text
+        assert 'Installation nur aus freigegebenem Paket.' in text
 
 
 def test_current_datasheet_documents_free_overview():

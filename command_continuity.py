@@ -2,7 +2,7 @@
 """Owner-local durable *negative* command evidence, independent of measurement storage.
 
 This marker records a known open write incident, not an intent, receipt, timer,
-positive authority or proof of device effect. No automatic clear is implemented.
+positive authority or proof of device effect. Only an exact, currently owned incident may retire this marker.
 Only the productive owner writes it, on an incident transition or legacy adoption.
 """
 from __future__ import annotations
@@ -117,6 +117,13 @@ class CommandContinuityAnchor:
             os.close(dirfd)
 
 
+    def retire(self, binding):
+        if self.load() != (True, binding):
+            raise ValueError("Marker binding changed")
+        self.path.unlink()
+        self._sync_directory()
+
+
 class CommandSessionMarker(CommandContinuityAnchor):
     """One durable pre-attempt marker per owner session, not a command journal.
 
@@ -151,8 +158,13 @@ class CommandSessionMarker(CommandContinuityAnchor):
             self._armed = False
 
 
+class SmartActivationMarker(CommandContinuityAnchor):
+    """Only a stable new operating state or the explicit local reset retires this marker."""
+    marker_name = ANCHOR_NAME + ".smart_activation"
+    record_state = "SMART_ACTIVATION_MAY_HAVE_RUN"
+
 class HttpZeroRecoveryBudget(CommandContinuityAnchor):
-    """Private bounded negative history, never a recovered dispatch permit.
+    """Private negative history, never a recovered dispatch permit.
 
     Counts are reserved before a real recovery publish. A crash or context
     change after reservation cannot make the slot available again. No process
@@ -160,7 +172,6 @@ class HttpZeroRecoveryBudget(CommandContinuityAnchor):
     for the same binding may remove a direction (owner policy, not this codec).
     """
     marker_name = ANCHOR_NAME + ".recovery_budget"
-    max_attempts = 3
 
     @classmethod
     def _validate(cls, entries):
@@ -168,7 +179,7 @@ class HttpZeroRecoveryBudget(CommandContinuityAnchor):
             raise ValueError("Invalid recovery budget directions")
         for entry in entries.values():
             if (not isinstance(entry, dict) or set(entry) != {"count", "binding_sha256"}
-                    or type(entry["count"]) is not int or not 0 <= entry["count"] <= cls.max_attempts
+                    or type(entry["count"]) is not int or entry["count"] < 0
                     or (entry["binding_sha256"] is not None and not _valid_binding(entry["binding_sha256"]))):
                 raise ValueError("Invalid recovery budget entry")
 
@@ -222,3 +233,21 @@ class HttpZeroRecoveryBudget(CommandContinuityAnchor):
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
+
+
+def archive_command_markers(owner_lock_path, reset_id):
+    """Owner-only. Preserve even malformed marker bytes under an internal unique name."""
+    import uuid
+    if str(uuid.UUID(reset_id)) != reset_id:
+        raise ValueError("Invalid archive ID")
+    anchor = CommandContinuityAnchor(owner_lock_path)
+    for marker in (anchor, CommandSessionMarker(owner_lock_path), SmartActivationMarker(owner_lock_path), HttpZeroRecoveryBudget(owner_lock_path)):
+        try:
+            info = marker.path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError("Unexpected marker type or owner")
+        target = marker.path.with_name(marker.path.name + ".archived-" + reset_id)
+        marker.path.rename(target)
+    anchor._sync_directory()

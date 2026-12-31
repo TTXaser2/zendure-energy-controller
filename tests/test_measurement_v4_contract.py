@@ -7,6 +7,10 @@ from measurement_v4_contract import (
     STANDARD_HEADER,
     V18_3_STANDARD_HEADER,
     P0_PROTECTION_FIELDS,
+    P0_PRE_COMMAND_TRUTH_STANDARD_HEADER,
+    COMMAND_TRUTH_FIELDS,
+    COMMAND_ISSUED_OBSERVATION_FIELDS,
+    P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER,
     ZENDURE_MQTT_GROUP_BITS,
     header_hash,
 )
@@ -14,15 +18,17 @@ from measurement_v4_contract import (
 
 class MeasurementV4ContractTests(unittest.TestCase):
     def test_standard_header_is_exact_and_unique(self):
-        self.assertEqual(304, len(STANDARD_HEADER))
+        self.assertEqual(308, len(STANDARD_HEADER))
         self.assertEqual(278, len(V18_3_STANDARD_HEADER))
-        self.assertEqual(V18_3_STANDARD_HEADER + P0_PROTECTION_FIELDS, STANDARD_HEADER)
+        self.assertEqual(V18_3_STANDARD_HEADER + P0_PROTECTION_FIELDS, P0_PRE_COMMAND_TRUTH_STANDARD_HEADER)
+        self.assertEqual(P0_PRE_COMMAND_TRUTH_STANDARD_HEADER + COMMAND_TRUTH_FIELDS, P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER)
+        self.assertEqual(P0_PRE_ISSUED_OBSERVATION_STANDARD_HEADER + COMMAND_ISSUED_OBSERVATION_FIELDS, STANDARD_HEADER)
         self.assertEqual(len(STANDARD_HEADER), len(set(STANDARD_HEADER)))
         self.assertEqual("schema_version", STANDARD_HEADER[0])
         self.assertEqual("command_resync_reason", V18_3_STANDARD_HEADER[-1])
-        self.assertEqual("protection_incident_persistence", STANDARD_HEADER[-1])
-        for field in STANDARD_HEADER:
-            self.assertFalse(field.endswith("_json"), field)
+        self.assertEqual("protection_incident_persistence", P0_PRE_COMMAND_TRUTH_STANDARD_HEADER[-1])
+        self.assertEqual("command_issued_observations_json", STANDARD_HEADER[-1])
+        self.assertEqual(["command_dispatch_records_json", "command_issued_observations_json"], [field for field in STANDARD_HEADER if field.endswith("_json")])
         for field in (
             "command_readback_matches_desired",
             "command_late_effect_guard_active",

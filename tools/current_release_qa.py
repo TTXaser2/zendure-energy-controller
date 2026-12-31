@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from datetime import date
 
 from tools import package_composition as composition
 
@@ -33,7 +34,7 @@ def args_for(mode):
     if mode not in MODES:
         raise ValueError('UNKNOWN_WARNING_MODE')
     return ['tests', '-q', '-p', 'no:cacheprovider', '--assert=plain', '--tb=short'] + (
-        ['-W', MODES[mode]] if mode == 'strict' else [])
+        ['-W', MODES[mode], '-W', 'error::pytest.PytestUnraisableExceptionWarning'] if mode == 'strict' else [])
 
 
 def _write(path, obj):
@@ -201,6 +202,74 @@ def verify_dual(report_dir, *, expected_source, expected_collection):
     out['errors'] = sorted(set(errors))
     out['gate'] = 'PASS' if not errors else 'FAIL'
     return out
+
+
+def compare_quality_findings(baseline, current, *, expected_source, review_date):
+    """Compare reviewed normalized findings, not raw tool authenticity or QA PASS.
+
+    Callers must verify actual complete tool runs, exact input scope and raw
+    reports independently. Profiles include tool/version/config/scope digests.
+    Context hashes are semantic identities, not line numbers. Exceptions expire.
+    """
+    result = {'scope': 'QUALITY_COMPARISON_ONLY', 'status': 'BLOCKED',
+              'release_approved': False, 'new_or_unaccepted': [], 'resolved': []}
+    try:
+        profile_keys = {'tool', 'version', 'config_sha256', 'scope_sha256'}
+        def digest(value):
+            return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+        def valid_profile(profile):
+            return (type(profile) is dict and set(profile) == profile_keys
+                    and all(isinstance(profile[k], str) and profile[k].strip() for k in ('tool', 'version'))
+                    and all(digest(profile[k]) for k in ('config_sha256', 'scope_sha256')))
+        def valid_report(report):
+            return (type(report) is dict and report.get('status') == 'COMPLETE'
+                    and valid_profile(report.get('profile'))
+                    and digest(report.get('source_sha256')) and digest(report.get('raw_sha256'))
+                    and type(report.get('findings')) is list)
+        def key(finding):
+            if type(finding) is not dict or type(finding.get('critical')) is not bool:
+                raise ValueError('INVALID_FINDING')
+            path = composition.safe_path(finding['path'])
+            rule, context = finding['rule'], finding['context_sha256']
+            if not isinstance(rule, str) or not rule.strip() or not digest(context):
+                raise ValueError('INVALID_FINDING_IDENTITY')
+            return (path, rule, context)
+        if (not valid_report(baseline) or not valid_report(current)
+                or baseline.get('reviewed') is not True
+                or baseline['profile'] != current['profile']
+                or not digest(expected_source) or current['source_sha256'] != expected_source
+                or type(review_date) is not date):
+            return result
+        accepted, prior, observed, critical = Counter(), Counter(), Counter(), Counter()
+        for finding in baseline['findings']:
+            identity = key(finding)
+            prior[identity] += 1
+            exception = finding.get('exception')
+            if finding['critical'] or exception is None:
+                continue
+            if (type(exception) is not dict or set(exception) != {'owner', 'reason', 'review_until'}
+                    or not all(isinstance(exception[k], str) and exception[k].strip()
+                               for k in ('owner', 'reason', 'review_until'))):
+                raise ValueError('INVALID_EXCEPTION')
+            if date.fromisoformat(exception['review_until']) >= review_date:
+                accepted[identity] += 1
+        for finding in current['findings']:
+            identity = key(finding)
+            observed[identity] += 1
+            if finding['critical']:
+                critical[identity] += 1
+        # Any current critical finding is unaccepted regardless of its prior
+        # occurrence or even an incorrectly granted historical exception.
+        unaccepted = (observed - accepted) | critical
+        def rows(counts):
+            return [{'path': k[0], 'rule': k[1], 'context_sha256': k[2], 'count': count}
+                    for k, count in sorted(counts.items()) if count > 0]
+        result.update(status='FAIL' if unaccepted else 'PASS',
+                      new_or_unaccepted=rows(unaccepted), resolved=rows(prior - observed))
+    except (KeyError, TypeError, ValueError, composition.CompositionError):
+        # Invalid or incompatible evidence is not a successful comparison.
+        pass
+    return result
 
 
 if __name__ == '__main__':

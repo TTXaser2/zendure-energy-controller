@@ -25,7 +25,7 @@ def check_hold_prefix(path):
     assert lines[0]=='set -Eeuo pipefail'
     assert lines[1:4]==['SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"','PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"','source "$SCRIPT_DIR/root_artifact_transaction.sh"']
     # Clear inherited owner-lock metadata before any lock acquisition.
-    assert lines[4]=='unset ZEC_STOPPED_OWNER_FD'
+    assert lines[4]=='unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID'
     i=lines.index('VERSION="${1:-}"'); assignment_keys={'EXPECTED_VERSION_ARG','EXPECTED_SOURCE_VERSION','EXPECTED_SOURCE_BUILD_ID','EXPECTED_TARGET_VERSION','EXPECTED_TARGET_BUILD_ID','SOURCE_MANIFEST','TARGET','BOOTSTRAP','DOWNLOAD_DIR','DEFAULT_WEB_PORT'}
     assert {x.split('=',1)[0] for x in lines[5:i]}==assignment_keys and len(lines[5:i])==len(assignment_keys)
     assert all(re.fullmatch(r'[A-Z_]+=(?:"[A-Za-z0-9_./${}-]+"|[0-9]+)',x) for x in lines[5:i])
@@ -41,11 +41,11 @@ def test_current_hold_prefix_rejects_symlink(tmp_path):
     path=tmp_path/'installer';path.symlink_to(INSTALLER)
     with pytest.raises(AssertionError):check_hold_prefix(path)
 
-@pytest.mark.parametrize('fault',['mutation','hold_flip','exit_removed','owner_fd_unset_removed'])
+@pytest.mark.parametrize('fault',['mutation','hold_flip','exit_removed','owner_fd_unset_removed','deployment_fd_unset_removed','deployment_txid_unset_removed'])
 def test_current_hold_prefix_rejects_mutation(tmp_path,fault):
     check_hold_prefix(INSTALLER)
     path=tmp_path/'installer';text=INSTALLER.read_text();key=EXPECTED['hold_key'];flag='1' if EXPECTED['stage']=='HELD' else '0'
-    old,new={'mutation':('shift || true','shift || true\ntouch /tmp/never-executed'), 'hold_flip':(key+'='+flag+'\n',key+'='+('0' if flag=='1' else '1')+'\n'),'exit_removed':('    exit 78','    :'), 'owner_fd_unset_removed':('unset ZEC_STOPPED_OWNER_FD','export ZEC_STOPPED_OWNER_FD=9')}[fault]
+    old,new={'mutation':('shift || true','shift || true\ntouch /tmp/never-executed'), 'hold_flip':(key+'='+flag+'\n',key+'='+('0' if flag=='1' else '1')+'\n'),'exit_removed':('    exit 78','    :'), 'owner_fd_unset_removed':('unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID','unset ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID'), 'deployment_fd_unset_removed':('unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID','unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_TXID'), 'deployment_txid_unset_removed':('unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD ZEC_DEPLOYMENT_TXID','unset ZEC_STOPPED_OWNER_FD ZEC_DEPLOYMENT_FD')}[fault]
     # Existing file indents by two spaces; match token without indent.
     old=old.strip() if fault=='exit_removed' else old
     assert old in text
@@ -54,14 +54,17 @@ def test_current_hold_prefix_rejects_mutation(tmp_path,fault):
 
 def check_additional_guard(text):
     check_deployment_order(text)
+    # Rollback lifecycle inspection must precede mode classification and any mutation.
+    lifecycle='python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json'
+    assert text.index('\nsystem_dependency_preflight\n') < text.index(lifecycle) < text.index('\nclassify_mode\n')
     for token in ("--exclude 'logs/'", 'start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"', 'if [ "$INSTALL_MODE" = "CLEAN_FRESH_INSTALL" ] && [ "$FRESH_ASSERT" -ne 1 ]; then'):
         assert token in text
     assert 'zec_restore_root_artifacts "$ROOT_ARTIFACT_BACKUP" "${ROOT_ARTIFACTS[@]}" || return 1' in text
 
-@pytest.mark.parametrize('fault',['logs','diagnostic','fresh','reorder'])
+@pytest.mark.parametrize('fault',['logs','diagnostic','fresh','reorder','lifecycle_removed','lifecycle_late'])
 def test_current_deployment_additional_guard_faults(fault):
     text=INSTALLER.read_text();check_additional_guard(text)
-    old,new={'logs':("--exclude 'logs/'","--exclude 'other/'"),'diagnostic':('start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"','echo no-diagnostic'),'fresh':('if [ "$INSTALL_MODE" = "CLEAN_FRESH_INSTALL" ] && [ "$FRESH_ASSERT" -ne 1 ]; then','if false; then'),'reorder':('package_preflight\nsystem_dependency_preflight\nclassify_mode\n','classify_mode\nsystem_dependency_preflight\npackage_preflight\n')}[fault]
+    old,new={'logs':("--exclude 'logs/'","--exclude 'other/'"),'diagnostic':('start_support_capture "pre_rollback" "RC_${code}_LINE_${line}"','echo no-diagnostic'),'fresh':('if [ "$INSTALL_MODE" = "CLEAN_FRESH_INSTALL" ] && [ "$FRESH_ASSERT" -ne 1 ]; then','if false; then'),'reorder':('\npackage_preflight\nsystem_dependency_preflight\n','\nsystem_dependency_preflight\npackage_preflight\n'), 'lifecycle_removed':('python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json','echo no-lifecycle'), 'lifecycle_late':('python3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json\nclassify_mode\n','classify_mode\npython3 "$ZEC_DEPLOYMENT_TOOL" rollback-lifecycle --target "$TARGET" --record "$ZEC_DEPLOYMENT_RECORD" --json\n')}[fault]
     assert old in text
     with pytest.raises((AssertionError,ValueError)):check_additional_guard(text.replace(old,new,1))
 

@@ -1,3 +1,11 @@
+# ZEC V19.0.2 – UML-Atlas
+
+**UML-Atlas V19.0.2** · 26 Diagramme mit kanalgebundener Vorprüfung und evidenzgebundenem Wiederanlauf. Die fachliche Prüfung gilt dem Delta der Regelung. Vorherige Reviewverweise dokumentieren die Herkunft. Keine unabhängige menschliche Abnahme.
+
+[Aktuelle Änderungsmatrix](CHANGE_IMPACT.md) · [Quellbindung](RELEASE_TRACEABILITY.md) · [Offline-Atlas](INDEX.md)
+
+## Historischer Vorgängertext (nicht aktuelle Freigabe)
+
 # UML-Regleratlas – offene Freigabearbeiten vor dem nächsten Sammelrelease
 
 **Status:** `UML_SOURCE_REVIEW_PASS / RELEASE_QA_PENDING / NOT_INSTALLABLE`, 22.10.2026.

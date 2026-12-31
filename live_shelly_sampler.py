@@ -13,6 +13,8 @@ from typing import Callable, Mapping, Optional
 
 import requests
 
+from measurement import GridPowerRejected, parse_grid_power
+
 
 @dataclass(frozen=True)
 class LiveShellyReading:
@@ -62,12 +64,14 @@ class LiveShellySampler:
                 try:
                     response = self._session.get(endpoint, timeout=0.8)
                     response.raise_for_status()
-                    raw = float(response.json()['em:0']['total_act_power'])
+                    raw = parse_grid_power(
+                        response.json()['em:0']['total_act_power'],
+                        maximum_abs_w=float(cfg.get('GRID_POWER_PLAUSIBILITY_MAX_ABS_W', 30000) or 30000))
                     with self._lock:
                         self._reading = LiveShellyReading(
                             last_power_w=raw, last_received_epoch=time.time(), endpoint=endpoint,
                         )
-                except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+                except (requests.RequestException, GridPowerRejected, KeyError, TypeError, ValueError, OverflowError) as exc:
                     with self._lock:
                         prev = self._reading
                         self._reading = LiveShellyReading(

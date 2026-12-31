@@ -1,22 +1,24 @@
 digraph CommandSeq {
- graph [rankdir=TB, bgcolor="white",pad=.28,nodesep=.28,ranksep=.42,labelloc=t,label="07 — V18.4.4: MQTT Command-Owner und gestufte Vorbereitung",fontname="DejaVu Sans",fontsize=20];
+ graph [rankdir=TB, bgcolor="white",pad=.28,nodesep=.28,ranksep=.42,labelloc=t,label="07 — V19.0.2: Command-Owner und gestufte Vorbereitung",fontname="DejaVu Sans",fontsize=20];
  node [shape=box,style="rounded,filled",fillcolor="#f3f7fb",fontname="DejaVu Sans",fontsize=11,margin=".14,.08"];
  edge [fontname="DejaVu Sans",fontsize=9,color="#45576b"];
  start [label="Aktueller signed Target → Intent\nKonfiguration, SOC, Richtungs-Cap, Late-Effect-Guard",shape=ellipse];
  pending [shape=diamond,label="Ungeklärter Write?"];
- fence [label="Aktive Writes gesperrt\nPersistente Kontinuität / Recovery; 0/0 allein reicht nicht\nNeutralisierung nur nach eigenem sicheren Vertrag",fillcolor="#ffe9e5"];
+ fence [label="Aktive Writes gesperrt\nPersistente Kontinuität / Recovery; 0/0 allein reicht nicht\nEigenes Limit zweimal frisch prüfen\nNur dieses Limit stoppen, Wirkung getrennt prüfen\nAUTO derselben Sitzung → Stillstand prüfen (08)",fillcolor="#ffe9e5"];
  intent [shape=diamond,label="Aktueller Intent?"];
  idle [label="IDLE: kein Publish"];
  zero [label="Explizites 0/0 separat\nRetry/Dedupe; kein Offgrid-Write\nBei ungeklärtem Write nur streng gebundener Nullpfad"];
- live [shape=diamond,label="MQTT-Transport und Kontext gültig?\nConfig/Intent aktuell, kein STOP / Late-Guard?"];
+ live [shape=diamond,label="Gewählter Transport und Kontext gültig?\nConfig/Intent aktuell, kein STOP / Late-Guard?"];
  block [label="Nicht ausführen; Bedarf und fehlende\nSchutzfähigkeit getrennt eskalieren",fillcolor="#ffe9e5"];
  sm [shape=diamond,label="smartMode = 1 frisch qualifiziert?"];
- req [label="SmartMode-Enable innerhalb Retry-Gate\nDanach neue qualifizierte Beobachtung; kein aktives Limit"];
- prep [shape=diamond,label="Statische Bedingungen passen\nund keine Vorbereitung ausstehend?"];
+ req [label="STOP/HOLD: keine Aktivierung. Bei zulässigem Bedarf\nnur HTTP bei stabiler neutraler 0: einmal 1\nVersuch vorher dauerhaft speichern\nDanach neue qualifizierte Beobachtung; kein aktives Limit"];
+ dyn [shape=diamond,label="Nur aktives Limit konfliktär / gebunden stale?\nStatische Core-Werte CURRENT, gleiche zulässige AC-Richtung,\nkein echter Prep-/Transition-/Safety-Fence, aktueller Kontext?",fillcolor="#fff4dc"];
+ wait [label="No-write-Halten: COMMAND_ACTIVE_LIMIT_*_WAIT\nZulässigen vorhandenen AC-Fluss erhalten; kein neuer Prep-Latch\nAuch exakt gebundene zulässige lokale Pending-Writes möglich\nKein Permit aus unvollständigem Readback",fillcolor="#fff4dc"];
+ prep [shape=diamond,label="Vollständiger Core-Readback, statische Bedingungen passen\nund keine Vorbereitung ausstehend?"];
  step [label="Ausstehende lokale Writes abgleichen\nGeordnete 0/0-Reduktion; lokale Queue leeren\nNeue qualifizierte Neutralität nach letzter Operation\nGgf. nur acMode setzen; danach neue statische Evidenz"];
- check [label="Aktuellen Intent, Cap, Konfig-/Transportkontext,\nReadback und ggf. Neutralität nochmals prüfen\nREADY: Dedupe oder ein aktives Limit"];
- mqtt [label="Einziger Schreibpfad: MQTT\nUnmittelbare Prüfung des lokalen Sendepfads\nLokaler Receipt: angenommen / nicht versucht / unklar"];
- result [label="Unklarer Ausgang → Write-Fence (oben)\nLokale Annahme ≠ Geräte-ACK ≠ physische Wirkung\nReadback (24), Effect/Recovery (08) unabhängig",fillcolor="#e9f4eb"];
- note [shape=note,fillcolor="#fff4dc",label="HTTP nur Lesen: frische geräte-, ereignis- und kontextgebundene Evidenz.\nRetry: aktueller Zyklus entscheidet neu, kein Replay alter Wattwerte.\nKein HTTP-Write; keine garantierte Schutzwirkung bei Transportverlust."];
- start->pending;pending->fence[label="ja"];pending->intent[label="nein"];intent->idle[label="IDLE"];intent->zero[label="NEUTRALIZE"];intent->live[label="CHARGE / DISCHARGE"];live->block[label="nein"];live->sm[label="ja"];sm->req[label="nein"];sm->prep[label="ja"];prep->step[label="nein"];prep->check[label="ja"];step->mqtt[label="höchstens nächster zulässiger Schritt"];check->mqtt;req->mqtt;zero->mqtt; mqtt->result;fence->zero[style=dashed,label="nur separater Nullpfad"];result->note[style=dashed,arrowhead=none];
+ check [label="Aktuellen Intent, Cap, Konfig-/Transportkontext,\nReadback und ggf. Neutralität nochmals prüfen\nREADY: Dedupe oder ein aktives Limit\nVorgemerkter Live-Resync nur bei aktueller Live-/Power-Evidenz,\nkein erzwungener Write bei bereits korrekter Wirkung"];
+ mqtt [label="Ein Schreibpfad je Start: MQTT oder HTTP\nWechsel in STOP/HOLD nach neutraler Prüfung\nKein Wechsel bei EVCC-Bindung oder offenem Auftrag\nSendepfad und EVCC-Freigabe erneut prüfen\nAlle positiven Limits: Richtungs-Cap, statischen Readback, Flash-Schutz,\naktuellen qualifizierten SOC und wirksame Richtungsgrenze\n(hart / Festziel / AUTO-Care / Nacht) nach Write-Marker erneut prüfen\nLive-/Nichtnull-Resync zusätzlich nach bestehendem Retry-Vertrag\nNach optionaler Reservierung alle diese Bedingungen erneut prüfen\nBei unzulässigem Zustand kein aktiver Write; neuer Regelzyklus\nLokaler Receipt: angenommen / nicht versucht / unklar"];
+ result [label="Unklarer Ausgang → Write-Fence (oben)\nTatsächliche Property-Receipts je Dispatch/Session/Ereignis\nLokale Annahme ≠ Geräte-ACK ≠ physische Wirkung\nReadback (24), Effect/Recovery (08) unabhängig",fillcolor="#e9f4eb"];
+ note [shape=note,fillcolor="#fff4dc",label="HTTP-Readback: frische geräte-, ereignis- und kontextgebundene Evidenz.\nRetry: aktueller Zyklus entscheidet neu, kein Replay alter Wattwerte.\nNichtnull nur aktueller Festmodus, kohärent zu niedriges Register + AC-Leistung.\nNeue Gerätefreigabe und Wartezeit nötig, keine Preparation/Mode-Writes.\nKein automatischer Kanalwechsel; keine garantierte Schutzwirkung bei Transportverlust."];
+ start->pending;pending->fence[label="ja"];pending->intent[label="nein"];intent->idle[label="IDLE"];intent->zero[label="NEUTRALIZE"];owner[shape=diamond,label="EVCC gekoppelt? Dann nur bei stabiler Freigabe\nund frischer neutraler Übergabe"];intent->owner[label="CHARGE / DISCHARGE"];owner->live[label="frei"];owner->block[label="Veto"];live->block[label="nein"];live->sm[label="ja"];sm->req[label="nein"];sm->dyn[label="ja"];dyn->wait[label="ja"];dyn->prep[label="nein"];prep->step[label="nein"];prep->check[label="ja"];step->mqtt[label="höchstens nächster zulässiger Schritt"];check->mqtt;wait->note[style=dashed,arrowhead=none];req->mqtt;zero->mqtt; mqtt->result;fence->zero[style=dashed,label="nur separater Nullpfad"];result->note[style=dashed,arrowhead=none];
 }

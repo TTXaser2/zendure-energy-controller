@@ -27,6 +27,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
+from measurement import parse_grid_power
+
 try:  # Linux/Raspberry Pi path; tests may monkeypatch the resolver.
     import fcntl  # type: ignore
 except Exception:  # pragma: no cover - non-Linux fallback
@@ -404,7 +406,7 @@ class SmaEnergyMeterClient:
             yield
 
     def read_grid_power(self, cfg: Dict[str, Any]) -> float:
-        return float(self.read_grid_observation(cfg).last_power_w)
+        return parse_grid_power(self.read_grid_observation(cfg).last_power_w)
 
     def read_grid_observation(self, cfg: Dict[str, Any]) -> SmaEnergyMeterSnapshot:
         """Return value and original receipt from one locked snapshot."""

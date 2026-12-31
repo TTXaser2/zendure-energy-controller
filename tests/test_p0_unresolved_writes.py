@@ -176,10 +176,12 @@ def test_first_unknown_smartmode_neutral_batch_does_not_send_mode_or_duplicate_z
         c._publish_neutralization('TEST_SAFETY',force=True)
         b.client.publish.side_effect=None
         b.client.publish.return_value=SimpleNamespace(rc=0)
-    assert accepted_calls(b)==[(b.topics()['smart_mode'],'ON',False),(b.topics()['input_limit'],'0',False),(b.topics()['output_limit'],'0',False)]
+    # STOP never requests a static write. The first dynamic zero is
+    # ambiguous and the independent opposite reduction is still attempted.
+    assert accepted_calls(b)==[(b.topics()['input_limit'],'0',False),(b.topics()['output_limit'],'0',False)]
     with clock(102): c.update_command_effect_monitor(cfg)
-    assert b.client.publish.call_count==3
-    assert s.command_unresolved_write.first.field=='smart_mode'
+    assert b.client.publish.call_count==2
+    assert s.command_unresolved_write.first.field=='input_limit'
 
 
 def test_fixed_reason_is_not_generic_power_limit():

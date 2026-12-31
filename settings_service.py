@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from settings_apply_policy import ApplyPlan, build_apply_plan
+from settings_codecs import diagnostic_json_value
 from settings_registry import SETTINGS_BY_KEY, ApplyClass, Editability, ResetPolicy
 from settings_runtime import CandidateResult, SettingsRuntimeManager
 from tools.deployment_contract import is_tcp_port_available
@@ -22,6 +23,7 @@ MAX_PREVIEWS = 64
 ISSUE_MESSAGES = {
     "CONFIG_ROOT_NOT_OBJECT": "Die Konfigurationsdatei muss ein JSON-Objekt enthalten.",
     "CONFIG_JSON_INVALID": "Die Konfigurationsdatei enthält ungültiges JSON.",
+    "CONFIG_UNKNOWN_VALUE_INVALID": "Ein unbekannter Konfigurationsschlüssel enthält einen ungültigen JSON-Wert. Bitte den Originalwert in config.json ausdrücklich korrigieren.",
     "CONFIG_UTF8_INVALID": "Die Konfigurationsdatei ist nicht gültig UTF-8-codiert.",
     "PARSE_INT_REQUIRED": "Ein ganzzahliger Wert ist erforderlich.",
     "PARSE_INT_INVALID": "Der Wert muss eine ganze Zahl sein.",
@@ -170,7 +172,7 @@ class SettingsService:
         spec = SETTINGS_BY_KEY.get(key)
         if spec is not None and spec.is_secret:
             return {"secret_set": bool(value)}
-        return value
+        return diagnostic_json_value(value)
 
     def _base_config(self) -> Dict[str, Any]:
         method = getattr(self.manager, "candidate_base_config", None)

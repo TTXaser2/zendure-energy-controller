@@ -29,7 +29,9 @@ def test_http_priority_keeps_original_selected_observation_during_mqtt_callbacks
 
 
 def test_expired_http_report_reselects_original_current_mqtt_without_new_callback():
-    c,s,cfg,events,b=admitted()
+    # Keep both integer deltas exactly representable even near a float exponent change.
+    with patch('time.monotonic',return_value=1024.0):
+        c,s,cfg,events,b=admitted()
     stamp=s._api_soc_received_monotonic;wall=s.last_local_api_update_epoch
     with patch('time.monotonic',return_value=stamp+20),patch('time.time',return_value=wall+86400):
         send(b,'HEADUNIT-1','electricLevel','70')

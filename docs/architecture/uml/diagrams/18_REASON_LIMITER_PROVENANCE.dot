@@ -1,5 +1,5 @@
 digraph G {
-graph [rankdir=TB, labelloc=t, label="18 — V18.4.4: Reason-, Target- und Limiter-Provenienz", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
+graph [rankdir=TB, labelloc=t, label="18 — V19.0.2: Reason-, Target- und Limiter-Provenienz", fontsize=20, fontname="DejaVu Sans", bgcolor="white", pad=.3, nodesep=.35, ranksep=.42];
 node [shape=box, style="rounded,filled", fillcolor="#f3f7fb", fontsize=10.5, fontname="DejaVu Sans", margin=".12,.08"];
 edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
 
@@ -7,10 +7,10 @@ edge [fontsize=9,fontname="DejaVu Sans",color="#45576b"];
  calc [label="Harvest: active/eligible/reason/block_reason, calculation_branch\nreference_valid/source/confidence, candidate_raw/after_primary\nShare-/Capture-Kandidaten, selected_by, S3 requested/effective/applicability\nFast: B / desired O / O / combined; Care-Policy separat"];
  stages [label="Graph-Point: raw / after_power_limit / after_smoothing / after_ramp\ntarget_after_cross_charge_w = target_signed (Alias)\nHistorische after_ramp-Werte können finales Ziel enthalten\nKeine unabhängigen Stufenmessungen aus Feldnamen ableiten"];
  reason [label="control_reason / target_final_reason (Rohtext)\ntechnical_control_path, Mode, aktive deduplizierte Limiter\nBranch nur aus zusammengesetztem Prädikat + Eingaben ableiten"];
- v4 [label="Measurement V4: derive_control_state → normalisierte target_reason\noperating_mode / control_intent; Stage-Mapping in V4\ncommand_requested_w = finales Ziel; sent_w nur bei sent-Flag\ncommand_effective_w = gesendetes Ziel oder vorheriger Wert\nKein unabhängiges physisches Wirkungsmaß"];
+ v4 [label="Measurement V4: derive_control_state → normalisierte target_reason\noperating_mode / control_intent; Stage-Mapping in V4\ncommand_requested_w = finales Ziel\ncommand_sent_w nur aus eindeutig gebundenem lokalem Power-Receipt\ncommand_effective_w bleibt leer; keine Fortschreibung\nEreignisgebundene physische Beobachtung separat"];
  command [label="Command-Owner: Intent / Dispatch / qualifizierter Readback\nGeräte-/Quellenbindung + Freshness; Effect-/Late-/Recovery-Gates\nLokale Annahme / Nichtversuch / unklarer Ausgang getrennt"];
  phys [label="Unabhängige physische Beobachtung\nDirection / Tracking / Systemziel separat evaluieren\nCare-Stufen-/Reserveanforderung ≠ bestätigte Wirkung"];
- pers [label="Graph / Measurement / Operational Journal / Analyzer\nHistorischer Policy-/Run-/Zykluskontext, Retention, keine Rückprojektion\n26 additive P0-Felder: Bedarf, Ausführbarkeit, Wirkung, Persistenz",fillcolor="#e9f4eb"];
+ pers [label="Graph / Measurement / Operational Journal / Analyzer\nHistorischer Policy-/Run-/Zykluskontext, Retention, keine Rückprojektion\nP0-Felder: Bedarf, Ausführbarkeit, Wirkung, Persistenz\nNichtnumerisch/nicht darstellbar → unbekannt; Aggregat-Overflow → GAP\nKeine rückwirkende Ausgabe aus Legacy-Sollwert",fillcolor="#e9f4eb"];
  inputs->calc->stages->reason;reason->v4;reason->command->phys;v4->pers;phys->pers;
  note [shape=note,fillcolor="#fff4dc",label="Zustand → Rechnung → physische Wirkung → Recovery sind getrennte Nachweise.\nSTRATEGIC_SHARE ist Kandidatenauswahl, kein Mode.\nEin Publish/Readback oder positives Sollziel beweist keine physische Wirkung."];pers->note[style=dashed,arrowhead=none];
 }

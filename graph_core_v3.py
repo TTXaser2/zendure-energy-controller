@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
@@ -145,22 +146,57 @@ def aggregate_columns(spec: SeriesSpec) -> Tuple[str, ...]:
 
 
 def safe_float(value: Any) -> Optional[float]:
-    if value in (None, ""):
+    if isinstance(value, bool) or value in (None, ""):
         return None
     try:
         result = float(value)
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
 
 
 def safe_int(value: Any) -> Optional[int]:
-    if value in (None, ""):
-        return None
+    """Preserve integer identity without a binary64 round trip.
+
+    Historical numeric flag callers still accept bool; measurement values
+    and timestamp boundaries reject bool separately.
+    """
     try:
-        return int(float(value))
-    except Exception:
+        if isinstance(value, int):
+            result = int(value)
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            result = int(value)
+        else:
+            number = Decimal(str(value))
+            if not number.is_finite() or not INT64_MIN <= number <= INT64_MAX:
+                return None
+            result = int(number)
+        return result if INT64_MIN <= result <= INT64_MAX else None
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
         return None
+
+
+def valid_graph_timestamp(value: Any) -> Optional[int]:
+    """SQLite-compatible timestamp with a representable full minute bucket.
+
+    A bucket's inclusive end and the sparse interval's exclusive end must
+    also fit. No calendar or physical installation limit is imposed.
+    """
+    ts = None if isinstance(value, bool) else safe_int(value)
+    if ts is None:
+        return None
+    bucket = ts // 60_000 * 60_000
+    return ts if INT64_MIN <= bucket and bucket + 60_000 <= INT64_MAX else None
+
+
+def timestamp_from_seconds(value: Any) -> Optional[int]:
+    numeric = safe_float(value)
+    if numeric is None:
+        return None
+    scaled = numeric * 1000.0
+    return valid_graph_timestamp(round(scaled)) if math.isfinite(scaled) else None
 
 
 def bool01(value: Any) -> int:
@@ -201,21 +237,18 @@ def zendure_measurement_validity(flag: Any, value: Any, *, soc: bool = False) ->
     numeric = safe_float(value)
     if numeric is None or (soc and not 0 <= numeric <= 100):
         return None
-    scale = PERCENT_SCALE if soc else POWER_SCALE
-    scaled = numeric * scale
-    if not math.isfinite(scaled) or not INT64_MIN <= round(scaled) <= INT64_MAX:
-        return None
-    return True
+    return True if encode_scaled(value, scale=PERCENT_SCALE if soc else POWER_SCALE) is not None else None
 
 
 def encode_scaled(value: Any, *, scale: int) -> Optional[int]:
     numeric = safe_float(value)
     if numeric is None:
         return None
-    scaled = int(round(numeric * int(scale)))
-    if scaled < INT64_MIN or scaled > INT64_MAX:
+    scaled = numeric * int(scale)
+    if not math.isfinite(scaled):
         return None
-    return scaled
+    rounded = round(scaled)
+    return rounded if INT64_MIN <= rounded <= INT64_MAX else None
 
 
 def decode_scaled(value: Any, *, scale: int) -> Optional[float]:
@@ -327,11 +360,9 @@ def extract_system_sample(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     # Measurement V4 and the live in-memory graph row intentionally have a
     # slightly different naming surface. Normalize only the fields needed by
     # Graph Core; the V4 contract itself remains unchanged.
-    ts_ms = safe_int(_first_value(row, "measurement_epoch_ms", "epoch_ms"))
-    if ts_ms is None:
-        epoch_s = safe_float(_first_value(row, "epoch_s", "epoch"))
-        if epoch_s is not None:
-            ts_ms = int(round(epoch_s * 1000.0))
+    timestamp = _first_value(row, "measurement_epoch_ms", "epoch_ms")
+    ts_ms = (valid_graph_timestamp(timestamp) if timestamp not in (None, "")
+             else timestamp_from_seconds(_first_value(row, "epoch_s", "epoch")))
     if ts_ms is None:
         return None
 
@@ -368,6 +399,18 @@ def extract_system_sample(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         if raw_value not in (None, "") and encoded is None:
             invalid_fields.append(spec.source_field)
         sample[spec.column] = encoded
+    for column, bit in (
+        ("grid_power_dw", QUALITY_GRID_VALID),
+        ("zendure_actual_power_dw", QUALITY_ZENDURE_POWER_VALID),
+        ("zendure_soc_tenths_percent", QUALITY_ZENDURE_SOC_VALID),
+        ("primary_power_dw", QUALITY_PRIMARY_POWER_VALID),
+        ("primary_soc_tenths_percent", QUALITY_PRIMARY_SOC_VALID),
+        ("pv_power_dw", QUALITY_PV_VALID),
+        ("house_power_dw", QUALITY_HOUSE_VALID),
+        ("control_grid_power_smoothed_dw", QUALITY_CONTROL_GRID_SMOOTHED_VALID),
+    ):
+        if sample[column] is None:
+            sample["quality_flags"] &= ~bit
     sample.update(encode_protection_sample(row))
     sample["_invalid_numeric_fields"] = tuple(invalid_fields)
     return sample
@@ -576,6 +619,14 @@ def ensure_graph_core_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    # Additive: old databases keep NULL issued/evidence fields, never backfill
+    # them from a desired value or a historical effectiveness flag.
+    _ensure_columns(conn, "graph_command_events", {
+        "dispatch_session_id": "TEXT", "dispatch_sequence_id": "INTEGER",
+        "issued_target_dw": "INTEGER", "command_truth_status": "TEXT",
+        "command_truth_json": "TEXT", "command_timestamp_kind": "TEXT", "command_evidence_key": "TEXT",
+    })
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_command_evidence_identity ON graph_command_events(run_id,dispatch_session_id,dispatch_sequence_id,event_type,command_evidence_key) WHERE command_evidence_key IS NOT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_graph_command_events_ts ON graph_command_events(ts_ms)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_graph_command_events_run_publish ON graph_command_events(run_id, publish_event_id)")
     conn.execute(
@@ -819,10 +870,14 @@ def _entity_aggregate_update(current: MutableMapping[str, Any], spec: EntitySeri
         current[max_key] = int(value) if current.get(max_key) is None else max(int(current[max_key]), int(value))
     if spec.aggregation == "power":
         sum_key = f"{base}_sum"
-        candidate = int(current.get(sum_key) or 0) + int(value)
-        if candidate < INT64_MIN or candidate > INT64_MAX:
-            raise OverflowError(f"INT64 overflow in entity minute aggregate {sum_key}")
-        current[sum_key] = candidate
+        # Positive count with NULL sum means unavailable minute arithmetic,
+        # not zero. Keep that state until a full reconstruction can establish
+        # a representable aggregate; later cancellation is not evidence.
+        previous = current.get(sum_key)
+        if current[count_key] > 1 and previous is None:
+            return
+        candidate = int(previous or 0) + int(value)
+        current[sum_key] = candidate if INT64_MIN <= candidate <= INT64_MAX else None
 
 
 def _upsert_entity_minute(conn: sqlite3.Connection, entity_id: int, sample: Mapping[str, Any]) -> None:
@@ -846,6 +901,8 @@ def _upsert_entity_minute(conn: sqlite3.Connection, entity_id: int, sample: Mapp
     data["quality_or"] = int(data.get("quality_or") or 0) | int(sample.get("quality_flags") or 0)
     for spec in ENTITY_SERIES:
         _entity_aggregate_update(data, spec, sample.get(spec.column))
+    from graph_evidence import record_minute_aggregate_gaps
+    record_minute_aggregate_gaps(conn, data, ENTITY_SERIES, entity_id=int(entity_id))
     columns = list(data.keys())
     update = ",".join(f"{column}=excluded.{column}" for column in columns if column not in {"entity_id", "bucket_start_ms"})
     conn.execute(
@@ -947,9 +1004,9 @@ def _entity_sample_from_unit(ts_ms: int, unit: Mapping[str, Any], *, run_id: Opt
         quality |= ENTITY_QUALITY_POWER_VALID
     if zendure_measurement_validity(unit.get("soc_valid"), soc_raw, soc=True) is True:
         quality |= ENTITY_QUALITY_SOC_VALID
-    if bool01(unit.get("target_valid")):
+    if bool01(unit.get("target_valid")) and encode_scaled(target_raw, scale=POWER_SCALE) is not None:
         quality |= ENTITY_QUALITY_TARGET_VALID
-    if bool01(unit.get("readback_valid")):
+    if bool01(unit.get("readback_valid")) and encode_scaled(readback_raw, scale=POWER_SCALE) is not None:
         quality |= ENTITY_QUALITY_READBACK_VALID
     return {
         "ts_ms": int(ts_ms),
@@ -1223,10 +1280,14 @@ def _aggregate_update(current: MutableMapping[str, Any], spec: SeriesSpec, value
         current[max_key] = int(value) if current.get(max_key) is None else max(int(current[max_key]), int(value))
     if spec.aggregation == "power":
         sum_key = f"{base}_sum"
-        candidate = int(current.get(sum_key) or 0) + int(value)
-        if candidate < INT64_MIN or candidate > INT64_MAX:
-            raise OverflowError(f"INT64 overflow in minute aggregate {sum_key}")
-        current[sum_key] = candidate
+        # Positive count with NULL sum means unavailable minute arithmetic,
+        # not zero. Keep that state until a full reconstruction can establish
+        # a representable aggregate; later cancellation is not evidence.
+        previous = current.get(sum_key)
+        if current[count_key] > 1 and previous is None:
+            return
+        candidate = int(previous or 0) + int(value)
+        current[sum_key] = candidate if INT64_MIN <= candidate <= INT64_MAX else None
 
 
 def _upsert_minute(conn: sqlite3.Connection, sample: Mapping[str, Any]) -> None:
@@ -1246,6 +1307,8 @@ def _upsert_minute(conn: sqlite3.Connection, sample: Mapping[str, Any]) -> None:
     data["quality_or"] = int(data.get("quality_or") or 0) | int(sample.get("quality_flags") or 0)
     for spec in SYSTEM_SERIES:
         _aggregate_update(data, spec, sample.get(spec.column))
+    from graph_evidence import record_minute_aggregate_gaps
+    record_minute_aggregate_gaps(conn, data, SYSTEM_SERIES)
     columns = list(data.keys())
     placeholders = ",".join("?" for _ in columns)
     update = ",".join(f"{column}=excluded.{column}" for column in columns if column != "bucket_start_ms")
@@ -1280,8 +1343,7 @@ def _readback_signed_target(row: Mapping[str, Any]) -> Optional[int]:
     if ac_mode == "input" and input_limit is not None:
         return encode_scaled(input_limit, scale=POWER_SCALE)
     if ac_mode == "output" and output_limit is not None:
-        encoded = encode_scaled(output_limit, scale=POWER_SCALE)
-        return -encoded if encoded is not None else None
+        return encode_scaled(-output_limit, scale=POWER_SCALE)
     if input_limit == 0 and output_limit == 0:
         return 0
     return None
@@ -1388,6 +1450,7 @@ class SparseStateBuilder:
         *,
         controlled_entity_id: Optional[int] = None,
         primary_entity_id: Optional[int] = None,
+        sample: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if self.last_ts is not None and ts_ms < self.last_ts:
             return
@@ -1417,6 +1480,12 @@ class SparseStateBuilder:
                 else:
                     self.open_mutex.pop(key, None)
 
+        # Reuse the canonical sample codec, including live/V4 aliases.
+        if sample is None:
+            sample = extract_system_sample(row)
+        quality_columns = {"GRID_DATA": "grid_power_dw", "PRIMARY_POWER_DATA": "primary_power_dw",
+                           "PRIMARY_SOC_DATA": "primary_soc_tenths_percent", "PV_DATA": "pv_power_dw",
+                           "HOUSE_DATA": "house_power_dw"}
         for kind, fields in self.QUALITY_BOOL_FIELDS:
             raw_value = _first_present_value(row, *fields)
             entity_id = self._entity_for_kind(kind, controlled_entity_id, primary_entity_id)
@@ -1426,10 +1495,12 @@ class SparseStateBuilder:
                 raw_value, row.get("zendure_soc_percent" if kind == "ZENDURE_SOC_DATA" else "zendure_actual_power_w"),
                 soc=kind == "ZENDURE_SOC_DATA",
             ) if zendure_quality else None)
-            if raw_value is None or (zendure_quality and qualified is None):
-                # Missing or contradictory Zendure validity is not evidence of
-                # continued validity or invalidity. Close the previous interval.
-                if zendure_quality:
+            contradiction = (kind in quality_columns and bool01(raw_value)
+                             and sample is not None and sample.get(quality_columns[kind]) is None)
+            if raw_value is None or (zendure_quality and qualified is None) or contradiction:
+                # Contradictory positive evidence cannot establish validity.
+                # Preserve explicit invalidity and the existing unknown semantics.
+                if zendure_quality or contradiction:
                     previous = self.open_mutex.pop(key, None)
                     if previous is not None:
                         self._finish_interval(previous[3], ts_ms)
@@ -1501,6 +1572,65 @@ class RunBuilder:
 
 
 
+def _graph_command_evidence(row: Mapping[str, Any]):
+    """Use the same bounded typed projection for live and persisted V4 input.
+
+    Never trust old sent/effective scalars or infer receipt evidence from them.
+    An invalid record cannot qualify a historical command.
+    """
+    from measurement_v4 import _dispatch_measurement_evidence, _issued_observation_evidence
+    if not any(row.get(k) not in (None, "") for k in (
+            "command_dispatch_session_id", "command_dispatch_truth", "command_dispatch_records",
+            "command_dispatch_records_json", "command_issued_observations_json")):
+        return None, "LEGACY_UNBOUND", [], []
+    data = dict(row)
+    try:
+        if "command_dispatch_records" not in data:
+            raw = data.get("command_dispatch_records_json") or ""
+            if not isinstance(raw, str) or len(raw) > 65536:
+                raise ValueError("dispatch size")
+            data["command_dispatch_records"] = json.loads(raw) if raw else []
+            sent = data.get("command_sent_w")
+            if sent not in (None, ""):
+                # V4 serializes the integer payload as a number, possibly .0.
+                if not re.fullmatch(r"-?\d{1,20}(?:\.0+)?", str(sent)):
+                    raise ValueError("issued watts")
+                data["command_sent_w"] = int(Decimal(str(sent)))
+        if "command_issued_observations" not in data:
+            raw = data.get("command_issued_observations_json") or ""
+            if not isinstance(raw, str) or len(raw) > 65536:
+                raise ValueError("observation size")
+            if raw:
+                envelope = json.loads(raw)
+                if not isinstance(envelope, dict) or envelope.get("status") not in {"COMPLETE", "TRUNCATED"}:
+                    raise ValueError("observation envelope")
+                data["command_issued_observations"] = envelope["records"]
+                data["command_issued_observation_overflow"] = envelope["status"] == "TRUNCATED"
+        session, status, dispatch_json = _dispatch_measurement_evidence(data)
+        if not session or status == "INVALID_EVIDENCE":
+            return session or None, "INVALID_EVIDENCE", [], []
+        receipts = json.loads(dispatch_json) if dispatch_json else []
+        envelope_json = _issued_observation_evidence(data, session)
+        envelope = json.loads(envelope_json) if envelope_json else {"status": "NOT_INSTRUMENTED", "records": []}
+        observations = envelope["records"] if envelope["status"] in {"COMPLETE", "TRUNCATED"} else []
+        # SQLite keys must be nonnegative signed integers. A locally accepted
+        # batch has a publish event ID; an unaccepted batch does not.
+        def identity(v):
+            return type(v) is int and 0 < v <= INT64_MAX
+        for record in receipts:
+            accepted = any(r["status"] == "LOCAL_ACCEPTED" for r in record["receipts"])
+            if not identity(record["dispatch_sequence_id"]) or (
+                    accepted != identity(record["event_id"])) or (not accepted and record["event_id"] is not None):
+                raise ValueError("receipt identity")
+        if len({rec['event_id'] for rec in receipts if rec['event_id'] is not None}) != sum(rec['event_id'] is not None for rec in receipts):
+            raise ValueError("duplicate publish identity")
+        observations = [o for o in observations if identity(o["dispatch_sequence_id"])
+                        and (o["event_id"] is None or identity(o["event_id"]))]
+        return session, status, receipts, observations
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError, InvalidOperation):
+        return None, "INVALID_EVIDENCE", [], []
+
+
 class CommandEventBuilder:
     """Persist only genuinely sparse command events.
 
@@ -1513,6 +1643,7 @@ class CommandEventBuilder:
         self.conn = conn
         self.last_run_id: Optional[int] = None
         self.last_publish_event: Optional[int] = None
+        self.last_dispatch_session: Optional[str] = None
         self.last_resync_count: Optional[int] = None
         self.last_neutralization_episode: Optional[int] = None
 
@@ -1526,14 +1657,20 @@ class CommandEventBuilder:
         *,
         monotonic_ns: Optional[int] = None,
         entity_id: Optional[int] = None,
+        session_id: Optional[str] = None, dispatch_id: Optional[int] = None,
+        issued_w: Optional[int] = None, truth_status: Optional[str] = None,
+        evidence_json: Optional[str] = None, timestamp_kind: Optional[str] = None,
+        evidence_key: Optional[str] = None,
     ) -> None:
         self.conn.execute(
             """
-            INSERT INTO graph_command_events(
+            INSERT OR IGNORE INTO graph_command_events(
                 ts_ms,monotonic_ns,run_id,entity_id,event_type,source_cycle_index,desired_sequence_id,publish_event_id,
                 requested_target_dw,desired_target_dw,smart_mode,ac_mode,input_limit_dw,output_limit_dw,
-                readback_matches_desired,mismatch_fields,effect_category,effect_reference_dw,reason,source_file_id
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                readback_matches_desired,mismatch_fields,effect_category,effect_reference_dw,reason,source_file_id,
+                dispatch_session_id,dispatch_sequence_id,issued_target_dw,command_truth_status,command_truth_json,
+                command_timestamp_kind,command_evidence_key
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 ts_ms,
@@ -1555,29 +1692,91 @@ class CommandEventBuilder:
                 str(row.get("command_effect_category") or row.get("command_effect_state_category") or "").strip() or None,
                 encode_scaled(row.get("command_effect_reference_w"), scale=POWER_SCALE),
                 str(row.get("command_effect_reason") or row.get("command_desired_reason") or "").strip() or None,
-                source_file_id,
+                source_file_id, session_id, dispatch_id, encode_scaled(issued_w, scale=POWER_SCALE), truth_status,
+                evidence_json, timestamp_kind, evidence_key,
             ),
         )
+        if evidence_key is not None:
+            persisted = self.conn.execute(
+                "SELECT command_truth_json FROM graph_command_events WHERE run_id=? AND dispatch_session_id=? "
+                "AND dispatch_sequence_id=? AND event_type=? AND command_evidence_key=?",
+                (run_id, session_id, dispatch_id, event_type, evidence_key)).fetchone()
+            if persisted is None or persisted[0] != evidence_json:
+                raise ValueError("conflicting graph command evidence identity")
 
     def observe(
         self, ts_ms: int, run_id: int, row: Mapping[str, Any], source_file_id: Optional[int],
-        *, entity_id: Optional[int] = None,
+        *, entity_id: Optional[int] = None, persist_receipts: bool = True,
     ) -> None:
         if self.last_run_id != run_id:
             self.last_run_id = run_id
             self.last_publish_event = None
+            self.last_dispatch_session = None
             self.last_resync_count = None
             self.last_neutralization_episode = None
 
         publish = safe_int(row.get("command_publish_event_id"))
-        if publish is not None and publish > 0 and publish != self.last_publish_event:
-            publish_ts = safe_float(row.get("command_publish_epoch_s"))
-            event_ts = int(round(publish_ts * 1000)) if publish_ts is not None else ts_ms
-            self._insert(
-                event_ts, run_id, "PUBLISHED", row, source_file_id,
-                monotonic_ns=safe_int(row.get("command_publish_monotonic_ns")), entity_id=entity_id,
-            )
-            self.last_publish_event = publish
+        if persist_receipts:
+            session, disposition, receipts, observations = _graph_command_evidence(row)
+            if session is not None and session != self.last_dispatch_session:
+                self.last_publish_event = None
+                self.last_dispatch_session = session
+            for receipt in receipts:
+                actual_event = receipt["event_id"]
+                # Do not materialize ordinary deduped/suppressed no-attempt
+                # rows as sparse publish events. They remain in raw V4.
+                if not any(r["attempted"] or r["status"] in {"LOCAL_REJECTED", "OUTCOME_UNKNOWN"}
+                           for r in receipt["receipts"]):
+                    continue
+                issued = receipt["signed_issued_w"]
+                failures = any(r["status"] in {"LOCAL_REJECTED", "OUTCOME_UNKNOWN"} for r in receipt["receipts"])
+                status = ("BOUND_LOCAL_PARTIAL" if actual_event is not None and failures else
+                          "BOUND_LOCAL_ACCEPTED" if actual_event is not None else "BOUND_LOCAL_ATTEMPT")
+                desired = receipt["desired"]
+                # All earlier batches in a multiple-dispatch sample have only
+                # a sample-time anchor (not the last batch's publish epoch).
+                event_ts = timestamp_from_seconds(row.get("command_publish_epoch_s")) if actual_event is not None and actual_event == publish else None
+                exact = event_ts is not None and event_ts <= ts_ms
+                if not exact:
+                    event_ts = ts_ms
+                event_row = {
+                    "cycle_index": _first_value(row, "cycle_index", "cycle_id"),
+                    "command_desired_sequence_id": desired["sequence_id"],
+                    "command_publish_event_id": actual_event,
+                    "command_desired_signed_target_w": desired["signed_target_w"],
+                    "command_desired_smart_mode": desired["smart_mode"], "command_desired_ac_mode": desired["ac_mode"],
+                    "command_desired_input_limit_w": desired["input_limit_w"],
+                    "command_desired_output_limit_w": desired["output_limit_w"],
+                    "command_desired_reason": receipt["publish_kind"],
+                }
+                # Sample-state readback/effect flags are not event evidence.
+                self._insert(event_ts, run_id, "PUBLISHED" if actual_event is not None else "DISPATCH_ATTEMPT",
+                    event_row, source_file_id, entity_id=entity_id,
+                    monotonic_ns=max(r["finished_monotonic_ns"] for r in receipt["receipts"]),
+                    session_id=session, dispatch_id=receipt["dispatch_sequence_id"], issued_w=issued,
+                    truth_status=status, evidence_json=json.dumps(receipt, sort_keys=True, separators=(",", ":")),
+                    timestamp_kind="PUBLISH_EPOCH" if exact else "MEASUREMENT_ANCHOR", evidence_key="DISPATCH")
+                if actual_event == publish:
+                    self.last_publish_event = publish
+            for observation in observations:
+                encoded = json.dumps(observation, sort_keys=True, separators=(",", ":"))
+                self._insert(ts_ms, run_id, "ISSUED_HTTP_OBSERVATION", {
+                    "cycle_index": _first_value(row, "cycle_index", "cycle_id"),
+                    "command_publish_event_id": observation["event_id"],
+                    "command_desired_signed_target_w": observation["attempted_target_w"],
+                }, source_file_id, entity_id=entity_id, session_id=session,
+                    dispatch_id=observation["dispatch_sequence_id"], issued_w=observation["issued_target_w"],
+                    truth_status="HISTORICAL_OBSERVATION", evidence_json=encoded,
+                    timestamp_kind="MEASUREMENT_ANCHOR", evidence_key=hashlib.sha256(encoded.encode()).hexdigest())
+            if publish is not None and publish > 0 and publish != self.last_publish_event:
+                publish_ts = row.get("command_publish_epoch_s")
+                event_ts = ts_ms if publish_ts in (None, "") else timestamp_from_seconds(publish_ts)
+                if event_ts is not None:
+                    self._insert(event_ts, run_id, "PUBLISHED", row, source_file_id,
+                        monotonic_ns=safe_int(row.get("command_publish_monotonic_ns")), entity_id=entity_id,
+                        session_id=session, truth_status="LEGACY_UNBOUND" if disposition == "LEGACY_UNBOUND" else "UNBOUND",
+                        timestamp_kind="MEASUREMENT_ANCHOR" if publish_ts in (None, "") else "PUBLISH_EPOCH")
+                    self.last_publish_event = publish
 
         resync = safe_int(row.get("command_resync_count"))
         if resync is not None and self.last_resync_count is not None and resync > self.last_resync_count:
